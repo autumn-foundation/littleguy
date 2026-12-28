@@ -251,7 +251,8 @@ async fn finish(
 
 /// Sends the notice of `record` to `approver`. A connect request carries
 /// `link`, a fresh connect link, when the daemon made one. An approval
-/// carries what `extras` offers. Returns whether the notice is done: sent,
+/// carries what `extras` offers. The notice of a side thread starts with
+/// `asker`, which names it. Returns whether the notice is done: sent,
 /// or not needed because nobody gets one.
 async fn notify(
     approver: Option<SenderId>,
@@ -259,6 +260,7 @@ async fn notify(
     record: &ApprovalRecord,
     link: Option<&str>,
     extras: &approvals::Extras,
+    asker: Option<&str>,
 ) -> bool {
     let connect = approvals::is_connect(record);
     let Some(approver) = approver else {
@@ -286,6 +288,10 @@ async fn notify(
             approvals::notice(record, extras),
             approvals::buttons_for(record, extras),
         )
+    };
+    let text = match asker {
+        Some(asker) => format!("{asker}:\n{text}"),
+        None => text,
     };
     // The chat client arrives after the open. A later settle tries again.
     let sent = chats.dm(&approver, &text, &buttons).await;
@@ -415,10 +421,15 @@ impl Daemon {
                 };
                 #[cfg(not(feature = "oauth"))]
                 let link: Option<String> = None;
+                #[cfg(feature = "thread-notices")]
+                let asker = self.asker();
+                #[cfg(not(feature = "thread-notices"))]
+                let asker: Option<String> = None;
                 let extras = self.extras(&stores, &record);
-                let approver = self.approver.clone();
+                let approver = self.approver.now();
                 let chats = Arc::clone(&self.chats);
-                if notify(approver, &chats, &record, link.as_deref(), &extras).await {
+                let (link, asker) = (link.as_deref(), asker.as_deref());
+                if notify(approver, &chats, &record, link, &extras, asker).await {
                     stores.mark_sent(&notice_key(id))?;
                 }
             }
@@ -697,7 +708,7 @@ impl Daemon {
                 // a press.
                 Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => {
                     if let Some(stores) = self.approvals.clone() {
-                        let approver = self.approver.clone();
+                        let approver = self.approver.now();
                         let chats = Arc::clone(&self.chats);
                         let now_ms = (self.clock)().as_millisecond();
                         tell_approver(approver, &stores, &chats, &record, &text, now_ms).await;
@@ -779,12 +790,12 @@ impl Daemon {
         let Some(record) = stores.approval(id)? else {
             return Ok(Err(format!("no request #{id}")));
         };
-        let Some(signal) = record.signal.clone().filter(|_| !record.closed) else {
+        if let Some(over) = why_over(&record) {
+            return Ok(Err(over));
+        }
+        let Some(signal) = record.signal.clone() else {
             return Ok(Err(format!("request #{id} does not wait")));
         };
-        if record.verdict.is_some() {
-            return Ok(Err(format!("request #{id} is decided already")));
-        }
         let exec = sqlite::current_run(&self.rt, self.routing.assistant())?
             .context("the assistant has no running run")?;
         // A record of an earlier run must not answer the wait of this run.
@@ -993,12 +1004,9 @@ impl Daemon {
                 None,
             );
         };
-        if self.approver.as_ref() != Some(user) {
+        if !self.approver.is(user) {
             tracing::warn!(%user, approval = press.id(), "a stranger pressed an approval button");
-            return (
-                PressAnswer::Private(String::from("Only the approver can decide this request.")),
-                None,
-            );
+            return (not_the_approver(), None);
         }
         let (choice, id) = match press {
             Press::Decide(choice, id) => (choice, id),
@@ -1043,37 +1051,72 @@ impl Daemon {
         service: Service,
         channel: &str,
     ) {
+        if let Some(text) = self.resume_pressed(record).await {
+            self.tell_presser(record, service, channel, text).await;
+        }
+    }
+
+    /// Drives the run on after a press. Returns the answer of a CLI
+    /// requester, which no `lg approve` waits for.
+    pub(super) async fn resume_pressed(&mut self, record: &ApprovalRecord) -> Option<String> {
         match self.resume(record).await {
-            Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => {
-                // `resume` answers only a CLI requester, so the approval
-                // has one kept answer at most.
-                let answer = KeptAnswer {
-                    approval: record.id,
-                    service: service.name().to_owned(),
-                    channel: channel.to_owned(),
-                    text,
-                    tries: 0,
-                };
-                let now_ms = (self.clock)().as_millisecond();
-                let chats = Arc::clone(&self.chats);
-                let kept = match self.approval_store() {
-                    Ok(stores) => deliver(&stores, &chats, service, answer.clone(), now_ms).await,
-                    Err(text) => Err(anyhow::Error::msg(text)),
-                };
-                if let Err(error) = kept {
-                    tracing::error!(error = %format!("{error:#}"), "the store failed on the answer of a request");
-                    // A plain send is the last chance of an answer that the
-                    // store does not keep.
-                    if let Err(error) = send_answer(&chats, service, &answer).await {
-                        tracing::warn!(%error, "the answer of a request did not go out");
-                    }
-                }
-            }
-            Ok(_) => {}
+            Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => Some(text),
+            Ok(_) => None,
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "driving after a decision failed");
+                None
             }
         }
+    }
+
+    /// Sends `text`, the answer of the CLI request `record`, to the chat
+    /// `channel` of the press. `resume` answers only a CLI requester, so the
+    /// approval has one kept answer at most.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    pub(super) async fn tell_presser(
+        &mut self,
+        record: &ApprovalRecord,
+        service: Service,
+        channel: &str,
+        text: String,
+    ) {
+        let answer = KeptAnswer {
+            approval: record.id,
+            service: service.name().to_owned(),
+            channel: channel.to_owned(),
+            text,
+            tries: 0,
+        };
+        let now_ms = (self.clock)().as_millisecond();
+        let chats = Arc::clone(&self.chats);
+        let kept = match self.approval_store() {
+            Ok(stores) => deliver(&stores, &chats, service, answer.clone(), now_ms).await,
+            Err(text) => Err(anyhow::Error::msg(text)),
+        };
+        if let Err(error) = kept {
+            tracing::error!(error = %format!("{error:#}"), "the store failed on the answer of a request");
+            // A plain send is the last chance of an answer that the store
+            // does not keep.
+            if let Err(error) = send_answer(&chats, service, &answer).await {
+                tracing::warn!(%error, "the answer of a request did not go out");
+            }
+        }
+    }
+
+    /// The request that waits and whose notice did not go out, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg(feature = "thread-notices")]
+    pub(super) fn unsent_notice(&self) -> Result<Option<i64>> {
+        let (Some(id), Some(stores)) = (self.waiting, &self.approvals) else {
+            return Ok(None);
+        };
+        Ok((!stores.was_sent(&notice_key(id))?).then_some(id))
     }
 
     /// Sends each kept answer that is due. The daemon logs a failed send,
@@ -1195,6 +1238,23 @@ impl Daemon {
             }
         }
     }
+}
+
+/// Why no one can decide `record` any more. `None` while it waits.
+pub(super) fn why_over(record: &ApprovalRecord) -> Option<String> {
+    let id = record.id;
+    if record.closed || record.signal.is_none() {
+        return Some(format!("request #{id} does not wait"));
+    }
+    record
+        .verdict
+        .is_some()
+        .then(|| format!("request #{id} is decided already"))
+}
+
+/// The answer to a press of a person who is not the approver.
+pub(super) fn not_the_approver() -> PressAnswer {
+    PressAnswer::Private(String::from("Only the approver can decide this request."))
 }
 
 /// The private answer to a press that decides nothing yet.

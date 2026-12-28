@@ -28,6 +28,8 @@ use opentelemetry_sdk::trace::{
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::Layer;
 
+use super::{JobTimes, Price};
+
 /// How long one export may take.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -349,6 +351,7 @@ pub fn start(
             .with_reader(reader)
             .build();
         let _ = METERS.set(Meters::new(&meters.meter(SCOPE)));
+        super::signals::start(&meters.meter(SCOPE));
         Some(meters)
     } else {
         None
@@ -383,7 +386,35 @@ struct Meters {
     tool_duration: Histogram<f64>,
     tool_errors: Counter<u64>,
     job_duration: Histogram<f64>,
+    job_active: Histogram<f64>,
+    job_queued: Histogram<f64>,
+    model_calls: Counter<u64>,
+    model_priced: Counter<u64>,
+    model_cost: Counter<f64>,
 }
+
+/// The bounds of each histogram of a time, in seconds. The default bounds
+/// of OpenTelemetry count milliseconds, so every call under 5 s would land
+/// in one bucket.
+pub(super) const SECONDS: [f64; 14] = [
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0,
+];
+
+/// The bounds of each histogram of tokens. A long prompt has far more than
+/// the 10,000 where the default bounds end.
+const TOKENS: [f64; 11] = [
+    1.0,
+    16.0,
+    64.0,
+    256.0,
+    1024.0,
+    4096.0,
+    16384.0,
+    32768.0,
+    65536.0,
+    262_144.0,
+    1_048_576.0,
+];
 
 impl Meters {
     fn new(meter: &Meter) -> Self {
@@ -391,11 +422,13 @@ impl Meters {
             model_duration: meter
                 .f64_histogram("gen_ai.client.operation.duration")
                 .with_unit("s")
+                .with_boundaries(SECONDS.to_vec())
                 .with_description("The time of one model call")
                 .build(),
             model_tokens: meter
                 .u64_histogram("gen_ai.client.token.usage")
                 .with_unit("{token}")
+                .with_boundaries(TOKENS.to_vec())
                 .with_description("The tokens of one model call")
                 .build(),
             // The input count of `gen_ai.client.token.usage` holds the
@@ -404,6 +437,7 @@ impl Meters {
             cache_tokens: meter
                 .u64_histogram("lg.model.cache.tokens")
                 .with_unit("{token}")
+                .with_boundaries(TOKENS.to_vec())
                 .with_description(
                     "The prompt tokens of one model call read from or written to the cache",
                 )
@@ -411,6 +445,7 @@ impl Meters {
             tool_duration: meter
                 .f64_histogram("lg.tool.duration")
                 .with_unit("s")
+                .with_boundaries(SECONDS.to_vec())
                 .with_description("The time of one tool call")
                 .build(),
             tool_errors: meter
@@ -420,7 +455,38 @@ impl Meters {
             job_duration: meter
                 .f64_histogram("lg.job.duration")
                 .with_unit("s")
-                .with_description("The time of one job of the loop")
+                .with_boundaries(SECONDS.to_vec())
+                .with_description("The time of one job of the loop, with its pauses")
+                .build(),
+            job_active: meter
+                .f64_histogram("lg.job.active")
+                .with_unit("s")
+                .with_boundaries(SECONDS.to_vec())
+                .with_description(
+                    "The time of one job of the loop without the pauses of the Sprite",
+                )
+                .build(),
+            job_queued: meter
+                .f64_histogram("lg.job.queued")
+                .with_unit("s")
+                .with_boundaries(SECONDS.to_vec())
+                .with_description("The time that one job waited for the loop")
+                .build(),
+            model_calls: meter
+                .u64_counter("lg.model.calls")
+                .with_description("The model calls that answered, by what is known of their price")
+                .build(),
+            model_priced: meter
+                .u64_counter("lg.model.tokens")
+                .with_unit("{token}")
+                .with_description("The tokens of the model calls, by what is known of their price")
+                .build(),
+            model_cost: meter
+                .f64_counter("lg.model.cost")
+                .with_unit("USD")
+                .with_description(
+                    "The known dollars of the model calls. Calls with no price add nothing",
+                )
                 .build(),
         }
     }
@@ -503,13 +569,55 @@ pub fn tool_call(name: &str, started: Instant, error: Option<&str>) {
     }
 }
 
-/// Records one job of the loop, of `kind`, that started at `started`.
-pub fn job(kind: &'static str, started: Instant) {
+/// Records one job of the loop, of `kind`, that took `times`.
+pub fn job(kind: &'static str, times: JobTimes) {
     if let Some(meters) = METERS.get() {
-        meters.job_duration.record(
-            started.elapsed().as_secs_f64(),
-            &[KeyValue::new("lg.job", kind)],
+        let kind = [KeyValue::new("lg.job", kind)];
+        for (histogram, time) in [
+            (&meters.job_duration, times.elapsed),
+            (&meters.job_active, times.active()),
+            (&meters.job_queued, times.queued),
+        ] {
+            histogram.record(time.as_secs_f64(), &kind);
+        }
+    }
+}
+
+/// Records what is known of the `price` of one call to `model` of
+/// `provider`, which used `usage`.
+pub fn priced(
+    provider: &'static str,
+    model: &str,
+    price: Price,
+    usage: &autumn_harvest_agent::TokenUsage,
+) {
+    if let Some(meters) = METERS.get() {
+        meters.priced(provider, model, price, usage);
+    }
+}
+
+impl Meters {
+    /// Records one price on these instruments. See [`priced`].
+    fn priced(
+        &self,
+        provider: &'static str,
+        model: &str,
+        price: Price,
+        usage: &autumn_harvest_agent::TokenUsage,
+    ) {
+        let labels = [
+            KeyValue::new("gen_ai.provider.name", provider),
+            KeyValue::new("gen_ai.request.model", model.to_owned()),
+            KeyValue::new("lg.usage.price", price.word()),
+        ];
+        self.model_calls.add(1, &labels);
+        self.model_priced.add(
+            u64::from(usage.input_tokens).saturating_add(u64::from(usage.output_tokens)),
+            &labels,
         );
+        if let Some(dollars) = price.dollars() {
+            self.model_cost.add(dollars, &labels);
+        }
     }
 }
 
@@ -546,6 +654,46 @@ mod tests {
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 
     use super::*;
+
+    /// The upper bound of the bucket that holds the one value of `metric`.
+    fn bucket_of(metrics: &[ResourceMetrics], metric: &str) -> Option<f64> {
+        fn bound(
+            counts: impl Iterator<Item = u64>,
+            bounds: impl Iterator<Item = f64>,
+        ) -> Option<f64> {
+            counts
+                .zip(bounds)
+                .find(|(count, _)| *count > 0)
+                .map(|(_, bound)| bound)
+        }
+        let found = metrics
+            .iter()
+            .flat_map(ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .find(|found| found.name() == metric)?;
+        match found.data() {
+            AggregatedMetrics::F64(MetricData::Histogram(all)) => {
+                let point = all.data_points().next()?;
+                bound(point.bucket_counts(), point.bounds())
+            }
+            AggregatedMetrics::U64(MetricData::Histogram(all)) => {
+                let point = all.data_points().next()?;
+                bound(point.bucket_counts(), point.bounds())
+            }
+            other => panic!("{metric} is no histogram: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_short_time_and_a_long_prompt_keep_their_size() {
+        let metrics = super::super::signals::testing::metrics_of(|meter| {
+            let meters = Meters::new(meter);
+            meters.tool_duration.record(0.3, &[]);
+            meters.cache_tokens.record(29_000, &[]);
+        });
+        assert_eq!(bucket_of(&metrics, "lg.tool.duration"), Some(0.5));
+        assert_eq!(bucket_of(&metrics, "lg.model.cache.tokens"), Some(32768.0));
+    }
 
     #[test]
     fn only_a_whole_commit_id_is_a_revision() {
@@ -650,5 +798,36 @@ mod tests {
                 (String::from("output"), 20, 1)
             ]
         );
+    }
+
+    #[test]
+    fn the_calls_with_no_price_stay_apart_from_the_known_dollars() {
+        use super::super::signals::testing::{metrics_of, points};
+        let usage = autumn_harvest_agent::TokenUsage {
+            input_tokens: 80,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        let metrics = metrics_of(|meter| {
+            let meters = Meters::new(meter);
+            meters.priced("openrouter", "a", Price::Known(500_000), &usage);
+            meters.priced("openrouter", "a", Price::Known(250_000), &usage);
+            meters.priced("openrouter", "b", Price::Missing, &usage);
+        });
+        let a = "gen_ai.provider.name:openrouter,gen_ai.request.model:a,lg.usage.price:known";
+        let b = "gen_ai.provider.name:openrouter,gen_ai.request.model:b,lg.usage.price:missing";
+        assert_eq!(
+            points(&metrics, "lg.model.calls"),
+            [format!("{a}=2"), format!("{b}=1")]
+        );
+        assert_eq!(
+            points(&metrics, "lg.model.tokens"),
+            [format!("{a}=200"), format!("{b}=100")]
+        );
+        assert_eq!(points(&metrics, "lg.model.cost"), [format!("{a}=0.75")]);
+        // An empty window has no share to show.
+        let none = metrics_of(|meter| drop(Meters::new(meter)));
+        assert_eq!(points(&none, "lg.model.calls"), [""; 0]);
     }
 }

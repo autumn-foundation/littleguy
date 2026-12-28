@@ -18,6 +18,7 @@ fn case(id: &str, side: &str) -> PromptCase {
 fn trial(case_id: &str, arm: &str, score: u32, started_ms: i64) -> PromptTrial {
     PromptTrial {
         case_id: String::from(case_id),
+        skill_load: None,
         arm: String::from(arm),
         side: String::from("train"),
         round: 0,
@@ -46,6 +47,7 @@ fn used(cost: u64) -> TrialUsage {
 fn new_run<'a>(kind: &'a str, reason: &'a str) -> NewRun<'a> {
     NewRun {
         kind,
+        skill: None,
         reason,
         trials: 5,
         margin: 100,
@@ -349,4 +351,56 @@ fn an_old_run_table_gains_the_key() {
     let id = stores.queue_prompt_run(&keyed_run("wake-1"), 2).unwrap();
     assert!(id.is_some());
     assert_eq!(stores.keyed_prompt_run("wake-1").unwrap(), id);
+}
+
+/// ADR `a-kept-skill-improves`.
+#[test]
+fn a_run_on_a_skill_stays_out_of_the_prompt() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let improve = |skill: &'static str| NewRun {
+        skill: Some(skill),
+        ..new_run(IMPROVE, "owner")
+    };
+    let queue = |run: &NewRun<'_>| stores.queue_prompt_run(run, 1).unwrap();
+    let note = queue(&improve("note")).unwrap();
+    assert_eq!(queue(&improve("note")), None, "one open run for each skill");
+    let mail = queue(&improve("mail")).unwrap();
+    let prompt = queue(&new_run(OPTIMIZE, "owner")).unwrap();
+    assert_eq!(queue(&new_run(CHECK, "model changed")), None);
+
+    // They run in the order that they came.
+    assert_eq!(stores.next_prompt_run().unwrap().unwrap().id, note);
+    assert_eq!(stores.open_prompt_run().unwrap().unwrap().id, prompt);
+    let ids = |runs: Vec<PromptRun>| runs.iter().map(|run| run.id).collect::<Vec<_>>();
+    assert_eq!(ids(stores.prompt_runs(9).unwrap()), [prompt]);
+    assert_eq!(ids(stores.improve_runs(None, 9).unwrap()), [mail, note]);
+    let of_note = stores.improve_runs(Some("note"), 9).unwrap();
+    assert_eq!(of_note[0].skill.as_deref(), Some("note"));
+    assert_eq!(ids(of_note), [note]);
+
+    let loaded = PromptTrial {
+        skill_load: Some(String::from("not_seen")),
+        ..trial("k0", "base", 0, 5)
+    };
+    assert!(
+        stores
+            .record_prompt_trial(note, &loaded, &[used(7)])
+            .unwrap()
+    );
+    assert!(
+        stores
+            .record_prompt_trial(prompt, &trial("k0", "base", 0, 5), &[used(9)])
+            .unwrap()
+    );
+    let kept = stores.prompt_trials(note).unwrap().remove(0);
+    assert_eq!(kept.skill_load.as_deref(), Some("not_seen"));
+    let cost = |ledger| {
+        let spend = stores.off_ledger_spend(&[ledger], 0).unwrap();
+        spend
+            .iter()
+            .map(|(_, row)| row.cost_usd_micros)
+            .sum::<u64>()
+    };
+    assert_eq!(cost(crate::off_ledger::SKILL_IMPROVE), 7);
+    assert_eq!(cost(crate::off_ledger::PROMPT_EVALS), 9);
 }

@@ -301,6 +301,13 @@ bind = "127.0.0.1:3004"
 # catalog = true
 ## The core skills: each stays in the listing of the system prompt.
 # catalog_keep = ["triage-inbox"]
+## A run that improves a kept skill: `lg skills improve <name>`. It edits one
+## section at a time, and the winner waits as a draft (ADR
+## a-kept-skill-improves). Only you start a run.
+# [skills.improve]
+# edits = 4                         ## per run, 1 to 12
+# tries = 3                         ## per cause, 1 to 5
+# max_trials = 200                  ## no bound by default
 
 ## The context gate: before each message, a fast decision model answers one
 ## yes or no question per skill and per catalog tool, and one line at the
@@ -331,7 +338,7 @@ bind = "127.0.0.1:3004"
 ## held-out cases (ADR a-prompt-edit-proves-itself). On with [refine].
 # [refine.optimize]
 # trials = 5                        ## per arm per case, 5 to 20
-# k = 3                             ## edits per run, one per cause
+# k = 3                             ## edits per run, at most three per cause
 # margin_percent = 10               ## how far a case mean must move
 # max_trials = 400                  ## no bound by default
 

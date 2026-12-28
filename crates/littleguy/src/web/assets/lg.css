@@ -434,18 +434,62 @@ button:disabled {
   display: none;
 }
 
-/* The chat script shows the dots until the first text of an answer. */
+/* The chat script shows what the assistant does until its text comes. */
 
 #thinking {
   display: none;
   color: var(--muted);
   padding: 0.6rem 0.2rem;
+}
+
+#thinking.on {
+  display: block;
+}
+
+#thinking .now {
+  display: flex;
   gap: 0.25rem;
   align-items: center;
 }
 
-#thinking.on {
-  display: flex;
+/* The last tool calls, one line each. A long one ends with an ellipsis. */
+#thinking .earlier,
+#thinking .steps {
+  margin: 0.35rem 0 0;
+  padding: 0;
+  font-size: 0.85rem;
+  list-style: none;
+}
+
+#thinking .earlier:empty,
+#thinking .steps:empty {
+  display: none;
+}
+
+#thinking .steps li {
+  overflow: hidden;
+  padding: 0.1rem 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#thinking .steps li::before {
+  display: inline-block;
+  width: 1.2rem;
+  content: "✓";
+}
+
+#thinking .steps li.running {
+  color: var(--text);
+}
+
+#thinking .steps li.running::before {
+  content: "›";
+}
+
+#thinking .steps li.failed::before {
+  color: var(--error);
+  content: "✗";
 }
 
 #thinking .dot,

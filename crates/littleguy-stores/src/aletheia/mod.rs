@@ -52,7 +52,7 @@ pub(crate) mod graph;
 pub mod health;
 mod index;
 mod log;
-mod loops;
+mod lookup;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
 mod paths;
@@ -292,19 +292,21 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config
 }
 
-/// The most entries that one commit puts in the write-ahead log.
+/// The entries that the write-ahead log keeps ready in memory.
 ///
 /// The engine keeps its log entries in stripes, and one commit uses one
-/// stripe. A commit larger than its stripe fails (issue #493). The engine
-/// default is 16 stripes of 1 024 entries, for many writers. This store
-/// has one writer at a time, so it takes one stripe of the same total
-/// size, and no more memory.
+/// stripe. Before AletheiaDB 0.6 a commit larger than its stripe failed
+/// (issue #493). Now it goes around the stripe, and only the limit of a
+/// transaction, 50 000 operations, stays. The engine default is 16 stripes
+/// of 1 024 entries, for many writers. This store has one writer at a time,
+/// so it takes one stripe of the same total size, and no more memory.
 pub(super) const LOG_ENTRIES: usize = 16 * 1_024;
 
-// A commit adds a begin and a commit entry to its writes.
+// A chunk fits the stripe. A commit adds a begin and a commit entry to its
+// writes.
 const _: () = assert!(edges::EDGES_PER_WRITE + 2 < LOG_ENTRIES);
 
-/// The engine settings of the write-ahead log. A commit holds up to
+/// The engine settings of the write-ahead log. One stripe holds
 /// [`LOG_ENTRIES`], and each write syncs the log on its own thread (ADR
 /// `the-memory-log-syncs-on-the-write`).
 ///
@@ -418,7 +420,6 @@ impl AletheiaStores {
         // A killed daemon can leave the folders of its copies.
         #[cfg(feature = "explore-copy")]
         projection::sweep(dir)?;
-        Self::mend(dir).await?;
         reembed::settle(dir, &embedder).await?;
         let path = dir.to_string_lossy().into_owned();
         match Self::start(
@@ -539,19 +540,6 @@ impl AletheiaStores {
         .await
     }
 
-    /// Breaks each loop in the version history of the closed directory
-    /// `dir`, and gives the number of loops (ADR
-    /// `a-looped-history-mends-at-open`). [`open`](Self::open) does it
-    /// itself. Call it before a fleet opens the directory, with the lock of
-    /// the home held: an open of a looped history never ends.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a looped history does not save.
-    pub async fn mend(dir: &Path) -> std::io::Result<usize> {
-        loops::mend_blocking(dir).await
-    }
-
     /// Finishes a move to new embeddings that a crash left in `dir`. It
     /// does nothing when no move is in flight.
     ///
@@ -630,11 +618,7 @@ impl AletheiaStores {
             _lock: lock,
         };
         let embedded_ms = named("the check of the embedder", store.check_meta().await)?;
-        #[cfg(feature = "entity-graph")]
-        named(
-            "the index of the entities",
-            entities::index(&store.db).await,
-        )?;
+        named("the index of the lookups", lookup::index(&store.db).await)?;
         named(
             "the mark of the mentions",
             store.mark_mentions(cfg!(feature = "entity-graph")).await,
@@ -1989,8 +1973,8 @@ impl AletheiaStores {
             scopes.push((scope.clone(), encoded, blocks.clone()));
         }
         let edits = rows.edits;
-        // The error names the counts, because a commit has a limit
-        // ([`LOG_ENTRIES`]).
+        // The error names the counts, because a transaction has a limit of
+        // 50 000 operations.
         let counts = format!(
             "{} edit keys, {} scopes, {} episode logs, {} clear records",
             edits.len(),

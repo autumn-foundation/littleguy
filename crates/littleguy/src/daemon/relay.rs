@@ -37,9 +37,23 @@ pub enum RelayAnswer {
 pub struct RelayInbox {
     chats: Arc<Chats>,
     jobs: mpsc::Sender<Sent>,
+    /// The way to the side threads, whose requests a press can decide.
+    #[cfg(feature = "thread-notices")]
+    handle: Handle,
 }
 
 impl RelayInbox {
+    /// The inbox that answers through `chats`, on the job loop of `handle`.
+    #[must_use]
+    pub(super) fn new(chats: Arc<Chats>, handle: &Handle) -> Self {
+        Self {
+            chats,
+            jobs: handle.tx.clone(),
+            #[cfg(feature = "thread-notices")]
+            handle: handle.clone(),
+        }
+    }
+
     /// Runs one message on `service`, and sends its reply through the
     /// relay. Its message id is the key of its op, so a retry from zerg
     /// runs nothing new and sends the last answer.
@@ -69,17 +83,44 @@ impl RelayInbox {
             custom_id,
             channel_id,
         };
+        #[cfg(feature = "thread-notices")]
+        let custom_id = press.custom_id.clone();
         let answer = decide_press(&self.jobs, press).await?;
         // The job loop runs one job at a time. So the status comes after
         // the press job resumed the approved run and sent its replies. The
         // hook stays open until then, which keeps the Sprite awake for the
         // resumed work.
-        let status = self.status().await?;
+        // A side thread runs beside that loop, so the hook waits for its
+        // turn here (ADR `a-side-thread-asks-in-the-chat`).
+        #[cfg(feature = "thread-notices")]
+        let beside = self.after_thread(&answer, &custom_id).await;
+        #[cfg(not(feature = "thread-notices"))]
+        let beside = None;
+        let status = match beside {
+            Some(status) => status,
+            None => self.status().await?,
+        };
         let answer = match answer {
             gate::PressAnswer::Update(text) => RelayAnswer::Update(text),
             gate::PressAnswer::Private(text) => RelayAnswer::Private(text),
         };
         Some((answer, status))
+    }
+
+    /// The status after the turn that a press on the request of a side
+    /// thread started. `None` when the main chat asked, or when the press
+    /// told only the presser something and started nothing.
+    #[cfg(feature = "thread-notices")]
+    async fn after_thread(&self, answer: &gate::PressAnswer, press: &str) -> Option<HookStatus> {
+        if matches!(answer, gate::PressAnswer::Private(_)) {
+            return None;
+        }
+        let threads = Arc::clone(self.handle.reads.as_ref()?.threads()?);
+        if threads.rested(press).await {
+            Some(self.handle.status_beside().await)
+        } else {
+            None
+        }
     }
 
     /// The next wake and the waiting counts, after the jobs that wait now.
@@ -99,9 +140,6 @@ impl Daemon {
     /// The inbox of the relay hooks, through the job loop of `handle`.
     #[must_use]
     pub fn relay_inbox(&self, handle: &Handle) -> RelayInbox {
-        RelayInbox {
-            chats: Arc::clone(&self.chats),
-            jobs: handle.tx.clone(),
-        }
+        RelayInbox::new(Arc::clone(&self.chats), handle)
     }
 }

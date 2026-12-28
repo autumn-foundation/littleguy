@@ -4,14 +4,16 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Outcome;
 use littleguy_core::mutant_plan::ArmReport;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::RunState;
+use tokio::sync::{Notify, watch};
 
-use super::{ArmCall, MutantTool, Pass, Settings, pass};
+use super::{ArmCall, COPY_WAIT, MutantTool, Pass, Settings, first_copy, pass, run_forever};
 use crate::projects::gate::tests::{gated, push};
 use crate::projects::tests::Rig;
 
@@ -805,4 +807,66 @@ async fn a_late_run_ends_its_build_and_keeps_the_outcomes() {
     // The test that ran would end by now, and write its file.
     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
     assert!(!call.dir.join("ended").exists(), "the build lives on");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_copy_ends_the_wait() {
+    let begun = tokio::time::Instant::now();
+    // With no replica there is no copy to wait for.
+    first_copy(None).await;
+    let (tx, rx) = watch::channel(true);
+    first_copy(Some(rx)).await;
+    assert_eq!(begun.elapsed(), Duration::ZERO);
+
+    tx.send_replace(false);
+    let wait = tokio::spawn(first_copy(Some(tx.subscribe())));
+    tokio::time::sleep(Duration::from_mins(10)).await;
+    assert!(!wait.is_finished(), "the copy still runs");
+    tx.send_replace(true);
+    wait.await.unwrap();
+    assert_eq!(begun.elapsed(), Duration::from_mins(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_that_never_comes_does_not_hold_the_gate_for_good() {
+    let begun = tokio::time::Instant::now();
+    let (tx, rx) = watch::channel(false);
+    first_copy(Some(rx)).await;
+    assert_eq!(begun.elapsed(), COPY_WAIT);
+    // A shipper that stopped sends no copy.
+    let rx = tx.subscribe();
+    drop(tx);
+    first_copy(Some(rx)).await;
+    assert_eq!(begun.elapsed(), COPY_WAIT);
+}
+
+#[tokio::test]
+async fn a_queued_run_starts_after_the_first_copy() {
+    let (rig, stores, _) = queued(true).await;
+    let (settings, tool) = setup(
+        &rig,
+        Fake {
+            names: names(1),
+            ..Fake::default()
+        },
+    );
+    let (_settings, current) = watch::channel(Some(settings));
+    let (copied, held) = watch::channel(false);
+    let runner = tokio::spawn(run_forever(
+        stores,
+        current,
+        Arc::new(Notify::new()),
+        Some(held),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(tool.calls.lock().unwrap().is_empty(), "it ran too early");
+    copied.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while tool.calls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    runner.abort();
 }

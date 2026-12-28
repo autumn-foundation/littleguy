@@ -110,7 +110,7 @@ fn fixture_with(backend: GateBackend, running: u32) -> Fixture {
     let runtime = Arc::new(SandboxRuntime::new(Arc::new(backend), policy).unwrap());
     let waker = Arc::new(FakeWaker::default());
     let jobs = Arc::new(Jobs::new(
-        runtime,
+        Some(runtime),
         running,
         Some(Arc::clone(&waker) as Arc<dyn Waker>),
         false,
@@ -122,8 +122,18 @@ fn fixture(running: u32) -> Fixture {
     fixture_with(GateBackend::new(0), running)
 }
 
+/// The places of a config with `[jobs]` and no project Sprite.
+const fn in_sandbox() -> Places {
+    Places {
+        sandbox: true,
+        #[cfg(feature = "project-sprite")]
+        projects: None,
+    }
+}
+
 fn job(code: &str) -> StartJob {
     StartJob {
+        project: None,
         runtime: String::from("sh"),
         code: code.to_owned(),
         args: Vec::new(),
@@ -444,7 +454,7 @@ fn ids_carry_the_start_in_base_36() {
 #[tokio::test]
 async fn the_tools_offer_the_runtimes_and_the_effect_of_run_code() {
     let f = fixture(2);
-    let tools = tools(&f.jobs);
+    let tools = tools(&f.jobs, &in_sandbox());
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     assert_eq!(names, ["start_job", "job_status", "job_wait", "job_cancel"]);
     let start = &tools[0];
@@ -464,7 +474,7 @@ async fn the_tools_offer_the_runtimes_and_the_effect_of_run_code() {
 #[tokio::test]
 async fn the_start_tool_runs_a_job_and_the_status_tool_lists_it() {
     let f = fixture(2);
-    let tools = tools(&f.jobs);
+    let tools = tools(&f.jobs, &in_sandbox());
     let ctx = ToolContext::new(
         autumn_harvest_agent::RunId::new("run-1"),
         String::from("call-1"),
@@ -503,8 +513,10 @@ fn a_status_acknowledges_only_the_end_that_it_shows() {
     let mut job = Job {
         seq: 0,
         runtime: "sh".to_owned(),
+        project: None,
         started_ms: 0,
         cancel: CancellationToken::new(),
+        live: watch::channel(String::new()).1,
         end,
         wake: Some(Booked {
             id: 7,

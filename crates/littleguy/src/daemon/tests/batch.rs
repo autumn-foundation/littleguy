@@ -204,7 +204,12 @@ async fn a_heartbeat_tick_goes_by_batch_and_a_chat_stays_live() {
 async fn the_job_of_a_person_raises_the_pace_until_it_ends() {
     let pace = Pace::shared();
     let (tx, rx) = mpsc::channel::<Sent>(4);
-    let (task, mut queued) = queue(rx, Arc::clone(&pace));
+    let (task, mut queued) = queue(
+        rx,
+        #[cfg(feature = "thread-notices")]
+        Arc::default(),
+        Arc::clone(&pace),
+    );
     let (reply, _answer) = oneshot::channel();
     tx.send(Sent::from(Job::Socket {
         uid: UID,
@@ -220,7 +225,7 @@ async fn the_job_of_a_person_raises_the_pace_until_it_ends() {
     );
     drop(job);
     assert!(!pace.hurried(), "the pace falls when the job ends");
-    let (reply, _answer) = oneshot::channel();
+    let (reply, _done) = watch::channel(None);
     tx.send(Sent::from(Job::Tick { reply })).await.unwrap();
     let job = queued.recv().await.unwrap();
     assert!(!pace.hurried(), "no person waits for a tick");

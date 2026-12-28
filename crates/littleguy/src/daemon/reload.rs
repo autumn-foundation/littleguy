@@ -709,7 +709,12 @@ impl Kit {
             #[cfg(not(feature = "followups"))]
             let waker = None;
             if let Some(jobs) = self.jobs_of(config, waker) {
-                tools = tools.with(crate::jobs::tools(&jobs));
+                let places = crate::jobs::Places {
+                    sandbox: config.jobs.is_some(),
+                    #[cfg(feature = "project-sprite")]
+                    projects: self.sprite_projects.clone(),
+                };
+                tools = tools.with(crate::jobs::tools(&jobs, &places));
             }
         }
         // The run log reads the runtime database. Its views of the tick log
@@ -999,8 +1004,11 @@ impl Kit {
     ///
     /// Returns an error when the memory store does not open.
     #[cfg(all(feature = "jobs", feature = "followups"))]
-    fn job_waker(&mut self, config: &Config) -> Result<Option<Arc<dyn crate::jobs::Waker>>> {
-        if config.jobs.is_none() || !config.tools.plans {
+    pub(super) fn job_waker(
+        &mut self,
+        config: &Config,
+    ) -> Result<Option<Arc<dyn crate::jobs::Waker>>> {
+        if !(config.jobs.is_some() || self.jobs_on_sprites()) || !config.tools.plans {
             return Ok(None);
         }
         Ok(Some(Arc::new(crate::jobs::StoredWaker {
@@ -1009,16 +1017,41 @@ impl Kit {
         })))
     }
 
-    /// The background jobs of `config`, when it has a `[jobs]` section and
-    /// the sandbox of the jobs started. The first call builds the registry,
-    /// and each later call keeps it. Each call gives it `waker`.
+    /// Whether a project has a project Sprite, where a job runs with no
+    /// `[jobs]` section.
     #[cfg(feature = "jobs")]
-    fn jobs_of(
+    #[cfg_attr(
+        not(feature = "project-sprite"),
+        expect(clippy::unused_self, reason = "this build has no project Sprites")
+    )]
+    const fn jobs_on_sprites(&self) -> bool {
+        #[cfg(feature = "project-sprite")]
+        let sprites = self.sprite_projects.is_some();
+        #[cfg(not(feature = "project-sprite"))]
+        let sprites = false;
+        sprites
+    }
+
+    /// The background jobs of `config`, when it has a `[jobs]` section and
+    /// the sandbox of the jobs started, or a project with a project Sprite.
+    /// The first call builds the registry, and each later call keeps it.
+    /// Each call gives it `waker`.
+    #[cfg(feature = "jobs")]
+    pub(super) fn jobs_of(
         &mut self,
         config: &Config,
         waker: Option<Arc<dyn crate::jobs::Waker>>,
     ) -> Option<Arc<crate::jobs::Jobs>> {
-        config.jobs?;
+        let sprites = self.jobs_on_sprites();
+        if config.jobs.is_none() && !sprites {
+            return None;
+        }
+        if config.jobs.is_some() && self.jobs_runtime.is_none() {
+            tracing::warn!("no job runs in the sandbox: it did not start");
+            if !sprites {
+                return None;
+            }
+        }
         if let Some(jobs) = &self.jobs {
             // The registry belongs to the main chat, so its waker stays.
             if !self.is_seated() {
@@ -1026,13 +1059,12 @@ impl Kit {
             }
             return Some(Arc::clone(jobs));
         }
-        let (Some(runtime), Some(section)) = (self.jobs_runtime.clone(), config.jobs) else {
-            tracing::warn!("the job tools are off: their sandbox did not start");
-            return None;
-        };
+        let running = config
+            .jobs
+            .map_or(littleguy_core::DEFAULT_JOBS_RUNNING, |jobs| jobs.running);
         let jobs = Arc::new(crate::jobs::Jobs::new(
-            runtime,
-            section.running,
+            self.jobs_runtime.clone(),
+            running,
             waker,
             true,
         ));
@@ -1221,11 +1253,9 @@ impl Kit {
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
         let tools = tools.traced(self.live.traces());
-        // An editor shows each tool call as it starts and ends (ADR
-        // `the-assistant-in-an-editor`).
-        #[cfg(feature = "acp")]
-        let tools = tools.watched(&self.live);
-        tools
+        // An editor and a chat page show each tool call as it starts and
+        // ends (ADR `the-chat-says-what-it-does`).
+        tools.watched(&self.live)
     }
 
     /// Builds the assistant and the parts around it from `config`.
@@ -1294,7 +1324,10 @@ impl Kit {
             .is_some()
             .then(|| self.guard(config, flow, runtime, always));
         let approver = config.approvals.approver.clone();
-        warn_unreachable(config, &self.services);
+        // The main chat warns once for the threads too.
+        if !self.is_seated() {
+            warn_unreachable(config, &self.services);
+        }
         refuse_left_out(config)?;
         #[cfg(any(feature = "heartbeat", feature = "reflection"))]
         let precheck = self.precheck(config, stores.as_ref());
@@ -1790,7 +1823,11 @@ impl Daemon {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.approvals = built.approvals;
-        self.approver = built.approver;
+        // A side thread reads the approver of the main chat, which only the
+        // main chat sets.
+        if !(cfg!(feature = "thread-notices") && self.kit.is_seated()) {
+            self.approver.set(built.approver);
+        }
         #[cfg(feature = "refine")]
         {
             self.refine = built.refine;

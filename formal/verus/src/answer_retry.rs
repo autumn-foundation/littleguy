@@ -89,4 +89,30 @@ pub fn next_try_ms(now_ms: i64, failed: u32) -> (r: Option<i64>)
     // mirror-end next_try_ms
 }
 
+// mirror: crates/littleguy-core/src/answer_retry.rs failed_after
+pub fn failed_after(failed: u32, due_ms: Option<i64>, now_ms: i64) -> (r: u32)
+    ensures
+        // The count never goes down, and one failure adds one at most.
+        failed <= r <= failed + 1,
+        // A failure before the next try is due does not count.
+        due_ms.is_some() && now_ms < due_ms.unwrap() ==> r == failed,
+        // Each other failure counts, until the tries stop.
+        (due_ms.is_none() || now_ms >= due_ms.unwrap()) && failed < MAX_FAILED ==> r == failed + 1,
+        // The count never passes the last send.
+        failed <= MAX_FAILED ==> r <= MAX_FAILED,
+{
+    // mirror-begin failed_after
+    match due_ms {
+        Some(due) if now_ms < due => failed,
+        _ => {
+            if failed >= MAX_FAILED {
+                failed
+            } else {
+                failed + 1
+            }
+        }
+    }
+    // mirror-end failed_after
+}
+
 } // verus!

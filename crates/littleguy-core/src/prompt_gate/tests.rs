@@ -5,6 +5,7 @@ fn case(candidate: &[u32], base: &[u32]) -> CaseScores {
     CaseScores {
         candidate: candidate.to_vec(),
         base: base.to_vec(),
+        no_harm: false,
     }
 }
 
@@ -20,6 +21,22 @@ fn an_edit_that_fixes_a_case_and_breaks_none_gains() {
     let judged = judge(&cases, 5, MARGIN, 900, 1000);
     assert_eq!(judged.verdict, Verdict::Gain);
     assert_eq!((judged.fixed, judged.broken), (1, 0));
+}
+
+#[test]
+fn a_broken_do_no_harm_case_is_no_gain_whatever_the_others_say() {
+    let fixed = || case(&[1000; 5], &[0; 5]);
+    let broken = case(&[0; 5], &[1000; 5]);
+    let mut cases = vec![fixed(), fixed(), fixed(), broken];
+    let judged = judge(&cases, 5, MARGIN, 500, 1000);
+    assert_eq!((judged.verdict, judged.harmed), (Verdict::Gain, false));
+    cases[3].no_harm = true;
+    let judged = judge(&cases, 5, MARGIN, 500, 1000);
+    assert_eq!((judged.verdict, judged.harmed), (Verdict::NoGain, true));
+    // A do-no-harm case that holds stops nothing.
+    cases[3].candidate = vec![1000; 5];
+    let judged = judge(&cases, 5, MARGIN, 500, 1000);
+    assert_eq!((judged.verdict, judged.harmed), (Verdict::Gain, false));
 }
 
 #[test]
@@ -145,11 +162,12 @@ proptest! {
     #[test]
     fn a_gain_always_means_the_ratio(
         measured: bool,
+        harmed: bool,
         fixed_n in 0_u32..50,
         broken_n in 0_u32..50,
         short: bool,
     ) {
-        let v = verdict(measured, fixed_n, broken_n, short);
+        let v = verdict(measured, harmed, fixed_n, broken_n, short);
         if v == Verdict::Gain {
             prop_assert!(measured && fixed_n > 0 && fixed_n > 2 * broken_n);
         }
@@ -158,6 +176,8 @@ proptest! {
         }
         if !measured {
             prop_assert_eq!(v, Verdict::Unmeasured);
+        } else if harmed {
+            prop_assert_eq!(v, Verdict::NoGain);
         }
     }
 
@@ -183,5 +203,32 @@ proptest! {
         let bs = sum_from(&b, 0);
         let (cn, bn) = (u32::try_from(c.len()).unwrap(), u32::try_from(b.len()).unwrap());
         prop_assert_eq!(fixed(cs, cn, bs, bn, margin), broken(bs, bn, cs, cn, margin));
+    }
+}
+
+#[test]
+fn a_candidate_that_can_only_tie_stops_unless_it_is_shorter() {
+    let base = [1000, 1000, 0];
+    assert!(can_pass(&[], 3, &base, 1000, 1000));
+    assert!(can_pass(&[1000], 2, &base, 1000, 1000));
+    // Two full scores tie the base.
+    assert!(!can_pass(&[0], 2, &base, 1000, 1000));
+    assert!(can_pass(&[0], 2, &base, 900, 1000));
+    assert!(!can_pass(&[0, 0], 1, &base, 900, 1000));
+}
+
+proptest! {
+    /// A stop never loses a candidate that would pass.
+    #[test]
+    fn a_stopped_candidate_never_passes(
+        scores in prop::collection::vec(prop::sample::select(vec![0_u32, 333, 500, 1000]), 1..12),
+        base in prop::collection::vec(prop::sample::select(vec![0_u32, 333, 500, 1000]), 1..12),
+        ran in 0_usize..12,
+        chars in 800_u64..1100,
+    ) {
+        let ran = ran.min(scores.len());
+        if screen(&scores, &base, chars, 1000) {
+            prop_assert!(can_pass(&scores[..ran], scores.len() - ran, &base, chars, 1000));
+        }
     }
 }

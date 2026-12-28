@@ -205,7 +205,6 @@ mod wake;
 mod wake_tool;
 #[cfg(feature = "research")]
 mod warm;
-#[cfg(feature = "acp")]
 mod watched;
 mod web;
 mod window;
@@ -956,6 +955,15 @@ enum SkillsCommand {
         #[arg(long, value_name = "FILE", requires = "edit")]
         file: Option<PathBuf>,
     },
+    /// Improve a kept skill (ADR `a-kept-skill-improves`): a run edits one
+    /// section at a time and keeps an edit only when it wins on test cases
+    /// from your messages that it never read. The winner waits as a draft.
+    /// With no skill, print what a run of each skill would learn from and
+    /// cost. `lg refine run` follows a run.
+    Improve {
+        /// The skill to improve.
+        name: Option<String>,
+    },
     /// Print the metaskill: the guide that a task skill is written from
     /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
     /// proposed. With `--write`, check the text of a file and write it as
@@ -1013,6 +1021,12 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
             ask(socket, &Request::DropSessionCase { id }).await
         }
         SkillsCommand::Cases { name, .. } => ask(socket, &Request::SessionCases { name }).await,
+        SkillsCommand::Improve { name: Some(name) } => {
+            ask(socket, &Request::ImproveSkill { name, key: None }).await
+        }
+        SkillsCommand::Improve { name: None } => {
+            ask(socket, &Request::SkillImprovements { name: None }).await
+        }
         SkillsCommand::Metaskill {
             write: Some(file), ..
         } => {
@@ -2936,7 +2950,11 @@ async fn start_owner(
         // The runtime is open now, so it can ship beside its tenant (ADR 0053).
         #[cfg(feature = "durability")]
         if let Some(host) = durable {
-            host.durability.ship_runtime()?;
+            let copied = host.durability.ship_runtime()?;
+            #[cfg(feature = "mutants")]
+            daemon.hold_mutants(copied);
+            #[cfg(not(feature = "mutants"))]
+            drop(copied);
         }
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).
@@ -3115,6 +3133,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     };
     let file = config_file(args.config.as_deref(), env, &db);
     log_start(&args, &config, &db, &socket);
+    #[cfg(all(feature = "otel", feature = "disk"))]
+    telemetry::metrics::watch_disk(db.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move

@@ -265,6 +265,26 @@ impl Git {
         })
     }
 
+    /// The current remote branch heads, or none if the listing is unavailable
+    /// or incomplete. Cleanup must not rely on a truncated response.
+    #[cfg(feature = "subthreads")]
+    pub(super) async fn remote_heads(&self) -> Option<String> {
+        let mut stdout = Vec::new();
+        let mut cut = false;
+        let (ok, _) = self
+            .spawn(&["ls-remote", "--heads", &self.url], true, &mut |part| {
+                cut |= part.len() > MAX_OUTPUT.saturating_sub(stdout.len());
+                keep(&mut stdout, part, MAX_OUTPUT);
+                ControlFlow::Continue(())
+            })
+            .await
+            .ok()?;
+        if !ok || cut {
+            return None;
+        }
+        String::from_utf8(stdout).ok()
+    }
+
     /// The whole stdout of a local `git` call, as bytes: no cut and no
     /// redaction. Each check reads it, so it must see every byte.
     ///

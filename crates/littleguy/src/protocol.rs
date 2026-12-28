@@ -105,6 +105,11 @@ pub enum Request {
         message_id: String,
         /// The text.
         text: String,
+        /// Whether the stream has a [`Piece::Tool`] line for each tool call
+        /// (ADR `the-chat-says-what-it-does`). An older client reads a line
+        /// that it does not know as the answer, so it must ask.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tools: bool,
     },
     /// A message for the assistant from an editor such as Zed, through `lg
     /// acp` (ADR `the-assistant-in-an-editor`). It streams as `chat_stream`
@@ -872,6 +877,24 @@ pub enum Request {
         /// The case.
         id: littleguy_core::SessionCaseId,
     },
+    /// What a run that improves each kept skill would learn from and cost,
+    /// and the newest runs (ADR `a-kept-skill-improves`). It changes
+    /// nothing. Only the owner may.
+    SkillImprovements {
+        /// The skill, or every kept skill.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Start a run that improves the kept skill `name`. Its winner waits as
+    /// a draft. Answers with [`Response::PromptRunQueued`], and
+    /// [`Request::PromptRun`] shows the run. Only the owner may.
+    ImproveSkill {
+        /// The skill.
+        name: String,
+        /// The key of the request, as in [`Request::PromptOptimize`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<MessageId>,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -1201,8 +1224,11 @@ pub struct PromptCaseEntry {
 pub struct PromptRunEntry {
     /// Its number.
     pub id: i64,
-    /// `optimize`, `check` or `measure`.
+    /// `optimize`, `check`, `measure` or `improve`.
     pub kind: String,
+    /// The skill that an `improve` run edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
     /// Why it ran, such as `owner` or `model changed`.
     pub reason: String,
     /// `queued`, `running`, `gain`, `trim`, `no_gain` or `unmeasured`.
@@ -1217,7 +1243,8 @@ pub struct PromptRunEntry {
     /// Why it ended as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The overlay version that it stored for the owner, if any.
+    /// The overlay version that it stored for the owner, or the draft of an
+    /// `improve` run, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
     /// When it was queued, in ms.
@@ -1361,6 +1388,44 @@ pub struct SessionCaseEntry {
     pub quote: Option<String>,
     /// When it joined, in epoch milliseconds.
     pub created_ms: i64,
+}
+
+/// What a run that improves one kept skill would learn from and cost (ADR
+/// `a-kept-skill-improves`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillImproveEntry {
+    /// The skill.
+    pub name: String,
+    /// The cases from past messages that a run learns from.
+    pub train: u32,
+    /// The cases from past messages that judge it.
+    pub held_out: u32,
+    /// The corrections of the owner since the last run. They say when a run
+    /// is worth its cost.
+    pub new_corrections: u32,
+    /// The most trials of a run.
+    pub trials: u64,
+    /// The bound of `[skills.improve] max_trials`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trials: Option<u32>,
+    /// The mean cost of a recent trial, in micro dollars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_trial_usd_micros: Option<u64>,
+    /// Why a run cannot start now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    /// How many of the newest runs each held-out case judged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<CaseUse>,
+}
+
+/// How often one case from a past message judged a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseUse {
+    /// The case.
+    pub case: littleguy_core::SessionCaseId,
+    /// The runs.
+    pub runs: u32,
 }
 
 /// How the gate stands (ADR `a-skill-proves-its-gain`).
@@ -2619,7 +2684,8 @@ pub enum Piece {
         /// The text.
         text: String,
     },
-    /// A tool call starts or ends. Only an `editor_chat` gets it.
+    /// A tool call starts or ends. An `editor_chat` gets it, and a
+    /// `chat_stream` that asks with `tools`.
     Tool(ToolPiece),
     /// The op asks the editor to read or write its files. The bridge does
     /// it and sends an `editor_answer`.
@@ -2765,7 +2831,7 @@ pub enum ToolPhase {
     Failed,
 }
 
-/// A tool call of an op, as an editor shows it.
+/// A tool call of an op, as an editor or a chat page shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
     /// The key of the call: its run, its round and its provider id. The
@@ -2778,18 +2844,21 @@ pub struct ToolPiece {
     pub effect: String,
     /// What the call does now.
     pub phase: ToolPhase,
+    /// What the call does, as one short line for a person. Only a start
+    /// has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     /// The arguments as compact JSON, cut to
-    /// [`MAX_TOOL_PIECE_CHARS`]. Only a start has them.
+    /// [`MAX_TOOL_PIECE_CHARS`]. Only a start for an editor has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     /// The result or the error, cut to [`MAX_TOOL_PIECE_CHARS`]. Only an
-    /// end has it.
+    /// end for an editor has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
 }
 
 /// The most characters of the input or the output of a [`ToolPiece`].
-#[cfg(feature = "acp")]
 pub const MAX_TOOL_PIECE_CHARS: usize = 2_000;
 
 /// What one op spent: the model calls that its drive recorded in the cost
@@ -3460,6 +3529,13 @@ pub enum Response {
         /// The cases, newest first for each skill.
         cases: Vec<SessionCaseEntry>,
     },
+    /// The runs that improve a kept skill.
+    SkillImprovements {
+        /// The kept skills, by name.
+        skills: Vec<SkillImproveEntry>,
+        /// The newest runs, newest first.
+        runs: Vec<PromptRunEntry>,
+    },
     /// The metaskill of the agent.
     Metaskill {
         /// The text, and whether it is the one that lg ships.
@@ -3753,7 +3829,8 @@ mod tests {
             "kind": "chat_stream", "message_id": "m-1", "text": "hello",
         }))
         .unwrap();
-        assert!(matches!(request, Request::ChatStream { .. }));
+        // An older client asks for no tool line, so it gets none.
+        assert!(matches!(request, Request::ChatStream { tools: false, .. }));
     }
 
     /// ADR `a-colleague-is-not-the-owner`: a colleague names itself on the
@@ -4071,6 +4148,54 @@ mod tests {
                 "id": 3, "skill": "note", "kind": "correction", "side": "held_out",
                 "task": "t", "checks": [{"contains": "what changed"}],
                 "quote": "start with what changed", "created_ms": 1,
+            }]})
+        );
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
+    }
+
+    /// ADR `a-kept-skill-improves`: zerg mirrors these shapes.
+    #[test]
+    fn the_improve_requests_and_answer_have_their_shape() {
+        for (request, shape) in [
+            (
+                Request::SkillImprovements { name: None },
+                serde_json::json!({"kind": "skill_improvements"}),
+            ),
+            (
+                Request::ImproveSkill {
+                    name: String::from("note"),
+                    key: None,
+                },
+                serde_json::json!({"kind": "improve_skill", "name": "note"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        let answer = Response::SkillImprovements {
+            skills: vec![SkillImproveEntry {
+                name: String::from("note"),
+                train: 4,
+                held_out: 3,
+                new_corrections: 2,
+                trials: 195,
+                max_trials: None,
+                mean_trial_usd_micros: Some(900),
+                blocked: None,
+                uses: vec![CaseUse {
+                    case: littleguy_core::SessionCaseId::new(3),
+                    runs: 1,
+                }],
+            }],
+            runs: Vec::new(),
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind": "skill_improvements", "runs": [], "skills": [{
+                "name": "note", "train": 4, "held_out": 3, "new_corrections": 2,
+                "trials": 195, "mean_trial_usd_micros": 900,
+                "uses": [{"case": 3, "runs": 1}],
             }]})
         );
         assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
@@ -4626,6 +4751,7 @@ mod tests {
                 request: Box::new(Request::ChatStream {
                     message_id: String::from("cli-1"),
                     text: String::from("hello"),
+                    tools: true,
                 }),
             },
         ] {

@@ -676,10 +676,11 @@ mod tests {
     const STARTS: &[(&str, usize, &str)] = &[
         (
             "littleguy/src/daemon.rs",
-            8,
+            9,
             "the fill, the samples and the build sweep hold each pass; the \
              queue, the accept loop and the pumps forward jobs, and the loop \
-             holds each job; a socket request comes from a session on the Sprite",
+             holds each job; the clock of the side threads starts tasks that \
+             hold; a socket request comes from a session on the Sprite",
         ),
         (
             "littleguy/src/daemon/reload.rs",
@@ -694,15 +695,15 @@ mod tests {
         ),
         (
             "littleguy/src/daemon/slack.rs",
-            2,
+            3,
             "the socket stays open while idle and must not hold; the loop \
-             holds each event",
+             holds each event, and each press has a task that holds",
         ),
         (
             "littleguy/src/daemon/discord.rs",
-            2,
+            3,
             "the gateway stays open while idle and must not hold; the loop \
-             holds each event",
+             holds each event, and each press has a task that holds",
         ),
         (
             "littleguy/src/durability.rs",

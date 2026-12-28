@@ -10,6 +10,11 @@
 //! a flood of strangers cannot grow the daemon without bound. A restart
 //! drops every code. A stranger then asks again and gets a new one.
 //!
+//! A stranger can write many messages in one code's life. A chat service
+//! limits the posts in one channel, and one loop sends them all. So
+//! [`PendingPairings::tells`] gives a stranger the same answer once in
+//! [`TELL_AGAIN_SECS`], and the owner never waits behind a stranger.
+//!
 //! [`issue_decision`] and [`is_live`] are the kernel.
 //! `formal/verus/src/pairing.rs` proves both for every input.
 
@@ -23,6 +28,10 @@ pub const PAIRING_TTL_SECS: u64 = 10 * 60;
 
 /// The most live codes at once.
 pub const MAX_PENDING: usize = 32;
+
+/// How long a stranger waits, in seconds, before a chat gives them the same
+/// answer again. A reply can get lost, so the answer comes back in time.
+pub const TELL_AGAIN_SECS: u64 = 60;
 
 /// The letters of a code: Crockford base32, with no I, L, O or U.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -139,6 +148,12 @@ pub struct Pending {
 #[derive(Debug, Clone)]
 pub struct PendingPairings {
     by_code: BTreeMap<PairingCode, Pending>,
+    /// When a chat last gave each live code to its stranger. It holds only
+    /// live codes, so it is as small as `by_code`.
+    told: BTreeMap<PairingCode, u64>,
+    /// When a chat last said that too many codes are live. All strangers
+    /// share it, because a refused one leaves no entry.
+    refused: Option<u64>,
     ttl: u64,
     cap: usize,
 }
@@ -155,6 +170,8 @@ impl PendingPairings {
     pub const fn new(ttl: u64, cap: usize) -> Self {
         Self {
             by_code: BTreeMap::new(),
+            told: BTreeMap::new(),
+            refused: None,
             ttl,
             cap,
         }
@@ -197,6 +214,32 @@ impl PendingPairings {
                 Some(code)
             }
         }
+    }
+
+    /// Whether a chat gives a stranger the answer of [`Self::issue`] at
+    /// `now`: their `code`, or `None` when too many codes are live. A yes
+    /// counts as given.
+    ///
+    /// The same answer goes out once in [`TELL_AGAIN_SECS`]. So strangers
+    /// make one reply for each live code and one refusal in that time,
+    /// however many messages they send.
+    pub fn tells(&mut self, code: Option<&PairingCode>, now: u64) -> bool {
+        let last = match code {
+            Some(code) => self.told.get(code).copied(),
+            None => self.refused,
+        };
+        if last.is_some_and(|at| is_live(at, now, TELL_AGAIN_SECS)) {
+            return false;
+        }
+        match code {
+            Some(code) => {
+                let by_code = &self.by_code;
+                self.told.retain(|code, _| by_code.contains_key(code));
+                self.told.insert(code.clone(), now);
+            }
+            None => self.refused = Some(now),
+        }
+        true
     }
 
     /// Takes the stranger of `code` out of the registry. An expired or
@@ -299,6 +342,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stranger_reads_the_same_answer_once_in_a_while() {
+        let mut codes = PendingPairings::new(600, 1);
+        let mut fresh = counter();
+        let code = codes.issue(pending("discord:1", 100), &mut fresh);
+        assert!(codes.tells(code.as_ref(), 100));
+        assert!(!codes.tells(code.as_ref(), 100 + TELL_AGAIN_SECS - 1));
+        assert!(codes.tells(code.as_ref(), 100 + TELL_AGAIN_SECS));
+        // The refusals of all strangers count together.
+        for (sender, told) in [("discord:2", true), ("discord:3", false)] {
+            let none = codes.issue(pending(sender, 170), &mut fresh);
+            assert_eq!(none, None);
+            assert_eq!(codes.tells(none.as_ref(), 170), told);
+        }
+        // A new code goes out at once.
+        let next = codes.issue(pending("discord:1", 700), &mut fresh);
+        assert_ne!(next, code);
+        assert!(codes.tells(next.as_ref(), 700));
+        assert_eq!(codes.told.len(), 1, "an old code leaves nothing");
+    }
+
+    #[test]
     fn a_clashing_code_is_drawn_again() {
         let mut codes = PendingPairings::new(60, 4);
         let same = PairingCode::from_random([1, 2, 3, 4, 5]);
@@ -353,6 +417,22 @@ mod tests {
                 let _ = codes.issue(pending(&format!("discord:{sender}"), at), &mut fresh);
                 prop_assert!(codes.live(at) <= cap);
             }
+        }
+
+        /// The replies to strangers have a bound that no message count moves.
+        #[test]
+        fn strangers_make_few_replies(
+            senders in proptest::collection::vec(0_u8..20, 1..200),
+            cap in 1_usize..6,
+        ) {
+            let mut codes = PendingPairings::new(1_000, cap);
+            let mut fresh = counter();
+            let mut replies = 0;
+            for sender in senders {
+                let code = codes.issue(pending(&format!("discord:{sender}"), 5), &mut fresh);
+                replies += usize::from(codes.tells(code.as_ref(), 5));
+            }
+            prop_assert!(replies <= cap + 1);
         }
 
         #[test]

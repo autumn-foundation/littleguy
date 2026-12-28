@@ -94,6 +94,16 @@ async fn serving<F: Future<Output = ()> + Send + 'static>(
     daemon: Daemon,
     script: impl FnOnce(Handle) -> F,
 ) {
+    serving_with(dir, daemon, Links::default(), script).await;
+}
+
+/// [`serving`], with the chat services of `links`.
+async fn serving_with<F: Future<Output = ()> + Send + 'static>(
+    dir: &Path,
+    daemon: Daemon,
+    links: Links,
+    script: impl FnOnce(Handle) -> F,
+) {
     let listener = bind(&dir.join("lg.sock")).await.unwrap();
     let (handle, jobs) = jobs(UID);
     let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
@@ -110,10 +120,7 @@ async fn serving<F: Future<Output = ()> + Send + 'static>(
         tokio::spawn(script(handle)).await.unwrap();
         stop_tx.send(()).unwrap();
     };
-    let (served, ()) = tokio::join!(
-        run(daemon, listener, Links::default(), None, jobs, stop),
-        talk
-    );
+    let (served, ()) = tokio::join!(run(daemon, listener, links, None, jobs, stop), talk);
     served.unwrap();
 }
 
@@ -359,6 +366,30 @@ async fn a_request_before_the_loop_waits_for_the_threads() {
     assert_eq!(early.await.unwrap().get(), 1);
     stop_tx.send(()).unwrap();
     served.await.unwrap().unwrap();
+}
+
+/// A request passes as soon as the reads show the host. So the host has all
+/// that a thread opens from before anyone can see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_a_request_can_see_opens_a_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    daemon.publish();
+    let reads = daemon.reads();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let early = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        loop {
+            if let Some(threads) = reads.threads() {
+                return threads.seed().map(drop);
+            }
+            std::hint::spin_loop();
+        }
+    });
+    ready_rx.recv().unwrap();
+    let threads = daemon.start_threads();
+    early.join().unwrap().unwrap();
+    threads.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -679,6 +710,51 @@ async fn an_archive_removes_the_checkouts_of_the_thread() {
         ask(&handle, Request::SubthreadArchive { thread: one }).await;
         assert!(!projects.join("app_1").exists());
         assert!(projects.join("app_2").is_dir(), "another thread");
+    })
+    .await;
+}
+
+#[cfg(feature = "projects")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_without_remote_credentials_keeps_unverified_checkouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config(), &model);
+    daemon.kit.projects_dir.set(projects.clone());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        for (name, head) in [
+            ("dirty", Some("ref: refs/heads/none")),
+            (
+                "committed",
+                Some("0123456789012345678901234567890123456789"),
+            ),
+            ("unknown", None),
+        ] {
+            let meta = projects.join(".git").join(name).join("worktrees/1");
+            let checkout = projects.join(format!("{name}_1"));
+            std::fs::create_dir_all(&meta).unwrap();
+            std::fs::create_dir_all(&checkout).unwrap();
+            if let Some(head) = head {
+                std::fs::write(meta.join("HEAD"), head).unwrap();
+            }
+            if name == "dirty" {
+                std::fs::write(checkout.join("work.txt"), "work").unwrap();
+            }
+        }
+        ask(&handle, Request::SubthreadArchive { thread: one }).await;
+        assert!(projects.join("dirty_1/work.txt").is_file());
+        for name in ["dirty", "committed", "unknown"] {
+            assert!(projects.join(format!("{name}_1")).is_dir(), "{name}");
+            assert!(
+                projects
+                    .join(".git")
+                    .join(name)
+                    .join("worktrees/1")
+                    .is_dir()
+            );
+        }
     })
     .await;
 }
@@ -1178,6 +1254,9 @@ mod asking {
 
     use super::super::sandboxed::{CountingBackend, sandbox_config};
     use super::*;
+
+    #[cfg(all(feature = "thread-notices", feature = "discord"))]
+    mod notices;
 
     fn open_asking(dir: &Path, config: &Config, backend: &Arc<CountingBackend>) -> Daemon {
         open_with(dir, config, backend, Arc::new(MemoryModel::default()))

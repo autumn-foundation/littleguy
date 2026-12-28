@@ -6,6 +6,11 @@ Accepted, 2026-12-24. Roadmap entry
 [one-commit-fits-the-memory-log](../roadmap/one-commit-fits-the-memory-log.md).
 Issue #493: the first start on AletheiaDB failed on each try.
 
+Amended 2026-12-27: AletheiaDB 0.6.0 takes a commit that is larger than its
+stripe (AletheiaDB#4106). Only the limit of a transaction, 50 000
+operations, stays. The setting stays, because the store has one writer and
+the memory use is the same. The chunks stay below both limits.
+
 ## Context
 
 The move from `memory.db` writes every row in one transaction, so a crash

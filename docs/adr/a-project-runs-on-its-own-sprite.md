@@ -313,3 +313,11 @@ it differs from the text above, this section holds.
   missing file or of a folder (lg then lists the folder to tell them
   apart), a bundle of a large repository within the bounds, and the
   egress policy of a project Sprite.
+
+## Amendment: long runs are jobs
+
+2026-12-27. The first real runs of `cargo test` lost their link after about
+300 seconds. `run_code` on a project Sprite now takes 280 seconds at most,
+and `start_job` takes a `project` for a longer build. Read
+[ADR: Background jobs](background-jobs.md), amendment "jobs on a project
+Sprite".

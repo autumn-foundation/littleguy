@@ -900,7 +900,12 @@ async fn serve_once(
     );
     let daemon = autumn_harvest_sqlite::SqliteRuntime::open_replicated(&runtime).unwrap();
     write_runtime(&runtime, value);
-    fleet.ship_runtime().unwrap();
+    let mut copied = fleet.ship_runtime().unwrap();
+    // The first ship tells that the replica holds a copy of the file.
+    tokio::time::timeout(Duration::from_secs(30), copied.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
     drop(daemon);
     fleet.close().await;
     epoch
@@ -1466,6 +1471,32 @@ async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
     assert!(STALLED.load(std::sync::atomic::Ordering::Relaxed));
     fleet.close().await;
     assert_eq!(epoch, Some(1));
+}
+
+/// A forced move can recover the last shipped row, not the final local write.
+#[tokio::test(flavor = "multi_thread")]
+async fn forced_move_after_failed_ship_recovers_only_the_shipped_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let saved = dir.path().join("saved");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+    serve_once(&a, &replica, "lg-a", &table, "shipped").await;
+    let fleet = open_long_lease(&a, &replica, &table).await;
+    let runtime = fleet.tenant().unwrap().runtime().to_path_buf();
+    std::fs::rename(&replica, &saved).unwrap();
+    std::fs::write(&replica, b"offline").unwrap();
+    write_runtime(&runtime, "local");
+    fleet.close().await;
+    assert_eq!(table.live(), vec![String::from("lg-a")]);
+    assert_eq!(runtime_row(&runtime), "local");
+
+    std::fs::remove_file(&replica).unwrap();
+    std::fs::rename(&saved, &replica).unwrap();
+    table.give_to("lg-b");
+    let fleet = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
+    assert_eq!(runtime_row(fleet.tenant().unwrap().runtime()), "shipped");
+    fleet.close().await;
 }
 
 /// The runtime of a side thread ships while it is open, and a host with an

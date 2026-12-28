@@ -650,9 +650,6 @@ async fn open_durable_with(
     let dir = durability.memory_path()?;
     let data = dir.join(crate::durability::DATA_DIR);
     move_into_fleet(&aletheia::path_for(db), &dir, &data, &embedder).await?;
-    // An open of a looped history never ends, and the settle below can open
-    // the directory too.
-    AletheiaStores::mend(&data).await?;
     // A crash between two steps of a move can leave no `data/`, only the
     // checked copy beside it. The settle promotes it, so it runs before the
     // fleet looks for `data/`. With no journal it does nothing.
@@ -743,7 +740,6 @@ async fn move_into_fleet(
     if crate::durability::memory_exists(dir) {
         return Ok(false);
     }
-    littleguy_stores::aletheia::AletheiaStores::mend(old).await?;
     littleguy_stores::aletheia::AletheiaStores::settle(old, embedder).await?;
     if !old.is_dir() {
         return Ok(false);
@@ -1744,7 +1740,6 @@ mod tests {
             mark_entries(&*stores).await,
             vec![String::from("Mark drinks tea")]
         );
-        assert!(file.with_file_name("versions.idx.looped").exists());
         drop(stores);
         durability.close().await;
     }

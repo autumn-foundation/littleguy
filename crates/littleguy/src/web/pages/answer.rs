@@ -9,21 +9,26 @@
 //! closes the bubble of the call and opens the next one. The chat script
 //! owns the stream and mounts markstream on each bubble (`assets/chat.js`).
 //! A call that writes no text, such as a call of a tool only, gets no
-//! bubble.
+//! bubble. A `tool` event says that a tool call starts or ends (ADR
+//! `the-chat-says-what-it-does`). It changes no bubble.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 
 use autumn_plugin_markstream::sse::{Stream, StreamEvent, stream};
 use autumn_web::sse::Event;
+use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::client::render;
 use crate::daemon::live::Piece;
-use crate::protocol::Response as Answer;
+use crate::protocol::{Response as Answer, ToolPhase, ToolPiece};
 
 /// The name of the event that opens the bubble of the next model call.
 pub const EVENT_STEP: &str = "step";
+
+/// The name of the event that says that a tool call starts or ends.
+pub const EVENT_TOOL: &str = "tool";
 
 /// One event of an answer stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +37,16 @@ pub enum AnswerEvent {
     Text(StreamEvent),
     /// The bubble that is open is final. The next text goes in a new one.
     Step,
+    /// A tool call starts or ends.
+    Tool(ToolPiece),
+}
+
+/// A tool call as the chat script reads it.
+#[derive(Serialize)]
+struct ToolLine<'a> {
+    call: &'a str,
+    phase: ToolPhase,
+    about: &'a str,
 }
 
 impl From<AnswerEvent> for Event {
@@ -40,6 +55,15 @@ impl From<AnswerEvent> for Event {
             AnswerEvent::Text(event) => Self::from(event),
             // A browser does not dispatch an event with no data.
             AnswerEvent::Step => Self::default().event(EVENT_STEP).data("null"),
+            AnswerEvent::Tool(piece) => {
+                let line = ToolLine {
+                    call: &piece.call,
+                    phase: piece.phase,
+                    about: piece.about.as_deref().unwrap_or(&piece.tool),
+                };
+                let data = serde_json::to_string(&line).unwrap_or_else(|_| String::from("null"));
+                Self::default().event(EVENT_TOOL).data(data)
+            }
         }
     }
 }
@@ -172,10 +196,7 @@ pub fn answer_events(
             Feed::Open(mut pieces, mut steps) => match pieces.recv().await {
                 Some(Piece::Restart) => (steps.restart(), Feed::Open(pieces, steps)),
                 Some(Piece::Text(text)) => (steps.text(text), Feed::Open(pieces, steps)),
-                #[cfg(feature = "acp")]
-                // A page watches the text only, so no tool piece comes.
-                // One would add no text.
-                Some(Piece::Tool(_)) => (steps.text(String::new()), Feed::Open(pieces, steps)),
+                Some(Piece::Tool(piece)) => (AnswerEvent::Tool(piece), Feed::Open(pieces, steps)),
                 // A page lends no folder, so no editor call comes either.
                 #[cfg(feature = "acp")]
                 Some(Piece::EditorCall(_)) => {
@@ -310,6 +331,31 @@ mod tests {
         });
         assert_eq!(failed.len(), 2);
         assert_eq!(failed.last(), Some(&AnswerEvent::Text(StreamEvent::Error)));
+    }
+
+    #[test]
+    fn a_tool_event_says_what_the_call_does() {
+        let piece = |phase, about: Option<&str>| ToolPiece {
+            call: String::from("r/0/c"),
+            tool: String::from("run_code"),
+            effect: String::from("write"),
+            phase,
+            about: about.map(str::to_owned),
+            input: None,
+            output: None,
+        };
+        let start = piece(ToolPhase::Start, Some("Running \"make\"\nall"));
+        let text = format!("{:?}", Event::from(AnswerEvent::Tool(start)));
+        assert!(text.contains(EVENT_TOOL), "{text}");
+        assert!(text.contains("start"), "{text}");
+        assert!(text.contains("Running"), "{text}");
+        // A call with no line shows the name of its tool.
+        let end = piece(ToolPhase::Failed, None);
+        let text = format!("{:?}", Event::from(AnswerEvent::Tool(end)));
+        assert!(
+            text.contains("failed") && text.contains("run_code"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -2,15 +2,18 @@
 //!
 //! A task beside the daemon loop takes the oldest prompt run that waits.
 //! An optimize run measures the overlay that runs now on the train cases,
-//! asks the model why the worst trials failed, writes one overlay per
-//! cause, screens each on the train cases, and judges the best two on the
-//! held-out cases. `littleguy_core::prompt_gate` gives the verdict from the
+//! asks the model why the worst trials failed, and writes one edit at a
+//! time for a cause until two pass the train cases ([`search`]). It judges
+//! those two on the held-out cases. `littleguy_core::prompt_gate` gives the verdict from the
 //! held-out scores alone. The winner waits as an inactive version, and the
 //! owner activates it.
 //!
 //! A check run follows a change of the model. It measures the active
 //! overlay against a control with the prompt parts of the config, on the
 //! held-out cases.
+//!
+//! An improve run does the same for one kept skill (ADR
+//! `a-kept-skill-improves`). [`Subject`] is what differs.
 //!
 //! The trials are those of the skill evals: `lg run --trial` on a fresh
 //! temp database, with the overlay of the arm (`--overlay`) and its
@@ -25,18 +28,28 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use autumn_harvest_agent::{BoxFuture, ProfileOverlay};
 use littleguy_core::MessageId;
-use littleguy_core::config::OptimizeConfig;
-use littleguy_core::prompt_gate::{self, CaseScores, Side, Verdict};
+use littleguy_core::config::{OptimizeConfig, SkillEvalsConfig, SkillImproveConfig};
+use littleguy_core::prompt_gate::{self, CaseScores, Judgement, Side, Verdict};
 use littleguy_core::skill_gate::{Check, EvalCase, FULL};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::prompt_evals::{
-    CHECK, MEASURE, NewRun, OPTIMIZE, PromptCase, PromptRun, PromptTrial, RunEnd, TrialUsage,
+    CHECK, IMPROVE, MEASURE, NewRun, OPTIMIZE, PromptCase, PromptRun, PromptTrial, RunEnd,
+    TrialUsage,
 };
+use littleguy_stores::skill_evals::LoadObservation;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::refine::Refine;
 use crate::skill_evals::{TrialSpec, Trials};
+
+#[cfg(feature = "skill-improve")]
+pub mod improve;
+mod search;
+mod subject;
+
+use search::{Bounds, Dropped, PROMPT_TRIES};
+use subject::{Prompt, Stored, Subject};
 
 /// How often the task looks for a run that waits.
 pub const POLL: Duration = Duration::from_secs(20);
@@ -50,8 +63,11 @@ pub const MODEL_CHANGED: &str = "model changed";
 /// The reason of a run that the owner starts.
 pub const OWNER: &str = "owner";
 
-/// The most train trials that the diagnosis reads.
-pub const MAX_DIAGNOSED: usize = 15;
+/// The most of the lowest train trials that the diagnosis reads.
+pub const MAX_DIAGNOSED: usize = 10;
+
+/// The most of the best train trials that the diagnosis reads beside them.
+pub const MAX_BEST: usize = 5;
 
 /// The most hypotheses of one diagnosis.
 pub const MAX_HYPOTHESES: usize = 5;
@@ -82,10 +98,14 @@ pub const EDIT: &str = "edit";
 pub const PROMPT_ACTIVE: &str = "the active prompt version replaces the system prompt of the \
      config, so an edit of it changes nothing. Roll the version back first";
 
+/// The note of a run whose best edit broke a do-no-harm case.
+const HARMED: &str = "the best edit broke a do-no-harm case";
+
 /// The system prompt of the diagnosis.
 const DIAGNOSE_SYSTEM: &str = "You diagnose why an assistant failed test cases. Each case \
      is a task and checks on the answer: `contains` text must appear, `absent` text must not. \
-     Read the failed trials and their trajectories. Name at most five causes, the most \
+     Read the failed trials and the best trials with their trajectories. Compare them: what the \
+     best trials do is what the text must keep. Name at most five causes, the most \
      important first. Give each one a short label, the cause in one or two sentences, the ids \
      of the trials that show it, and a kind: `rule` (a rule the assistant did not follow or \
      did not know), `format` (the shape of the answer), `tool` (how it used a tool) or \
@@ -99,6 +119,10 @@ const DIAGNOSE_SYSTEM: &str = "You diagnose why an assistant failed test cases. 
 pub struct Settings {
     /// `[refine.optimize]`, or `None` with no `[refine]` section.
     pub optimize: Option<OptimizeConfig>,
+    /// `[skills.evals]`, which bounds the trials of an improve run.
+    pub evals: SkillEvalsConfig,
+    /// `[skills.improve]`.
+    pub improve: SkillImproveConfig,
     /// The skills folder of the agent.
     pub skills_dir: Option<PathBuf>,
     /// The model of the agent, as `<provider>:<name>`. A change queues a
@@ -108,6 +132,40 @@ pub struct Settings {
     pub config: String,
 }
 
+/// What bounds the trials of one run.
+struct Limits {
+    /// Whether the owner lets such a run go on.
+    on: bool,
+    /// The edits of one cause.
+    tries: u32,
+    timeout_secs: u64,
+    max_steps: u32,
+    max_trials: Option<u32>,
+}
+
+impl Settings {
+    /// What bounds the trials of `run`.
+    fn limits(&self, run: &PromptRun) -> Limits {
+        if run.kind == IMPROVE {
+            return Limits {
+                on: self.evals.on,
+                tries: self.improve.tries,
+                timeout_secs: self.evals.timeout_secs,
+                max_steps: self.evals.max_steps,
+                max_trials: self.improve.max_trials,
+            };
+        }
+        let config = self.optimize.unwrap_or_default();
+        Limits {
+            on: self.optimize.is_some_and(|config| config.on),
+            tries: PROMPT_TRIES,
+            timeout_secs: config.timeout_secs,
+            max_steps: config.max_steps,
+            max_trials: config.max_trials,
+        }
+    }
+}
+
 /// The model side of a run: the overlays and the calls. The refine state
 /// gives it. A test gives its own.
 pub trait Brain: Send + Sync {
@@ -115,8 +173,8 @@ pub trait Brain: Send + Sync {
     fn active(&self) -> BoxFuture<'_, Result<ProfileOverlay>>;
     /// The length of the prompt text of `overlay`.
     fn chars(&self, overlay: &ProfileOverlay) -> u64;
-    /// The answer of the model to the diagnosis `brief`.
-    fn diagnose<'a>(&'a self, brief: &'a str) -> BoxFuture<'a, Result<String>>;
+    /// The answer of the model to `brief` under `system`.
+    fn ask<'a>(&'a self, system: &'a str, brief: &'a str) -> BoxFuture<'a, Result<String>>;
     /// An edit of `base` that fixes the cause in `evidence`, or `None`.
     fn edit<'a>(
         &'a self,
@@ -136,8 +194,8 @@ impl Brain for Refine {
         self.prompt_chars(overlay)
     }
 
-    fn diagnose<'a>(&'a self, brief: &'a str) -> BoxFuture<'a, Result<String>> {
-        Box::pin(self.ask(DIAGNOSE_SYSTEM, brief))
+    fn ask<'a>(&'a self, system: &'a str, brief: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(Self::ask(self, system, brief))
     }
 
     fn edit<'a>(
@@ -165,6 +223,9 @@ pub enum Kind {
     Tool,
     /// A fact that it lacked. It never becomes a prompt edit.
     Knowledge,
+    /// The assistant did not load the skill, so its description is at fault.
+    /// Code gives this kind, from the load word of the trials.
+    Routing,
 }
 
 /// One cause that the diagnosis names.
@@ -192,6 +253,13 @@ pub struct RunCase {
     pub task: String,
     /// The checks of the answer.
     pub checks: Vec<Check>,
+    /// The words of the owner that corrected the reply, for a case from a
+    /// real message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// Whether the case tests that a skill does no harm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_harm: bool,
 }
 
 impl RunCase {
@@ -200,10 +268,10 @@ impl RunCase {
     }
 }
 
-/// The overlay of an arm and the length of its prompt text.
+/// The text of an arm and its length.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmText {
-    /// The overlay JSON.
+    /// The text: an overlay in JSON. The name is the one of old reports.
     pub overlay: String,
     /// The length of its prompt text.
     pub chars: u64,
@@ -224,6 +292,10 @@ pub struct Candidate {
     /// Whether it went on to the held-out cases.
     #[serde(default)]
     pub passed: bool,
+    /// Whether its train trials stopped before the last one, since it could
+    /// not pass any more. The mean is then the one of the trials that ran.
+    #[serde(default)]
+    pub stopped_early: bool,
 }
 
 /// The held-out judgement of one candidate.
@@ -241,6 +313,9 @@ pub struct HeldOut {
     pub candidate_mean: Option<u32>,
     /// The held-out mean of the base.
     pub base_mean: Option<u32>,
+    /// Whether it broke a do-no-harm case.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harmed: bool,
 }
 
 /// The state of a run, kept as its report.
@@ -267,13 +342,13 @@ pub struct Report {
     /// The causes that it named.
     #[serde(default)]
     pub hypotheses: Vec<Hypothesis>,
-    /// Whether the edits were written.
-    #[serde(default)]
-    pub edited: bool,
     /// The edits.
     #[serde(default)]
     pub candidates: Vec<Candidate>,
-    /// Whether the screen ran.
+    /// The causes that got no more edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<Dropped>,
+    /// Whether the search for edits ended.
     #[serde(default)]
     pub screened: bool,
     /// The held-out judgements.
@@ -310,9 +385,9 @@ impl Report {
             text,
             train_mean: None,
             passed: true,
+            stopped_early: false,
         });
         self.diagnosed = true;
-        self.edited = true;
         self.screened = true;
     }
 
@@ -343,6 +418,7 @@ impl Report {
         serde_json::json!({
             "causes": self.hypotheses,
             "edits": edits,
+            "dropped": self.dropped,
             "base_train_mean": self.base_train_mean,
         })
     }
@@ -435,6 +511,7 @@ pub fn queue(
 ) -> Result<Option<i64>> {
     let run = NewRun {
         kind,
+        skill: None,
         reason,
         trials: config.trials,
         margin: config.margin(),
@@ -465,6 +542,7 @@ pub fn queue_measure(
     })?;
     let run = NewRun {
         kind: MEASURE,
+        skill: None,
         reason: OWNER,
         trials: config.trials,
         margin: config.margin(),
@@ -525,15 +603,15 @@ pub async fn pass(
             note: Some(note),
             version: None,
         };
-        stores.finish_prompt_run(run.id, end, now())?;
+        finish(stores, &run, end, now())?;
         Ok(Pass::Ended)
     };
     let unmeasured = Verdict::Unmeasured.label();
     let Some(brain) = brain else {
         return end(unmeasured, "the refine loop is off: add a [refine] section");
     };
-    if !settings.optimize.is_some_and(|config| config.on) {
-        return end(unmeasured, "the prompt optimizer is off");
+    if let Some(note) = off(settings, &run) {
+        return end(unmeasured, note);
     }
     let mut report: Report = serde_json::from_str(&run.report).unwrap_or_default();
     if report.cases.is_empty() {
@@ -555,8 +633,14 @@ pub async fn pass(
             "the skills changed during the run: start it again",
         );
     }
+    let subject = subject_of(stores, settings, brain, &run, &report)?;
     let mut step = Step {
         stores,
+        subject: subject.as_ref(),
+        bounds: Bounds {
+            edits: run.k,
+            tries: settings.limits(&run).tries,
+        },
         run: &run,
         settings,
         fresh,
@@ -565,7 +649,7 @@ pub async fn pass(
         done: stores.prompt_trials(run.id)?,
         report,
     };
-    match step.go(brain).await? {
+    match step.go().await? {
         Flow::Stop => Ok(Pass::Ended),
         Flow::End {
             state,
@@ -578,12 +662,71 @@ pub async fn pass(
                 note: note.as_deref(),
                 version,
             };
-            if stores.finish_prompt_run(run.id, end, now())? {
+            if finish(stores, &run, end, now())? {
                 tracing::info!(run = run.id, kind = %run.kind, state, "a prompt run ended");
             }
             Ok(Pass::Ended)
         }
     }
+}
+
+/// Ends `run` as `end` says, and counts the verdict of a run on a skill.
+/// Returns whether it ended.
+fn finish(stores: &SqliteStores, run: &PromptRun, end: RunEnd<'_>, now_ms: i64) -> Result<bool> {
+    let verdict = end.state;
+    let ended = stores.finish_prompt_run(run.id, end, now_ms)?;
+    if let Some(skill) = run.skill.as_deref().filter(|_| ended) {
+        crate::telemetry::metrics::skill_verdict(skill, "improve", verdict);
+    }
+    Ok(ended)
+}
+
+/// Why this lg cannot work on `run`, if it cannot. A run that a build with
+/// `skill-improve` started ends here in a build without it, whether or not
+/// it has cases already.
+fn off(settings: &Settings, run: &PromptRun) -> Option<&'static str> {
+    if run.kind == IMPROVE && !cfg!(feature = "skill-improve") {
+        return Some("this lg is built without the `skill-improve` feature");
+    }
+    if settings.limits(run).on {
+        return None;
+    }
+    Some(if run.kind == IMPROVE {
+        "the skill evals are off"
+    } else {
+        "the prompt optimizer is off"
+    })
+}
+
+/// What `run` edits.
+#[cfg_attr(
+    not(feature = "skill-improve"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the build with the feature reads the store"
+    )
+)]
+fn subject_of<'a>(
+    stores: &'a SqliteStores,
+    settings: &Settings,
+    brain: &'a dyn Brain,
+    run: &PromptRun,
+    report: &Report,
+) -> Result<Box<dyn Subject + 'a>> {
+    #[cfg(feature = "skill-improve")]
+    if run.kind == IMPROVE {
+        let skill = improve::Skill::of(stores, settings, brain, run, report)?;
+        return Ok(Box::new(skill));
+    }
+    #[cfg(not(feature = "skill-improve"))]
+    let _ = (stores, run, report);
+    Ok(Box::new(Prompt {
+        brain,
+        skills: settings
+            .skills_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("lg-no-skills")),
+    }))
 }
 
 /// The digest of the skills that the trials of `settings` read now. A
@@ -610,6 +753,10 @@ async fn pin(
         skills: skills_now(settings),
         ..Report::default()
     };
+    #[cfg(feature = "skill-improve")]
+    if run.kind == IMPROVE {
+        return improve::pin(stores, settings, run, report);
+    }
     for case in cases(stores)? {
         let Ok(checks) = serde_json::from_str::<Vec<Check>>(&case.checks) else {
             continue;
@@ -620,6 +767,8 @@ async fn pin(
             side,
             task: case.task,
             checks,
+            quote: None,
+            no_harm: false,
         });
     }
     let (train, held_out) = (report.count(Side::Train), report.count(Side::HeldOut));
@@ -668,8 +817,9 @@ fn arm_text(brain: &dyn Brain, overlay: &ProfileOverlay) -> Result<ArmText> {
     })
 }
 
-/// Records the model of the trials. When it changed, the open run ends and
-/// a check run waits.
+/// Records the model of the trials. When it changed, the open run on the
+/// prompt ends and a check run waits. An improve run ends at its own pass,
+/// when it has trials on the old model.
 fn note_model(stores: &SqliteStores, settings: &Settings, now_ms: i64) -> Result<()> {
     if settings.model.is_empty() {
         return Ok(());
@@ -679,13 +829,13 @@ fn note_model(stores: &SqliteStores, settings: &Settings, now_ms: i64) -> Result
         return Ok(());
     }
     if known.is_some() {
-        if let Some(open) = stores.next_prompt_run()? {
+        if let Some(open) = stores.open_prompt_run()? {
             let end = RunEnd {
                 state: Verdict::Unmeasured.label(),
                 note: Some("the model changed during the run: start it again"),
                 version: None,
             };
-            stores.finish_prompt_run(open.id, end, now_ms)?;
+            finish(stores, &open, end, now_ms)?;
         }
         if let Some(config) = settings.optimize.filter(|config| config.on) {
             let queued = queue(stores, &config, CHECK, MODEL_CHANGED, None, now_ms)?;
@@ -721,6 +871,8 @@ impl Flow {
 /// One run in a pass.
 struct Step<'a> {
     stores: &'a SqliteStores,
+    subject: &'a dyn Subject,
+    bounds: Bounds,
     run: &'a PromptRun,
     settings: &'a Settings,
     fresh: &'a (dyn Fn() -> Settings + Sync),
@@ -731,29 +883,24 @@ struct Step<'a> {
 }
 
 impl Step<'_> {
-    async fn go(&mut self, brain: &dyn Brain) -> Result<Flow> {
+    async fn go(&mut self) -> Result<Flow> {
         let Some(base) = self.report.base.clone() else {
             return Ok(Flow::end(
                 Verdict::Unmeasured.label(),
                 "the run has no base",
             ));
         };
-        if self.run.kind == OPTIMIZE {
+        if self.run.kind == OPTIMIZE || self.run.kind == IMPROVE {
             if let Some(flow) = self.fill(&[(BASE, &base.overlay)], Side::Train).await? {
                 return Ok(flow);
             }
             if !self.report.diagnosed
-                && let Some(flow) = self.diagnose(brain).await?
-            {
-                return Ok(flow);
-            }
-            if !self.report.edited
-                && let Some(flow) = self.edit(brain, &base).await?
+                && let Some(flow) = self.diagnose().await?
             {
                 return Ok(flow);
             }
             if !self.report.screened
-                && let Some(flow) = self.screen(&base).await?
+                && let Some(flow) = self.search(&base).await?
             {
                 return Ok(flow);
             }
@@ -785,11 +932,12 @@ impl Step<'_> {
         if self.moved(&(self.fresh)()) {
             return Ok(Flow::Stop);
         }
-        self.judge(brain, &base, &survivors).await
+        self.judge(&base, &survivors).await
     }
 
     /// Runs the trials that `arms` lack on the cases of `side`, the arms in
-    /// turn. Returns how the run stops, if it does.
+    /// turn. Returns how the run stops, if it does. The train trials of an
+    /// edit end as soon as it cannot pass any more.
     async fn fill(&mut self, arms: &[(&str, &str)], side: Side) -> Result<Option<Flow>> {
         let cases: Vec<(usize, RunCase)> = self
             .report
@@ -812,10 +960,13 @@ impl Step<'_> {
                     if have > usize::try_from(round).unwrap_or(usize::MAX) {
                         continue;
                     }
+                    if arm != BASE && side == Side::Train && self.hopeless(arm) {
+                        return Ok(None);
+                    }
                     if let Some(flow) = self.stop_before_trial() {
                         return Ok(Some(flow));
                     }
-                    let trial = self.one(case, &id, side, arm, overlay, round).await;
+                    let trial = self.one(case, &id, side, arm, overlay, round).await?;
                     let Some((trial, usage)) = trial else {
                         // The config copy changed before this trial. The
                         // next pass ends the run.
@@ -839,7 +990,7 @@ impl Step<'_> {
     fn moved(&self, now: &Settings) -> bool {
         now.config != self.settings.config
             || now.model != self.settings.model
-            || !now.optimize.is_some_and(|config| config.on)
+            || !now.limits(self.run).on
             || skills_now(now) != self.report.skills
     }
 
@@ -850,7 +1001,7 @@ impl Step<'_> {
             // The next pass reads the new settings and ends the run.
             return Some(Flow::Stop);
         }
-        let cap = now.optimize.and_then(|config| config.max_trials)?;
+        let cap = now.limits(self.run).max_trials?;
         let made = u32::try_from(self.done.len()).unwrap_or(u32::MAX);
         (made >= cap).then(|| {
             Flow::end(
@@ -868,35 +1019,31 @@ impl Step<'_> {
         id: &str,
         side: Side,
         arm: &str,
-        overlay: &str,
+        text: &str,
         round: u32,
-    ) -> Option<(PromptTrial, Vec<TrialUsage>)> {
-        let config = self.settings.optimize.unwrap_or_default();
-        let skills = self
-            .settings
-            .skills_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("lg-no-skills"));
+    ) -> Result<Option<(PromptTrial, Vec<TrialUsage>)>> {
+        let limits = self.settings.limits(self.run);
+        let how = self.subject.arm(text)?;
         let started_ms = (self.now)();
         let clock = Instant::now();
         let spec = TrialSpec {
             task: &case.task,
-            skills: &skills,
+            skills: &how.skills,
             message_id: format!("prompt-{}-{id}-{arm}-{round}", self.run.id),
-            timeout_secs: config.timeout_secs,
-            max_steps: config.max_steps,
+            timeout_secs: limits.timeout_secs,
+            max_steps: limits.max_steps,
             config: &self.settings.config,
-            overlay: Some(overlay),
+            overlay: how.overlay.as_deref(),
             // Only the base trials on the train side feed the diagnosis.
             trajectory: arm == BASE && side == Side::Train,
             task_skill: false,
             shelf: false,
             mcp_meta: None,
-            target: None,
+            target: self.subject.skill(),
         };
         let result = self.trials.run(spec).await;
         if result.stale {
-            return None;
+            return Ok(None);
         }
         let usage = result.usage;
         let trial = PromptTrial {
@@ -912,8 +1059,9 @@ impl Step<'_> {
             started_ms,
             answer: Some(result.answer),
             trajectory: result.trajectory,
+            skill_load: result.skill_load.map(|seen| seen.label().to_owned()),
         };
-        Some((trial, usage))
+        Ok(Some((trial, usage)))
     }
 
     /// The train trials of `arm`, as scores.
@@ -926,7 +1074,7 @@ impl Step<'_> {
     }
 
     /// Asks the model why the worst base trials failed.
-    async fn diagnose(&mut self, brain: &dyn Brain) -> Result<Option<Flow>> {
+    async fn diagnose(&mut self) -> Result<Option<Flow>> {
         let base_scores = self.train_scores(BASE);
         self.report.base_train_mean = mean(&base_scores);
         let worst = self.worst();
@@ -940,12 +1088,23 @@ impl Step<'_> {
             .iter()
             .map(|(label, trial)| self.trial_brief(label, trial, true))
             .collect();
+        let best: Vec<serde_json::Value> = self
+            .best(&worst)
+            .iter()
+            .enumerate()
+            .map(|(n, trial)| self.trial_brief(&format!("b{}", n + 1), trial, true))
+            .collect();
         let earlier = self.history()?;
-        let brief = serde_json::json!({"failed_trials": failed, "earlier_runs": earlier});
-        let answer = brain
+        let brief = serde_json::json!({
+            "failed_trials": failed,
+            "best_trials": best,
+            "earlier_runs": earlier,
+        });
+        let answer = self
+            .subject
             .diagnose(&serde_json::to_string_pretty(&brief)?)
             .await?;
-        self.report.hypotheses = hypotheses(&answer);
+        self.report.hypotheses = routed(hypotheses(&answer), &self.worst());
         self.report.diagnosed = true;
         self.save()?;
         if self.report.hypotheses.is_empty() {
@@ -975,6 +1134,20 @@ impl Step<'_> {
             .collect()
     }
 
+    /// The highest base train trials that are not in `worst`, at most
+    /// [`MAX_BEST`].
+    fn best(&self, worst: &[(String, &PromptTrial)]) -> Vec<&PromptTrial> {
+        let mut base: Vec<&PromptTrial> = self
+            .done
+            .iter()
+            .filter(|trial| trial.arm == BASE && trial.side == Side::Train.label())
+            .filter(|trial| !worst.iter().any(|(_, low)| std::ptr::eq(*low, *trial)))
+            .collect();
+        base.sort_by_key(|trial| std::cmp::Reverse(trial.score));
+        base.truncate(MAX_BEST);
+        base
+    }
+
     /// One trial for a brief: its case, its score, its answer and, with
     /// `trajectory`, its trajectory.
     fn trial_brief(&self, label: &str, trial: &PromptTrial, trajectory: bool) -> serde_json::Value {
@@ -988,11 +1161,20 @@ impl Step<'_> {
         let mut value = serde_json::json!({
             "id": label,
             "task": case.map(|case| case.task.as_str()),
-            "checks": case.map(|case| &case.checks),
             "score": trial.score,
             "ended": trial.status == 0,
             "answer": trial.answer.as_deref().map(|text| clip(text, ANSWER_CHARS)),
         });
+        // An edit that never saw the checks cannot copy a text from them.
+        if trajectory || self.subject.editor_reads_checks() {
+            value["checks"] = serde_json::json!(case.map(|case| &case.checks));
+        }
+        if let Some(quote) = case.and_then(|case| case.quote.as_deref()) {
+            value["the_owner_said"] = quote.into();
+        }
+        if let Some(load) = trial.skill_load.as_deref() {
+            value["skill_load"] = load.into();
+        }
         if trajectory {
             value["trajectory"] = serde_json::json!(
                 trial
@@ -1006,10 +1188,14 @@ impl Step<'_> {
 
     /// The train-only view of the newest earlier optimize runs.
     fn history(&self) -> Result<Vec<serde_json::Value>> {
-        let runs = self.stores.prompt_runs(HISTORY.saturating_mul(2))?;
+        let most = HISTORY.saturating_mul(2);
+        let runs = match self.run.skill.as_deref() {
+            Some(skill) => self.stores.improve_runs(Some(skill), most)?,
+            None => self.stores.prompt_runs(most)?,
+        };
         Ok(runs
             .iter()
-            .filter(|run| run.id != self.run.id && run.kind == OPTIMIZE && !run.is_open())
+            .filter(|run| run.id != self.run.id && run.kind == self.run.kind && !run.is_open())
             .filter_map(|run| serde_json::from_str::<Report>(&run.report).ok())
             .filter(|report| report.diagnosed)
             .take(usize::try_from(HISTORY).unwrap_or(usize::MAX))
@@ -1017,127 +1203,12 @@ impl Step<'_> {
             .collect())
     }
 
-    /// Writes one edit for each of the top `k` causes that are not
-    /// knowledge.
-    async fn edit(&mut self, brain: &dyn Brain, base: &ArmText) -> Result<Option<Flow>> {
-        let overlay: ProfileOverlay = serde_json::from_str(&base.overlay)?;
-        let worst = self.worst();
-        let k = usize::try_from(self.run.k).unwrap_or(usize::MAX);
-        let chosen: Vec<(usize, Hypothesis)> = self
-            .report
-            .hypotheses
-            .iter()
-            .enumerate()
-            .filter(|(_, hypothesis)| hypothesis.kind != Kind::Knowledge)
-            .take(k)
-            .map(|(n, hypothesis)| (n, hypothesis.clone()))
-            .collect();
-        let mut briefs = Vec::with_capacity(chosen.len());
-        for (n, hypothesis) in chosen {
-            let shown: Vec<serde_json::Value> = worst
-                .iter()
-                .filter(|(label, _)| {
-                    hypothesis.trials.is_empty() || hypothesis.trials.contains(label)
-                })
-                .take(5)
-                .map(|(label, trial)| self.trial_brief(label, trial, false))
-                .collect();
-            let evidence = format!(
-                "Cause ({kind}): {label}\n{cause}\n\nFailed trials:\n{trials}",
-                kind = serde_json::to_string(&hypothesis.kind)?.trim_matches('"'),
-                label = hypothesis.label,
-                cause = hypothesis.cause,
-                trials = serde_json::to_string_pretty(&shown)?,
-            );
-            briefs.push((n, hypothesis.label.clone(), evidence));
-        }
-        for (n, label, evidence) in briefs {
-            match brain.edit(&overlay, &evidence).await {
-                Ok(Some(edit)) => {
-                    let arm = format!("c{}", self.report.candidates.len());
-                    self.report.candidates.push(Candidate {
-                        arm,
-                        hypothesis: Some(n),
-                        text: arm_text(brain, &edit)?,
-                        train_mean: None,
-                        passed: false,
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), cause = %label, "an edit was not written");
-                }
-            }
-        }
-        self.report.edited = true;
-        self.save()?;
-        if self.report.candidates.is_empty() {
-            let note = if self
-                .report
-                .hypotheses
-                .iter()
-                .all(|hypothesis| hypothesis.kind == Kind::Knowledge)
-            {
-                "every cause is knowledge: teach it as a memory fact, not a prompt rule"
-            } else {
-                "the proposer wrote no edit"
-            };
-            return Ok(Some(Flow::end(Verdict::NoGain.label(), note)));
-        }
-        Ok(None)
-    }
-
-    /// Runs each edit on the train cases, and keeps the best two that beat
-    /// the base, or tie it with a shorter prompt.
-    async fn screen(&mut self, base: &ArmText) -> Result<Option<Flow>> {
-        let arms: Vec<(String, String)> = self
-            .report
-            .candidates
-            .iter()
-            .map(|candidate| (candidate.arm.clone(), candidate.text.overlay.clone()))
-            .collect();
-        let borrowed: Vec<(&str, &str)> = arms
-            .iter()
-            .map(|(arm, overlay)| (arm.as_str(), overlay.as_str()))
-            .collect();
-        if let Some(flow) = self.fill(&borrowed, Side::Train).await? {
-            return Ok(Some(flow));
-        }
-        let base_scores = self.train_scores(BASE);
-        let mut passing: Vec<usize> = Vec::new();
-        for n in 0..self.report.candidates.len() {
-            let scores = self.train_scores(&self.report.candidates[n].arm);
-            let candidate = &mut self.report.candidates[n];
-            candidate.train_mean = mean(&scores);
-            if prompt_gate::screen(&scores, &base_scores, candidate.text.chars, base.chars) {
-                passing.push(n);
-            }
-        }
-        passing.sort_by(|&a, &b| {
-            let (a, b) = (&self.report.candidates[a], &self.report.candidates[b]);
-            b.train_mean
-                .cmp(&a.train_mean)
-                .then(a.text.chars.cmp(&b.text.chars))
-        });
-        for n in passing.into_iter().take(MAX_SURVIVORS) {
-            self.report.candidates[n].passed = true;
-        }
-        self.report.screened = true;
-        self.save()?;
-        Ok(None)
-    }
-
     /// Judges each survivor on the held-out cases, and stores the winner.
-    async fn judge(
-        &mut self,
-        brain: &dyn Brain,
-        base: &ArmText,
-        survivors: &[Candidate],
-    ) -> Result<Flow> {
-        let held_out: Vec<String> = self
+    async fn judge(&mut self, base: &ArmText, survivors: &[Candidate]) -> Result<Flow> {
+        let held_out: Vec<(String, bool)> = self
             .report
             .cases_on(Side::HeldOut)
-            .map(|(n, _)| case_id(n))
+            .map(|(n, case)| (case_id(n), case.no_harm))
             .collect();
         let silent = |arm: &str| {
             !self.done.iter().any(|trial| {
@@ -1157,13 +1228,16 @@ impl Step<'_> {
                 .map(|trial| trial.score)
                 .collect()
         };
+        // A run that a restart stopped at the store judges again.
+        self.report.held_out.clear();
         let mut judged = Vec::new();
         for candidate in survivors {
             let cases: Vec<CaseScores> = held_out
                 .iter()
-                .map(|case| CaseScores {
+                .map(|(case, no_harm)| CaseScores {
                     candidate: scores(&candidate.arm, case),
                     base: scores(BASE, case),
+                    no_harm: *no_harm,
                 })
                 .collect();
             let judgement = if silent(&candidate.arm) {
@@ -1184,6 +1258,7 @@ impl Step<'_> {
                 broken: judgement.broken,
                 candidate_mean: judgement.candidate_mean,
                 base_mean: judgement.base_mean,
+                harmed: judgement.harmed,
             });
             judged.push((candidate, judgement));
         }
@@ -1216,25 +1291,80 @@ impl Step<'_> {
         if self.run.kind == MEASURE || !judgement.verdict.adoptable() {
             return Ok(Flow::End {
                 state,
-                note: None,
+                note: judgement.harmed.then(|| HARMED.to_owned()),
                 version: None,
             });
         }
-        let overlay: ProfileOverlay = serde_json::from_str(&best.text.overlay)?;
-        let version = brain.store(&overlay).await?;
+        self.keep(best, judgement).await
+    }
+
+    /// Stores the winner `best` for the owner, and ends the run.
+    async fn keep(&mut self, best: &Candidate, judgement: &Judgement) -> Result<Flow> {
+        let why = self.why(best, judgement);
+        // The report comes first: the eval task can take the draft before
+        // this run ends, and it reads the proof here.
         self.report.winner = Some(best.arm.clone());
+        self.save()?;
+        let stored = self.subject.store(&best.text.overlay, &why).await?;
+        let (note, version) = match stored {
+            Stored::As(version) => (None, Some(version)),
+            Stored::Refused(why) => (Some(why), None),
+        };
         Ok(Flow::End {
-            state,
-            note: None,
-            version: Some(version),
+            state: judgement.verdict.label(),
+            note,
+            version,
         })
     }
 
-    fn save(&self) -> Result<()> {
-        self.stores
-            .save_prompt_run(self.run.id, &serde_json::to_string(&self.report)?)?;
-        Ok(())
+    /// The evidence of the winner `best`, for the owner.
+    fn why(&self, best: &Candidate, judgement: &Judgement) -> String {
+        let percent = |mean: Option<u32>| mean.unwrap_or_default() / 10;
+        let cause = best
+            .hypothesis
+            .and_then(|n| self.report.hypotheses.get(n))
+            .map(|cause| format!(" The cause: {}. {}", cause.label, cause.cause))
+            .unwrap_or_default();
+        format!(
+            "Run {run} compared this edit with the text in use on {cases} test cases that the \
+             edit never saw. The mean score is {with}% with the edit and {without}% without it. \
+             It fixed {fixed} and broke {broken}.{cause}",
+            run = self.run.id,
+            cases = self.report.count(Side::HeldOut),
+            with = percent(judgement.candidate_mean),
+            without = percent(judgement.base_mean),
+            fixed = judgement.fixed,
+            broken = judgement.broken,
+        )
     }
+
+    /// Saves the report. Returns whether the run is still open.
+    fn save(&self) -> Result<bool> {
+        Ok(self
+            .stores
+            .save_prompt_run(self.run.id, &serde_json::to_string(&self.report)?)?)
+    }
+}
+
+/// `causes` with the kind that the load words of the `failed` trials give.
+/// When most of the trials of a cause did not ask for the skill, no edit of
+/// its body can help. The model does not set this kind.
+fn routed(mut causes: Vec<Hypothesis>, failed: &[(String, &PromptTrial)]) -> Vec<Hypothesis> {
+    for cause in &mut causes {
+        let of_cause = failed
+            .iter()
+            .filter(|(label, _)| cause.trials.is_empty() || cause.trials.contains(label));
+        let loads: Vec<bool> = of_cause
+            .map(|(_, trial)| trial.skill_load.as_deref() == Some(LoadObservation::NotSeen.label()))
+            .collect();
+        let missed = loads.iter().filter(|&&missed| missed).count();
+        if missed * 2 > loads.len() {
+            cause.kind = Kind::Routing;
+        } else if cause.kind == Kind::Routing {
+            cause.kind = Kind::Rule;
+        }
+    }
+    causes
 }
 
 /// The order of the verdicts for the winner.

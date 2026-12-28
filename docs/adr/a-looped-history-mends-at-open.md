@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted, 2026-12-27. Roadmap entry
+Superseded, 2026-12-27. AletheiaDB 0.6.0 breaks each loop when it reads the
+history (AletheiaDB#4244), so `loops::mend` is gone. The engine makes no
+`versions.idx.looped`: it warns, and the next save writes the mended history.
+The tests that open a looped memory stay. Before that: accepted, 2026-12-27.
+Roadmap entry
 [a-stuck-start-says-so](../roadmap/a-stuck-start-says-so.md). It adds one
 exception to [a memory that does not open](a-memory-that-does-not-open.md),
 which leaves the directory as it is.

@@ -53,7 +53,20 @@ pub const SKILL_EVALS: OffLedger = OffLedger {
 pub const PROMPT_EVALS: OffLedger = OffLedger {
     label: "prompt evals",
     rows: "SELECT at_ms, model, calls, input_tokens, output_tokens, cost_usd_micros, \
-           unpriced FROM prompt_trial_usage WHERE at_ms >= ?1",
+           unpriced FROM prompt_trial_usage u WHERE at_ms >= ?1 AND NOT EXISTS \
+           (SELECT 1 FROM prompt_trials t JOIN prompt_runs r ON r.id = t.run \
+            WHERE t.id = u.trial AND r.skill IS NOT NULL)",
+};
+
+/// The calls of the trials that improve a kept skill (ADR
+/// `a-kept-skill-improves`).
+#[cfg(feature = "prompts")]
+pub const SKILL_IMPROVE: OffLedger = OffLedger {
+    label: "skill improve",
+    rows: "SELECT at_ms, model, calls, input_tokens, output_tokens, cost_usd_micros, \
+           unpriced FROM prompt_trial_usage u WHERE at_ms >= ?1 AND EXISTS \
+           (SELECT 1 FROM prompt_trials t JOIN prompt_runs r ON r.id = t.run \
+            WHERE t.id = u.trial AND r.skill IS NOT NULL)",
 };
 
 /// The vet calls, one per row. A vet with no model made no call (ADR
@@ -85,6 +98,8 @@ pub const ALL: &[OffLedger] = &[
     SKILL_EVALS,
     #[cfg(feature = "prompts")]
     PROMPT_EVALS,
+    #[cfg(feature = "prompts")]
+    SKILL_IMPROVE,
     #[cfg(feature = "skills")]
     SKILL_VETS,
     #[cfg(feature = "skills")]

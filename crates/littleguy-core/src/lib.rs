@@ -3,6 +3,7 @@
 //! The crate holds no I/O. The binary crate reads the config file and the
 //! sockets, then asks [`route`] where each inbound message goes.
 
+pub mod activity;
 pub mod addr;
 pub mod ahead;
 pub mod answer_retry;
@@ -85,6 +86,7 @@ pub mod session_case;
 pub mod shelf;
 pub mod shown_text;
 pub mod skill_chain;
+pub mod skill_edit;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;
@@ -112,17 +114,17 @@ pub mod workspace_ship;
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,
     ChatRelayConfig, CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig,
-    CouncilSplit, DiscordConfig, DiskConfig, DurabilityConfig, DurabilityOwnership, EditorConfig,
-    EmbeddingsConfig, FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig,
-    HeartbeatDelivery, HooksConfig, JobsConfig, McpServer, McpTransport, MemoryBackend,
-    MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider, ModelReasoning,
-    MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig, PlanOps, Project,
-    ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
-    RemoteToken, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
-    RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
-    SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
-    SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
-    chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
+    CouncilSplit, DEFAULT_JOBS_RUNNING, DiscordConfig, DiskConfig, DurabilityConfig,
+    DurabilityOwnership, EditorConfig, EmbeddingsConfig, FirecrackerConfig, FlowConfig,
+    FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery, HooksConfig, JobsConfig,
+    McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig,
+    ModelProvider, ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig,
+    PlanConfig, PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig,
+    RefineDimension, RemoteSanMateo, RemoteToken, Replica, ResearchConfig, ReversibilityConfig,
+    ReversibilityMode, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
+    SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig,
+    SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig,
+    UserConfig, chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
     san_mateo_integration, slack_sender, toml_as_json,
 };
 /// The shared integration table of the San Mateo crate.

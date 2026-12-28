@@ -8,7 +8,7 @@ use autumn_harvest_agent::episode::EpisodeStore;
 use autumn_harvest_agent::memory::EditKey;
 use autumn_plugin_aletheiadb::SemanticQuery;
 
-use super::graph::find_one;
+use super::graph::find_all;
 use super::index::{Index, drop_unordered};
 use super::tests::{embedder, episode, log_scope, recall};
 use super::*;
@@ -170,10 +170,16 @@ async fn an_index_that_lost_vectors_fills_again() {
 
 /// The node of the episode whose text is `text`.
 async fn node_of(db: &health::Db, text: &'static str) -> u64 {
-    db.read(move |tx| Ok(find_one(tx, EPISODE, "text", text)?.map(|node| node.id)))
-        .await
-        .unwrap()
-        .unwrap()
+    db.read(move |tx| {
+        let all = find_all(tx, EPISODE, "kind", EPISODE)?;
+        Ok(all
+            .iter()
+            .find(|node| node.properties["text"] == text)
+            .map(|node| node.id))
+    })
+    .await
+    .unwrap()
+    .unwrap()
 }
 
 #[tokio::test]

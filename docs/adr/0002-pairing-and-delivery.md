@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-06.
+Accepted, 2026-11-06. Amended 2026-12-27: a chat gives a stranger the same
+answer once a minute.
 
 ## Context
 
@@ -24,6 +25,11 @@ once live, and once from a history read after a reconnect.
 - A code lasts 10 minutes and works once. A sender that asks again gets the
   same live code. At most 32 codes are live, so a flood of strangers cannot
   grow memory.
+- A chat gives a stranger the same answer once a minute, however many
+  messages they send. One loop sends the replies of a service, and a
+  service limits the posts in one channel. A reply to each message of a
+  stranger held the answers to the owner behind it. The refusal at 32 live
+  codes goes out once a minute for all strangers together.
 - The owner redeems a code with `lg pair <code>` on the local socket. The
   daemon checks the peer credentials, so only its own user may pair.
 - `issue_decision` and `is_live` in `formal/verus/src/pairing.rs` prove the

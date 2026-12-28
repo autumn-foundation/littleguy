@@ -24,7 +24,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{
-    AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx, WriteTx, aletheiadb,
+    AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx, WriteTx,
 };
 use littleguy_core::entity::{Needle, Text, episode_ids, hop_score, key, triple, weigh};
 use serde_json::{Map, Value};
@@ -84,30 +84,6 @@ pub(super) fn outside_of(edge: &EdgeView) -> bool {
 /// A `Tool` error.
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
-}
-
-/// The property lookups of the entity graph that the engine indexes. The
-/// engine keeps no index on disk, so each open enables them again.
-const INDEXED: [(&str, &str); 3] = [(ENTITY, "eid"), (ENTITY, "scope"), (EPISODE, "scope")];
-
-/// Enables the property indexes of [`INDEXED`], so a write finds an entity,
-/// and the entities or the episodes of a scope, with no scan of the label.
-///
-/// # Errors
-///
-/// Returns an error when the engine refuses an index for another reason
-/// than that it has it already.
-pub(super) async fn index(db: &super::health::Db) -> Result<(), AletheiaDbError> {
-    db.with_engine("entity_index", |engine| {
-        for (label, property) in INDEXED {
-            match engine.property_index(label, property).enable() {
-                Err(aletheiadb::Error::FailedPrecondition(_)) | Ok(()) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok::<_, aletheiadb::Error>(())
-    })
-    .await
 }
 
 /// The entity of `name` in `scope`: the one with its key, or a new one. A

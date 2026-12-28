@@ -152,13 +152,14 @@ const ALERT_CLEARED: &str = "alert_cleared";
 
 /// Whether a prompt edit no longer helps: the newest ended run is a check
 /// with no gain, and the owner has not answered it since. A measure run
-/// tests a text that does not run, so it answers no check.
+/// tests a text that does not run, so it answers no check, and an improve
+/// run is not about the prompt.
 fn prompt_alert(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
     conn.query_row(
         "SELECT COUNT(*) FROM ( \
            SELECT id, kind, state FROM prompt_runs \
            WHERE state NOT IN ('queued', 'running', 'superseded') \
-           AND kind <> 'measure' \
+           AND kind <> 'measure' AND skill IS NULL \
            ORDER BY id DESC LIMIT 1) r \
          WHERE r.kind = 'check' AND r.state = 'no_gain' \
          AND r.id > COALESCE((SELECT CAST(value AS INTEGER) FROM prompt_meta \
@@ -439,6 +440,7 @@ mod tests {
         let queue = |kind, reason| {
             let run = NewRun {
                 kind,
+                skill: None,
                 reason,
                 trials: 5,
                 margin: 100,

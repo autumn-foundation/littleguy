@@ -127,11 +127,15 @@ conversation in the same file waits for the first one, whatever `lg` does.
   stays until the owner restores the thread. `project_drop` in the main chat
   refuses, and names the threads, while one has such work.
   A removal waits for a write that is on its way, and then counts it.
+  Before removing a linked checkout, verify that a current remote branch
+  has its commits. Cached tracking refs alone do not establish this. If the
+  remote or its history cannot be verified, keep the checkout. This is a
+  point-in-time check, not a guarantee against a later remote deletion.
 - **A project Sprite keeps one work tree.** A project with `sprite = true` has
   its files on its own Sprite, which has one work tree. There one conversation
   writes at a time: the first write of a turn takes it, `run_code` too, and
   another conversation gets an error that names the holder. The end of the
-  turn lets go. Worktrees there need a change in zerg first.
+  turn lets go, or the end of the last job that it left there. Worktrees there need a change in zerg first.
 
 ## Consequences
 
@@ -153,8 +157,9 @@ conversation in the same file waits for the first one, whatever `lg` does.
   builds. The build sweep finds them, as it finds those of the main checkout
   (ADR `old-builds-leave-the-disk`).
 - A background job that a thread starts wakes the main chat at its end.
-- An approver on Slack or Discord gets no notice of a request of a thread.
-  The pages, `lg approvals` and the zerg inbox show it.
+- An approver on Slack or Discord gets the notice of a request of a thread
+  since ADR `a-side-thread-asks-in-the-chat`. The pages, `lg approvals` and
+  the zerg inbox show it too.
 - A call of a thread that waits for a connect goes on when the owner decides
   it, not when the account connects.
 - The diary, the history and the rhythm read the main chat only. The spend

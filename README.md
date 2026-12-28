@@ -281,6 +281,12 @@ bearer_env = "ZERG_MCP_TOKEN"
 A hook that carries a `traceparent` continues its trace through the
 daemon, each run, each model call and each tool call. An MCP call sends
 the context on in its `_meta`.
+
+The metrics cover the four golden signals: latency without the pauses of a
+Sprite, traffic, errors and saturation. They also show how each skill loads
+and scores, how many model calls have a known price, and how current each
+replica is. [ADR: the-four-golden-signals](docs/adr/the-four-golden-signals.md)
+lists them.
 [ADR: opentelemetry](docs/adr/opentelemetry.md) explains the design.
 
 ## Camel routes
@@ -523,9 +529,9 @@ got. Set the old model back to roll back a move that has not switched yet
 what it removes, so `recall` no longer finds it now. The history stays, as
 AletheiaDB keeps it immutable.
 
-AletheiaDB 0.5 opens a directory of 0.4 in place, but 0.4 cannot open it
-again. To keep a way back to an older `lg`, stop `lg serve` and copy
-`memory.aletheia` before the upgrade.
+AletheiaDB 0.6 opens a directory of 0.4 or 0.5 in place. 0.5 can open it
+again, but 0.4 cannot. To keep a way back to an `lg` on 0.4, stop `lg serve`
+and copy `memory.aletheia` before the upgrade.
 
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,
@@ -2168,8 +2174,13 @@ lg threads archive 1             # lg threads restore 1 brings it back
 ```
 
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
-chat services stay with the main chat
+the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).
+
+With an `approver` in `[approvals]`, a thread that waits asks there too. The
+direct message names the thread and has the same buttons, and a press works
+at once, also while the main chat is busy
+([ADR](docs/adr/a-side-thread-asks-in-the-chat.md)).
 
 ## Hooks
 

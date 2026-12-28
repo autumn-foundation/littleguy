@@ -63,10 +63,22 @@ const MAX_EDIT_FILE: u64 = 8 * 1024 * 1024;
 pub const RUNTIMES: [&str; 4] = ["bash", "sh", "python3", "node"];
 
 /// The default wall clock of a run on a project Sprite, in seconds.
-const DEFAULT_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_TIMEOUT_SECS: u64 = if cfg!(feature = "jobs") { 240 } else { 600 };
 
 /// The longest wall clock of a run on a project Sprite, in seconds.
-const MAX_TIMEOUT_SECS: u64 = 3_600;
+///
+/// The Sprites API closed the link of two real runs after about 300 seconds,
+/// and a run ends with its link. So longer code goes to `start_job`, which
+/// needs no link. A build with no jobs keeps the bound of zerg.
+const MAX_TIMEOUT_SECS: u64 = if cfg!(feature = "jobs") { 280 } else { 3_600 };
+
+/// What a run past [`MAX_TIMEOUT_SECS`] hears.
+const LONGER: &str = if cfg!(feature = "jobs") {
+    ". Start longer code, such as a build or a whole test suite, with start_job and the same \
+     `project`"
+} else {
+    ""
+};
 
 /// The longest key of a run that zerg takes.
 const MAX_KEY: usize = 256;
@@ -647,7 +659,7 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
 
 /// The key of a run: the effect key of the call when zerg takes it, or
 /// its SHA-256 in hex.
-fn run_key(ctx: &ToolContext) -> String {
+pub(super) fn run_key(ctx: &ToolContext) -> String {
     let key = ctx.effect_key();
     if (1..=MAX_KEY).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()) {
         key
@@ -673,18 +685,14 @@ fn timeout_of(input: &Value) -> Result<u64, AgentError> {
         None => Ok(DEFAULT_TIMEOUT_SECS),
         Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Ok(secs),
         Some(_) => Err(refuse(format!(
-            "`timeout_secs` is from 1 to {MAX_TIMEOUT_SECS} on a project Sprite"
+            "`timeout_secs` is from 1 to {MAX_TIMEOUT_SECS} on a project Sprite{LONGER}"
         ))),
     }
 }
 
-/// Runs the code of `input` on the project Sprite of `project`.
-async fn run(
-    projects: &Projects,
-    project: &Project,
-    input: &Value,
-    ctx: &ToolContext,
-) -> Result<Value, AgentError> {
+/// Refuses `input` when it has a field of the sandbox that a project Sprite
+/// does not take.
+pub(super) fn refuse_fields(projects: &Projects, input: &Value) -> Result<(), AgentError> {
     for field in ["args", "stdin", "files", "env", "outputs"] {
         let given = match &input[field] {
             Value::Null => false,
@@ -707,13 +715,30 @@ async fn run(
             )));
         }
     }
-    let runtime = text(input, "runtime")?;
-    if !RUNTIMES.contains(&runtime) {
-        return Err(refuse(format!(
-            "the runtimes of a project Sprite: {}",
-            RUNTIMES.join(", ")
-        )));
+    Ok(())
+}
+
+/// Checks that `runtime` is one of a project Sprite.
+pub(super) fn check_runtime(runtime: &str) -> Result<(), AgentError> {
+    if RUNTIMES.contains(&runtime) {
+        return Ok(());
     }
+    Err(refuse(format!(
+        "the runtimes of a project Sprite: {}",
+        RUNTIMES.join(", ")
+    )))
+}
+
+/// Runs the code of `input` on the project Sprite of `project`.
+async fn run(
+    projects: &Projects,
+    project: &Project,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<Value, AgentError> {
+    refuse_fields(projects, input)?;
+    let runtime = text(input, "runtime")?;
+    check_runtime(runtime)?;
     let code = text(input, "code")?;
     let key = run_key(ctx);
     let call = RunCall {
@@ -798,7 +823,7 @@ impl SpriteCode {
         let own = format!(
             "With `project`, the code runs in the work tree of that project on its project \
              Sprite ({}), as the user `sprite`, with `runtime` ({}), `code` and \
-             `timeout_secs` (1 to {MAX_TIMEOUT_SECS}, {DEFAULT_TIMEOUT_SECS} by default). It \
+             `timeout_secs` (1 to {MAX_TIMEOUT_SECS}, {DEFAULT_TIMEOUT_SECS} by default){LONGER}. It \
              runs at once, with no approval wait. Its output is outside text. The whole \
              output goes to a log on the project Sprite, outside the work tree. {WHERE}",
             names.join(", "),

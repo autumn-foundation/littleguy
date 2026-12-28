@@ -40,12 +40,12 @@ use littleguy_core::{
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
 use crate::camel::Camel;
-use crate::chats::Chats;
+use crate::chats::{Approver, Chats};
 use crate::local;
 #[cfg(feature = "oauth")]
 use crate::oauth::Connections;
@@ -1606,7 +1606,7 @@ pub struct Daemon {
     /// The store of the calls that wait, when a call can wait.
     approvals: Option<Arc<SqliteStores>>,
     /// The chat user who decides, such as `slack:U1`.
-    approver: Option<SenderId>,
+    approver: Approver,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
     /// Where the assistant stood before the op of the last request that
@@ -1796,10 +1796,19 @@ impl Daemon {
         #[cfg(not(feature = "tick-model"))]
         let batching = crate::batch::Batching::new(extras.batch);
         let services = chat_services(discord, extras.slack);
-        let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         #[cfg(feature = "subthreads")]
         let seat = extras.seat;
+        // A side thread asks through the chat clients of the main chat.
+        #[cfg(feature = "thread-notices")]
+        let chats = seat
+            .as_ref()
+            .map(|seat| Arc::clone(&seat.chats))
+            .unwrap_or_default();
+        #[cfg(feature = "thread-notices")]
+        let shared = seat.as_ref().map(|seat| seat.approver.clone());
+        #[cfg(not(feature = "thread-notices"))]
+        let (chats, shared) = (Arc::new(Chats::default()), None);
         let mut kit = reload::Kit {
             #[cfg(all(feature = "catalog", feature = "aletheia"))]
             tool_mirror: crate::mirror::ToolMirror::default(),
@@ -1982,7 +1991,7 @@ impl Daemon {
             chats,
             clock: Arc::new(Timestamp::now),
             approvals: built.approvals,
-            approver: built.approver,
+            approver: shared.unwrap_or_else(|| Approver::new(built.approver)),
             waiting,
             op_words: None,
             op_stop: None,
@@ -2342,9 +2351,10 @@ impl Daemon {
     pub async fn handle_request(&mut self, uid: u32, request: Request) -> Response {
         let result = match request {
             // The socket server streams `chat_stream`. Here it is a chat.
-            Request::Chat { message_id, text } | Request::ChatStream { message_id, text } => {
-                self.chat_request(uid, message_id, text).await
-            }
+            Request::Chat { message_id, text }
+            | Request::ChatStream {
+                message_id, text, ..
+            } => self.chat_request(uid, message_id, text).await,
             Request::ChatFrom {
                 message_id,
                 from,
@@ -2577,6 +2587,18 @@ impl Daemon {
             | Request::EditSessionCase { .. }
             | Request::DropSessionCase { .. } => Ok(Response::Error {
                 message: crate::features::missing("test cases from past messages", "session-cases"),
+            }),
+            #[cfg(feature = "skill-improve")]
+            request @ (Request::SkillImprovements { .. } | Request::ImproveSkill { .. }) => {
+                self.improve_request(request)
+            }
+            #[cfg(not(feature = "skill-improve"))]
+            Request::SkillImprovements { .. } => Ok(Response::Off {
+                message: crate::features::missing("a run that improves a skill", "skill-improve"),
+            }),
+            #[cfg(not(feature = "skill-improve"))]
+            Request::ImproveSkill { .. } => Ok(Response::Error {
+                message: crate::features::missing("a run that improves a skill", "skill-improve"),
             }),
             request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
                 #[cfg(feature = "mutants")]
@@ -3112,7 +3134,15 @@ impl Daemon {
                 true,
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
-            Response::Pairing { code } => (pairing_text(code.as_deref()), false),
+            // One loop sends the replies of a service, so many replies to a
+            // stranger would hold the answer to the owner.
+            Response::Pairing { code } => {
+                let known = code.as_deref().and_then(PairingCode::parse);
+                if !self.pending.tells(known.as_ref(), now_secs()) {
+                    return Ok(None);
+                }
+                (pairing_text(code.as_deref()), false)
+            }
             Response::Waiting { approval, .. } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
@@ -3521,7 +3551,7 @@ impl Daemon {
             .peekable();
         known.peek().is_none()
             || known.any(|entry| {
-                self.approver.as_ref() == Some(&entry.sender)
+                self.approver.is(&entry.sender)
                     || self
                         .routing
                         .allowed(&entry.channel)
@@ -4721,15 +4751,17 @@ enum Job {
     /// A tick from outside, such as a hook that wakes a sleeping host. The
     /// answer comes once the runs block, so the caller holds the host
     /// awake while they work.
-    Tick { reply: oneshot::Sender<Ticked> },
+    Tick {
+        reply: watch::Sender<Option<Ticked>>,
+    },
     /// The next wake and the waiting counts, for a hook answer.
     Status { reply: oneshot::Sender<HookStatus> },
     /// A wake that the fleet control plane booked is due (M5.7). The daemon
-    /// books it as a wake due now, then ticks.
+    /// books it as a wake due now. The hook then ticks.
     FleetWake {
         key: String,
         note: String,
-        reply: oneshot::Sender<Result<Ticked, String>>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -4759,6 +4791,8 @@ impl Job {
 struct Sent {
     job: Job,
     from: tracing::Span,
+    /// When the job came, for its wait (ADR `the-four-golden-signals`).
+    at: std::time::Instant,
 }
 
 impl From<Job> for Sent {
@@ -4766,8 +4800,15 @@ impl From<Job> for Sent {
         Self {
             job,
             from: tracing::Span::current(),
+            at: std::time::Instant::now(),
         }
     }
+}
+
+/// Logs and counts a tick of the loop that failed.
+fn tick_failed(error: &anyhow::Error) {
+    tracing::warn!(error = %format!("{error:#}"), "a tick failed");
+    crate::telemetry::metrics::loop_error("clock");
 }
 
 /// The earlier of two times. A missing time does not count.
@@ -4785,6 +4826,52 @@ pub struct Ticked {
     pub worked: bool,
     /// The next wake and the waiting counts after the tick.
     pub status: HookStatus,
+}
+
+/// A tick from outside that waits in the job loop or runs there.
+#[derive(Debug, Clone)]
+struct OpenTick {
+    /// When the first caller asked for it.
+    since: tokio::time::Instant,
+    /// What it did, once it ends.
+    done: watch::Receiver<Option<Ticked>>,
+}
+
+impl OpenTick {
+    /// Whether the tick still waits or runs. The loop drops the sender of
+    /// a tick that it never ends, as when the daemon stops.
+    fn is_open(&self) -> bool {
+        self.done.has_changed().is_ok() && self.done.borrow().is_none()
+    }
+
+    /// Waits until the tick ends.
+    async fn ended(mut self) -> Result<Ticked> {
+        let ticked = *self
+            .done
+            .wait_for(Option::is_some)
+            .await
+            .context("the daemon dropped the tick")?;
+        ticked.context("the daemon dropped the tick")
+    }
+}
+
+/// What a caller that waits for a tick for a bounded time learns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The tick ended.
+    Done(Ticked),
+    /// The job queue stayed full, so no tick waits or runs. The caller
+    /// counts it as a failure: a hung loop with a full queue would
+    /// otherwise look like work for ever.
+    NotQueued,
+    /// The tick still waits or runs.
+    Working {
+        /// How long ago the first caller asked for it.
+        age: Duration,
+        /// What waits for the owner now, with the next wake due now, so
+        /// the caller asks again at once.
+        status: HookStatus,
+    },
 }
 
 /// What each hook answer says about a daemon.
@@ -4914,6 +5001,8 @@ pub struct Handle {
     live: Option<Arc<live::Live>>,
     /// The reads that answer beside the loop, when the daemon has them.
     reads: Option<Arc<Reads>>,
+    /// The newest tick that [`Self::hold_tick`] started.
+    open_tick: Arc<tokio::sync::Mutex<Option<OpenTick>>>,
 }
 
 impl Handle {
@@ -4996,22 +5085,28 @@ impl Handle {
     }
 
     /// Sends `text` to the assistant as the owner, and returns its pieces:
-    /// the text while the model writes it, then the answer. Without live
-    /// readers, the answer is the one piece. The chat runs to its end even
+    /// the text while the model writes it and what each tool call does, then
+    /// the answer. Without live readers, the answer is the one piece. The chat runs to its end even
     /// when the receiver goes.
     #[must_use]
     pub fn chat_live(&self, text: String) -> mpsc::Receiver<live::Piece> {
-        self.chat_live_as(crate::client::fresh_message_id(), text)
+        self.chat_live_as(crate::client::fresh_message_id(), text, true)
     }
 
     /// Sends `text` as [`Self::chat_live`] does, under the message id of
     /// the caller. A retry with the same id delivers once (the owner hook
-    /// of a control plane, ADR 0058).
+    /// of a control plane, ADR 0058). Only with `tools` does the reader
+    /// learn what each tool call does.
     #[must_use]
-    pub fn chat_live_as(&self, message_id: String, text: String) -> mpsc::Receiver<live::Piece> {
+    pub fn chat_live_as(
+        &self,
+        message_id: String,
+        text: String,
+        tools: bool,
+    ) -> mpsc::Receiver<live::Piece> {
         let (pieces, receiver) = mpsc::channel(live::LIVE_PIECES);
         if let Some(live) = &self.live {
-            live.watch(&message_id, pieces.clone());
+            live.watch(&message_id, pieces.clone(), tools);
         }
         let handle = self.clone();
         crate::sprite_task::spawn(
@@ -5150,14 +5245,14 @@ impl Handle {
         answer.await.context("the daemon dropped the request")
     }
 
-    /// Books the fleet wake `key` with its untrusted `note` as due now,
-    /// then ticks. The outer error says the daemon stops. The inner one
-    /// says why the wake was not booked.
+    /// Books the fleet wake `key` with its untrusted `note` as due now. A
+    /// tick then runs it. The outer error says the daemon stops. The inner
+    /// one says why the wake was not booked.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
-    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<Ticked, String>> {
+    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<(), String>> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Sent::from(Job::FleetWake { key, note, reply }))
@@ -5172,13 +5267,62 @@ impl Handle {
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
+    #[cfg(any(test, feature = "subthreads"))]
     pub async fn tick(&self) -> Result<Ticked> {
-        let (reply, answer) = oneshot::channel();
+        self.send_tick().await?.ended().await
+    }
+
+    /// Ticks the daemon as [`Self::tick`] does, and waits for `hold` at
+    /// most. A tick of an earlier call that is still open is the tick of
+    /// this call too. So a caller that asks again never queues a second
+    /// tick behind the first (ADR `a-long-tick-answers-early`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before the tick ends.
+    pub async fn hold_tick(&self, hold: Duration) -> Result<Held> {
+        let until = tokio::time::Instant::now() + hold;
+        // A full job queue can hold the send too.
+        let Ok(tick) = tokio::time::timeout_at(until, self.join_tick()).await else {
+            return Ok(Held::NotQueued);
+        };
+        let tick = tick?;
+        let since = tick.since;
+        if let Ok(ticked) = tokio::time::timeout_at(until, tick.ended()).await {
+            return ticked.map(Held::Done);
+        }
+        let status = self.reads.as_ref().and_then(|reads| reads.status());
+        Ok(Held::Working {
+            age: since.elapsed(),
+            status: HookStatus {
+                next_wake_ms: Some(jiff::Timestamp::now().as_millisecond()),
+                next_wake_kind: None,
+                waiting: status.and_then(|status| status.waiting),
+            },
+        })
+    }
+
+    /// The open tick of an earlier call, or a new one.
+    async fn join_tick(&self) -> Result<OpenTick> {
+        let mut open = self.open_tick.lock().await;
+        if let Some(tick) = open.as_ref().filter(|tick| tick.is_open()) {
+            return Ok(tick.clone());
+        }
+        let tick = self.send_tick().await?;
+        *open = Some(tick.clone());
+        drop(open);
+        Ok(tick)
+    }
+
+    /// Sends a new tick to the loop.
+    async fn send_tick(&self) -> Result<OpenTick> {
+        let (reply, done) = watch::channel(None);
+        let since = tokio::time::Instant::now();
         self.tx
             .send(Sent::from(Job::Tick { reply }))
             .await
             .context("the daemon is stopping")?;
-        answer.await.context("the daemon dropped the tick")
+        Ok(OpenTick { since, done })
     }
 }
 
@@ -5202,6 +5346,7 @@ pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
             uid: owner_uid,
             live: None,
             reads: None,
+            open_tick: Arc::default(),
         },
         Jobs { tx, rx },
     )
@@ -5282,15 +5427,7 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
         }
         Job::Press { press, reply } => {
             // The answer goes first: the chat waits three seconds for it.
-            let (answer, decided) = match chat_sender(press.service, &press.user_id) {
-                Ok(user) => daemon.press(&user, &press.custom_id),
-                Err(_) => (
-                    gate::PressAnswer::Private(String::from(
-                        "Only the approver can decide this request.",
-                    )),
-                    None,
-                ),
-            };
+            let (answer, decided) = daemon.take_press(&press);
             let _ = reply.send(answer);
             if let Some(record) = decided {
                 daemon
@@ -5300,7 +5437,7 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             daemon.release_held().await;
         }
         Job::Tick { reply } => {
-            let _ = reply.send(hook_tick(daemon).await);
+            let _ = reply.send(Some(hook_tick(daemon).await));
         }
         Job::Status { reply } => {
             let _ = reply.send(daemon.hook_status());
@@ -5309,12 +5446,42 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             let booked = daemon
                 .book_fleet_wake(&key, &note)
                 .map_err(|error| format!("{error:#}"));
-            let answer = match booked {
-                Ok(()) => Ok(hook_tick(daemon).await),
-                Err(error) => Err(error),
-            };
-            let _ = reply.send(answer);
+            let _ = reply.send(booked);
         }
+    }
+}
+
+impl Daemon {
+    /// The [`queue`] of the loop of this daemon.
+    #[cfg_attr(
+        not(any(feature = "batch", feature = "thread-notices")),
+        expect(
+            clippy::unused_self,
+            reason = "only the batch pace and the side threads come from the daemon"
+        )
+    )]
+    fn queue(
+        &self,
+        rx: mpsc::Receiver<Sent>,
+    ) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Queued>) {
+        queue(
+            rx,
+            #[cfg(feature = "thread-notices")]
+            self.reads(),
+            #[cfg(feature = "batch")]
+            Arc::clone(&self.kit.batching.pace),
+        )
+    }
+
+    /// The answer to `press`, and the record to drive on after it.
+    fn take_press(
+        &mut self,
+        press: &Press,
+    ) -> (gate::PressAnswer, Option<littleguy_stores::ApprovalRecord>) {
+        let Ok(user) = chat_sender(press.service, &press.user_id) else {
+            return (gate::not_the_approver(), None);
+        };
+        self.press(&user, &press.custom_id)
     }
 }
 
@@ -5454,13 +5621,22 @@ const fn job_of_person(job: &Job) -> bool {
 /// The queue between the senders of jobs and the loop. It raises `pace` as
 /// soon as the job of a person comes, while the loop may still run a tick.
 /// It ends when every sender is gone, or the loop stops.
+///
+/// A press on the request of a side thread goes to that thread, so a long
+/// turn of the main chat never holds it up (ADR
+/// `a-side-thread-asks-in-the-chat`).
 fn queue(
     mut from: mpsc::Receiver<Sent>,
+    #[cfg(feature = "thread-notices")] reads: Arc<Reads>,
     #[cfg(feature = "batch")] pace: Arc<littleguy_models::Pace>,
 ) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Queued>) {
     let (tx, rx) = mpsc::channel::<Queued>(64);
     let task = tokio::spawn(async move {
         while let Some(sent) = from.recv().await {
+            #[cfg(feature = "thread-notices")]
+            let Some(sent) = subthreads::press_beside(&reads, sent) else {
+                continue;
+            };
             #[cfg(feature = "batch")]
             let held = job_of_person(&sent.job).then(|| pace.hold());
             #[cfg(not(feature = "batch"))]
@@ -5527,16 +5703,14 @@ async fn serve(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let Jobs { tx, rx } = jobs;
-    // Each job passes a queue that marks the jobs of a person, so a tick
-    // that waits for a batch goes live (ADR `unhurried-turns-go-by-batch`).
-    #[cfg(feature = "batch")]
-    let (queue, mut rx) = queue(rx, Arc::clone(&daemon.kit.batching.pace));
-    #[cfg(not(feature = "batch"))]
-    let (queue, mut rx) = queue(rx);
     daemon.publish();
     // The side threads answer from the first connection on.
     #[cfg(feature = "subthreads")]
     let threads = daemon.start_threads();
+    // Each job passes a queue that marks the jobs of a person, so a tick
+    // that waits for a batch goes live (ADR `unhurried-turns-go-by-batch`).
+    // It starts after the side threads, so it finds the asker of each press.
+    let (queue, mut rx) = daemon.queue(rx);
     let mut tasks = vec![
         queue,
         tokio::spawn(accept_loop(
@@ -5546,6 +5720,8 @@ async fn serve(
             daemon.reads(),
         )),
     ];
+    #[cfg(feature = "subthreads")]
+    tasks.push(tokio::spawn(Arc::clone(&threads).wake_forever()));
     start_chats(&daemon, links, &tx, &mut tasks);
     start_upkeep(&mut daemon, &mut tasks);
     #[cfg(any(feature = "skills", feature = "prompt-optimizer", feature = "mutants"))]
@@ -5579,7 +5755,7 @@ async fn serve(
             queued = rx.recv() => {
                 let Some(queued) = queued else { break };
                 // A held pace stays raised while the job of a person runs.
-                let Queued { sent: Sent { job, from }, .. } = queued;
+                let Queued { sent: Sent { job, from, at }, .. } = queued;
                 // The job runs in a child of the span that sent it, so a
                 // hook and its runs are one trace (ADR `opentelemetry`).
                 let kind = job.kind();
@@ -5597,26 +5773,24 @@ async fn serve(
                             &weak,
                             uid,
                         )))
-                        .instrument(span)
+                        .instrument(span.clone())
                         .await;
                         let _ = reply.send(answer);
                     }
                     job => {
                         crate::sprite_task::while_busy(Box::pin(run_job(&mut daemon, job)))
-                            .instrument(span)
+                            .instrument(span.clone())
                             .await;
                     }
                 }
-                crate::telemetry::metrics::job(kind, started);
+                crate::telemetry::end_job(&span, kind, at, started);
             }
             _ = ticker.tick() => {
                 // A tick with nothing due ends at once and holds nothing.
                 // A tick that runs an op holds the Sprite until it ends.
                 if let Err(error) = crate::sprite_task::while_busy(Box::pin(daemon.tick())).await {
-                    tracing::warn!(error = %format!("{error:#}"), "a tick failed");
+                    tick_failed(&error);
                 }
-                #[cfg(feature = "subthreads")]
-                threads.wake_due(jiff::Timestamp::now().as_millisecond());
             }
             () = &mut stop => break,
         }
@@ -5823,9 +5997,10 @@ async fn answer_socket(
 /// What a stream of a chat shows of its message.
 #[derive(Debug, Clone)]
 enum Watch<'a> {
-    /// The text of the message with this id.
-    Text(&'a str),
-    /// The text and the tool calls of the message with this id (ADR
+    /// The text of the message with this id, and what each of its tool
+    /// calls does when the flag is set.
+    Text(&'a str, bool),
+    /// The text and the whole tool calls of the message with this id (ADR
     /// `the-assistant-in-an-editor`).
     #[cfg(feature = "acp")]
     Tools(&'a str, Option<crate::protocol::EditorFolder>),
@@ -5841,8 +6016,8 @@ async fn stream_chat(
 ) -> Result<Response> {
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
     let message_id = match watch {
-        Watch::Text(message_id) => {
-            taps.watch(message_id, pieces);
+        Watch::Text(message_id, tools) => {
+            taps.watch(message_id, pieces, tools);
             message_id
         }
         #[cfg(feature = "acp")]
@@ -5927,7 +6102,6 @@ pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
     match piece {
         live::Piece::Restart => Some(crate::protocol::Piece::Restart),
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),
-        #[cfg(feature = "acp")]
         live::Piece::Tool(piece) => Some(crate::protocol::Piece::Tool(piece)),
         #[cfg(feature = "acp")]
         live::Piece::EditorCall(call) => Some(crate::protocol::Piece::EditorCall(call)),
@@ -6014,12 +6188,16 @@ async fn respond(
         request => request,
     };
     Ok(match request {
-        Request::ChatStream { message_id, text } => {
+        Request::ChatStream {
+            message_id,
+            text,
+            tools,
+        } => {
             let request = Request::Chat {
                 message_id: message_id.clone(),
                 text,
             };
-            let watch = Watch::Text(&message_id);
+            let watch = Watch::Text(&message_id, tools);
             stream_chat(uid, request, watch, tx, taps, write).await?
         }
         #[cfg(feature = "acp")]
@@ -6234,6 +6412,8 @@ mod scripts;
 mod session_cases;
 #[cfg(feature = "shelf")]
 mod shelf;
+#[cfg(feature = "skill-improve")]
+mod skill_improve;
 #[cfg(feature = "skills")]
 mod skills;
 #[cfg(feature = "sources")]
@@ -7899,13 +8079,10 @@ mod tests {
         assert_eq!(first.track, None, "a pairing prompt moves no cursor");
         let code = code_in(&first.text);
         assert_eq!(model.calls(), 0, "a stranger runs nothing");
-        // The stranger asks again and gets the same code.
-        let again = daemon
-            .discord(&dm("1002", "111", "hello?"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(code_in(&again.text), code);
+        // The stranger asks again at once and hears nothing new. The code
+        // above still pairs them.
+        let again = daemon.discord(&dm("1002", "111", "hello?")).await.unwrap();
+        assert_eq!(again, None);
 
         let paired = daemon
             .handle_request(
@@ -14196,6 +14373,7 @@ mod tests {
     mod heartbeat_chat;
     #[cfg(feature = "held-memory")]
     mod held;
+    mod held_ticks;
     #[cfg(any(feature = "discord", feature = "sandbox"))]
     mod idle;
     // The test backend lives with the scripts, and the wake with the
@@ -14231,6 +14409,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(feature = "slack")]
+    mod stranger_replies;
     #[cfg(feature = "subthreads")]
     mod subthreads;
     #[cfg(all(

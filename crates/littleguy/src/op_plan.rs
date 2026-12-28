@@ -52,7 +52,9 @@ pub fn tool() -> Arc<dyn Tool> {
             "Keep the plan of this task: give the whole plan each time, as a list of short \
              steps, each todo, doing or done, with at most one doing. Write one when a task \
              takes more than a few steps, and update it when a step ends or the plan \
-             changes. The plan shows at the end of each request. At most {MAX_PLAN_BYTES} \
+             changes. Make this call in the same turn as the next tool call of the task, not \
+             in a turn of its own. When the last step ends, answer: the plan needs no last \
+             update. The plan shows at the end of each request. At most {MAX_PLAN_BYTES} \
              bytes."
         ),
         json!({

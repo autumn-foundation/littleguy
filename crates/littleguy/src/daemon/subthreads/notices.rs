@@ -102,7 +102,7 @@ impl Threads {
     /// Gives the press `sent` on the request `approval` to the loop of the
     /// thread `id`.
     async fn press(self: Arc<Self>, id: SubthreadId, approval: i64, sent: Sent) {
-        let Sent { job, from } = sent;
+        let Sent { job, from, at } = sent;
         let Job::Press { press, reply } = job else {
             return;
         };
@@ -117,7 +117,7 @@ impl Threads {
         match entered {
             Ok(handle) => {
                 let job = Job::Press { press, reply };
-                if handle.tx.send(Sent { job, from }).await.is_err() {
+                if handle.tx.send(Sent { job, from, at }).await.is_err() {
                     tracing::warn!(%id, approval, "a side thread closed before a press");
                 }
             }

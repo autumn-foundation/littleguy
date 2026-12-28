@@ -90,7 +90,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `jobs` | yes | `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job runs code outside the turn, with the limits of `[jobs]`, holds the Sprite while it runs, and books a wake when it ends (ADR `background-jobs`). A job with `project` runs on the project Sprite of that project, with no `[jobs]` section. Needs `sandbox`. | `base64`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `lately` | yes | `lg lately` and the Lately page: what the assistant did on its own in a window, from the tick log. A tally of each kind of tick, how many ended with no model call, and the newest ticks with their outcomes (ADR `the-owner-looks-back`). It reads the tick log of `self-debug`. | none |
 | `masking` | yes | Old tool results leave each model call: a result of more than `mask_tool_results_over` characters becomes a placeholder once the model answered its message, and so does a string of that size in the arguments of the call (ADR `old-tool-results-are-masked`). | none |
-| `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing`, `webpki-roots` |
+| `mcp` | yes | The tools of each `[[mcp.server]]`. | `futures-util`, `rmcp`, `rustls`, `serde`, `sha2`, `tracing`, `webpki-roots` |
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `mimalloc` | yes | `lg` allocates with mimalloc, not the allocator of the C library. Each thread keeps its own free lists, so the many small JSON values of a replay cost about a third fewer instructions, for about 36 MB more peak memory after 200 messages (ADR `lg-allocates-with-mimalloc`). | `mimalloc` |
 | `mutants` | no | `[projects.mutants]`: a pushed branch that changes tests runs the mutant gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`). The runner runs `cargo mutants` on the `host` backend. Needs `projects`. | `async-trait`, `axum`, `base64`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-util`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `tokio/process` |
@@ -200,9 +200,9 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `api` | no | `api_get` and `api_send`: the API of any connected provider, through a token proxy. | `url` |
 | `google` | yes | Gmail and Google Calendar, through a token proxy. | `base64` |
 | `grep-files` | yes | `grep_files`: find the lines of the workspace that match a pattern. | `regex` |
-| `mcp` | yes | The tools of each MCP server in the config. | `rmcp`, `rustls`, `tracing`, `webpki-roots` |
+| `mcp` | yes | The tools of each MCP server in the config. | `futures-util`, `rmcp`, `rustls`, `serde`, `sha2`, `tracing`, `webpki-roots` |
 | `search-notes` | yes | `search_notes`: find the files of the workspace that hold some words. | none |
-| `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `tracing`, `webpki-roots`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
+| `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `futures-util`, `rmcp`, `rustls`, `serde`, `sha2`, `tracing`, `webpki-roots`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
 | `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 
 ### `littleguy-lint`

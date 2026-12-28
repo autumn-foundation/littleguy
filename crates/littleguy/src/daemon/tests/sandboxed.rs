@@ -1644,8 +1644,8 @@ fn browser_config() -> Config {
 
 /// ADR 0033 says the mark of outside text holds across a restart, and ADR
 /// 0036 says it belongs to the conversation. `lg serve` starts with no
-/// tools of an MCP server that does not answer at start
-/// (`tools::mcp_tools`). The page of that server is still in the
+/// tools of an MCP server that does not answer at start and has no last
+/// list (`tools::mcp_tools`). The page of that server is still in the
 /// transcript, and the model still reads it. So the code that it steers
 /// still waits.
 #[tokio::test(flavor = "multi_thread")]

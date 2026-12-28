@@ -176,7 +176,7 @@ pub fn path_for(db: &Path) -> PathBuf {
 
 /// Writes `bytes` to `path` through a scratch file, a sync and a rename, so
 /// a crash leaves the old file or the new one, never half of one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let scratch = path.with_extension("json.tmp");
     let mut file = std::fs::File::create(&scratch)

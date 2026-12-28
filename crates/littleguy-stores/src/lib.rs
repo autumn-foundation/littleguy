@@ -138,6 +138,9 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
+///
+/// An older build refuses the file after that. So an upgrade only adds to the
+/// file (ADR `an-older-build-opens-no-newer-file`).
 pub const SCHEMA_VERSION: i64 = 49;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after

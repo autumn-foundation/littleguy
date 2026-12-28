@@ -161,3 +161,30 @@ confusing. The window is a fact of the model, so no key sets it now:
 - The JSON Schema leaves the key out, so the config form of zerg no
   longer shows it after a schema regen.
 - `max_request_bytes` still bounds the cap for a model that needs it.
+
+## Revision: the window is the input that the model takes (2026-12-28)
+
+An assay ran `lg run` against a provider that counts tokens (issue #766).
+It found two wrong windows. Mark chose to correct them and to keep three
+bytes a token.
+
+- **GPT-5 takes 272,000 tokens of input.** Its window of 400,000 also holds
+  128,000 tokens of answer. OpenAI and OpenRouter give the sum. So with a cap
+  for 400,000, dense tool output such as `ls -lR` passed the limit before the
+  soft mark. The table now holds the input alone. For a GPT-5 model of 400,000
+  tokens or more in the list, lg takes 128,000 off. GPT-5.4, 5.5 and 5.6 have
+  1,050,000 tokens by the same rule, so 922,000 of input. Their mini and nano
+  models stay at 272,000.
+- **Claude has one million tokens from 4.6 on.** The table gave 200,000 to
+  each `claude-` model. So with `--model claude`, the cap was 600 KB, and the
+  soft mark came near a seventh of the window. Older models keep 200,000.
+- **The engine still bounds the cap.** Three bytes for each of a million
+  tokens is 3 MB, over the 2 MiB of the engine. So the cap for a current
+  Claude model is 2 MiB: the soft mark is near 1.26 MB and the reset near
+  1.68 MB. Anthropic counts about 2.5 characters a token, so these are about
+  500,000 and 670,000 tokens. Both come before the window is full. A long op
+  sends larger requests than before. `max_request_bytes` lowers them.
+- **Dense numbers still pass the cap.** Numeric CSV holds 1.2 to 1.6 bytes a
+  token, so a long op that reads only that can end as `window_full` on a
+  128,000 window. Side threads, `sweep`, jobs and reads in parts keep such
+  data out of the conversation. So the three bytes stay.

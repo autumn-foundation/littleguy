@@ -98,13 +98,14 @@ pub fn resolve_or_default(name: Option<&str>, listed: Option<&HashMap<String, u6
 }
 
 /// The window from the model list `listed` or the table, for the model
-/// `name`.
+/// `name`. The list counts the answer of a GPT-5 model too, so the window
+/// is the part of it that the model takes as input.
 #[must_use]
 pub fn resolve(name: Option<&str>, listed: Option<&HashMap<String, u64>>) -> Option<Window> {
     let name = name?;
     if let Some(tokens) = listed.and_then(|listed| window_in(listed, name)) {
         return Some(Window {
-            tokens,
+            tokens: littleguy_core::memory_room::input_tokens(name, tokens),
             source: Source::OpenRouter,
         });
     }
@@ -258,7 +259,17 @@ mod tests {
         let window = resolve(Some("claude-opus-5-5"), None);
         assert_eq!(
             window.map(|w| (w.tokens, w.source)),
-            Some((200_000, Source::Table))
+            Some((1_000_000, Source::Table))
+        );
+    }
+
+    #[test]
+    fn a_listed_gpt_5_window_is_the_input_that_it_takes() {
+        let listed = HashMap::from([(String::from("openai/gpt-5"), 400_000)]);
+        let window = resolve(Some("openai/gpt-5"), Some(&listed));
+        assert_eq!(
+            window.map(|w| (w.tokens, w.source)),
+            Some((272_000, Source::OpenRouter))
         );
     }
 

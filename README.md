@@ -2458,8 +2458,9 @@ the window of the model: three bytes for each token. At start, lg reads
 the window from the model list of OpenRouter, for provider `openrouter`,
 or from its own table. With `--base-url`, lg asks that server for the list
 first, and OpenRouter when that server has none. It keeps the list in the data folder for a day.
-`max_request_bytes` wins over it. `config_summary` shows the cap, the
-window and where the window came from. A model that neither knows gets one
+The list and OpenAI count the answer of a GPT-5 model in its window, so
+lg takes 272k of its 400k tokens. `max_request_bytes` wins over it.
+`config_summary` shows the cap, the window and where the window came from. A model that neither knows gets one
 million tokens, so the engine cap of 2 MiB applies. Set
 `max_request_bytes` for a model with a smaller window.
 

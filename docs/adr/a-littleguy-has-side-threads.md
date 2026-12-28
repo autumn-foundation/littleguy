@@ -133,7 +133,7 @@ conversation in the same file waits for the first one, whatever `lg` does.
   its files on its own Sprite, which has one work tree. There one conversation
   writes at a time: the first write of a turn takes it, `run_code` too, and
   another conversation gets an error that names the holder. The end of the
-  turn lets go. Worktrees there need a change in zerg first.
+  turn lets go, or the end of the last job that it left there. Worktrees there need a change in zerg first.
 
 ## Consequences
 

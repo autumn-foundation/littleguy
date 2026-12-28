@@ -20,7 +20,9 @@ conversation in the same file waits for the first one, whatever `lg` does.
 
 - **A thread is a run, not a process.** A side thread is an agent run
   inside `lg serve`. A message opens its runtime file, the turn runs, and the
-  file closes. Between two turns a thread is rows on disk.
+  file closes. After a message of the owner it closes two minutes later (ADR
+  `a-thread-stays-open-for-the-next-message`). A thread that rests is rows on
+  disk.
 - **One runtime file a thread.** The files are in `threads/` beside the
   database of the owner. So the threads and the main chat run at the same
   time, with no change to the engine.

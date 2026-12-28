@@ -75,10 +75,11 @@ poll in its handler, without the middleware of autumn-web and without the
 one hash of the assets that the first page takes.
 
 With `--thread N` the owner opens a side thread and sends it N messages.
-The daemon of a thread opens for a message and closes after it (ADR
+The daemon of a thread opens for a message (ADR
 `a-littleguy-has-side-threads`). The summary prints the cost of one
 message in the loop of the thread, and of the build of the daemon, the
-profile reload and the close.
+profile reload and the close. A message that comes within two minutes finds
+the daemon open, so the N messages share one open.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -282,3 +283,20 @@ and it holds 41 runs, not 80.
 What is left around the op is the open. The build of the daemon takes 19
 million instructions, and 17 million of them are in `SqliteRuntime::open`:
 the engine runs its schema and its migrations each time.
+
+A second change of that day keeps the daemon open for two minutes after a
+message of the owner (ADR `a-thread-stays-open-for-the-next-message`). The
+messages of the harness follow at once, so they show a conversation without
+long pauses.
+
+| Path | Before | After |
+|---|---|---|
+| One message in a thread, 10 messages | 46,141,874 | 17,134,570 (-62.9%) |
+| One message in a thread, 40 messages | 56,986,578 | 21,289,663 (-62.6%) |
+| The build of its daemon, 40 messages | 18,682,365 | 890,468 |
+
+Over 10 messages to the main chat and 40 to the thread, `fsync` falls from
+1,078 to 862, `pread64` from 11,548 to 1,992, and all syscalls from 108,186
+to 54,293. A new daemon also lost the transcript that the engine keeps in
+memory. So the first model step of each message failed and ran again with
+the whole transcript. The failure comes before the call of the model.

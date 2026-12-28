@@ -120,6 +120,10 @@ impl Threads {
                 if handle.tx.send(Sent { job, from, at }).await.is_err() {
                     tracing::warn!(%id, approval, "a side thread closed before a press");
                 }
+                // The loop runs one job at a time, so the status comes after
+                // the turn. The handle lives until then, so the loop can keep
+                // the thread open for the owner.
+                let _ = handle.status().await;
             }
             Err(error) => {
                 tracing::error!(%id, approval, error = %format!("{error:#}"), "a press did not reach its side thread");

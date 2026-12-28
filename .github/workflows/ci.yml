@@ -18,6 +18,23 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # No job reads debug info: a failed test names its file and line without
+  # it. It made most of each build cache. It also gave the build script of
+  # DuckDB one build for clippy and one for the tests, so the C++ library
+  # compiled twice.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+# The build caches. GitHub keeps 10 GB of them for the repository, and drops
+# the oldest. The caches of CI take about 6 GB and those of the release about
+# 4 GB, so there is no room for more:
+#
+# - The key of a cache has the id of its job, but not the name of its
+#   workflow. The release has a `brain` job and a `windows` job too, so
+#   `prefix-key` keeps its release builds out of these jobs.
+# - The shards of the feature matrix share one cache, and one shard saves it.
+# - Only `main` saves. A cache that a pull request saves serves no other
+#   branch, and it pushes out the caches of `main` that serve them all.
+# - `lint` has none. It is not the job that a pull request waits on.
 
 jobs:
   lint:
@@ -29,7 +46,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check the format
         run: cargo xtask fmt
       - name: Clippy, pedantic and nursery, warnings denied
@@ -51,6 +67,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Allow user namespaces, for the private files of the sandbox (ADR 0064)
         run: cargo xtask runner allow-userns
       - name: Run every test
@@ -61,12 +80,20 @@ jobs:
     runs-on: windows-2022
     # The build of every integration takes most of the time.
     timeout-minutes: 90
+    env:
+      # `cargo xtask windows` sets the same two for its build. The build of
+      # `xtask` must use them too: a build with another linker makes cargo
+      # compile each shared crate again.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build lg on Windows, and run its tests there
         env:
           # The tests sync many small files. The disk of the work folder is
@@ -91,6 +118,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-ci
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 3 }}
       - name: The feature table matches the manifests
         if: matrix.shard == 1
         run: cargo xtask feature-docs
@@ -114,6 +144,9 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: cargo-llvm-cov@0.9.1
@@ -134,6 +167,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy and tests of the warehouse
         run: cargo xtask brain
 
@@ -148,6 +184,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Each Verus mirror matches its Rust kernel, and the README lists each proof
         run: cargo xtask mirror
       - name: Verify the Verus proofs

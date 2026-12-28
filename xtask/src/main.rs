@@ -12,6 +12,7 @@ use smop::prelude::*;
 
 mod ablation;
 mod chains;
+mod ci_times;
 mod clones;
 mod container;
 mod deps;
@@ -78,6 +79,10 @@ enum Command {
     /// Run fmt and every repository check, then clippy and test. The
     /// pre-push gate.
     Ci,
+    /// Read the last green runs of `ci.yml` from GitHub, and print the time
+    /// of each job and how often it found its build cache. Needs `gh`. CI
+    /// does not run it.
+    CiTimes(ci_times::CiTimesArgs),
     /// Check the roadmap entries and the ADR names, then print the roadmap
     /// table from `docs/roadmap/`.
     Roadmap,
@@ -564,6 +569,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Reruns(args) => reruns::run(&repo_root(), args),
         Command::Clones(args) => clones::run(&repo_root(), args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
+        Command::CiTimes(args) => ci_times::run(args),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;
@@ -687,6 +693,7 @@ mod tests {
             "windows",
             "dist-brain",
             "brain",
+            "ci-times",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
         }

@@ -131,6 +131,7 @@ pub mod verdicts;
 pub mod waiting;
 #[cfg(feature = "followups")]
 pub mod wakes;
+pub mod wal_steps;
 mod whole_entry;
 
 pub use approvals::{ApprovalRecord, Notice, Verdict};

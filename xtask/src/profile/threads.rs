@@ -1,8 +1,9 @@
 //! The side thread phase of `cargo xtask profile daemon --thread N`: the
 //! owner opens one side thread and sends it N messages through `lg chat`.
 //!
-//! The daemon of a thread opens for a message and closes after it (ADR
-//! `a-littleguy-has-side-threads`), so a message pays for both.
+//! The daemon of a thread opens for a message and stays open for two
+//! minutes (ADR `a-thread-stays-open-for-the-next-message`). So the N
+//! messages share one open and one close, and each line is a mean.
 
 /// The number of the thread that the phase opens, the first of the run.
 pub const FIRST: &str = "1";

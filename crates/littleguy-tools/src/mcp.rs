@@ -17,6 +17,9 @@
 //! A call that fails on a closed connection is not sent again. The server
 //! may have run it, and a second send could repeat a side effect. The next
 //! call opens a new connection.
+//!
+//! A server that does not answer at the open keeps the tools of its last
+//! list ([`Listings`], ADR `a-late-mcp-server-keeps-its-tools`).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -28,6 +31,7 @@ use littleguy_core::mcp_meta::McpMeta;
 use littleguy_core::{McpServer, McpTransport};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion, RequestMetaObject,
+    Tool as ListedTool,
 };
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService, ServiceError,
@@ -38,6 +42,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{clip, refuse, tls};
+
+mod listings;
+
+pub use listings::Listings;
 
 /// The text between the server id and the tool name.
 pub const SEPARATOR: &str = "__";
@@ -50,6 +58,11 @@ pub const MAX_DESCRIPTION_CHARS: usize = 1_024;
 
 /// How long a connect and the tool list may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often [`connect_known`] asks a server that has no known list and
+/// does not answer in time. A server that sleeps can need longer than one
+/// [`CONNECT_TIMEOUT`] to wake.
+pub const LIST_TRIES: u32 = 3;
 
 /// The variables that every child process gets.
 pub const BASE_ENV: [&str; 2] = ["PATH", "HOME"];
@@ -83,13 +96,16 @@ pub enum McpError {
     Timeout(Duration),
 }
 
-/// The tools of the servers that answered, and why each other failed.
+/// The tools of the servers, and why each server that did not list failed.
 #[derive(Debug, Default)]
 pub struct McpTools {
     /// The tools, in config order, and in name order within a server.
     pub tools: Vec<Arc<dyn Tool>>,
     /// Each server that gave no tools, and why.
     pub failed: Vec<(String, McpError)>,
+    /// Each server that did not list now, and why. Its tools come from its
+    /// known list.
+    pub remembered: Vec<(String, McpError)>,
     /// Each server tool that was left out, and why.
     pub skipped: Vec<String>,
 }
@@ -105,18 +121,66 @@ pub async fn connect(servers: &[McpServer], vars: &Vars) -> McpTools {
 /// fields of `meta` in its `_meta`, as `lg run --mcp-meta` asks (ADR
 /// `lessons-prove-their-gain`).
 pub async fn connect_with_meta(servers: &[McpServer], vars: &Vars, meta: &McpMeta) -> McpTools {
+    connect_known(servers, vars, meta, &mut Listings::default()).await
+}
+
+/// Opens each server as [`connect_with_meta`] does, all at once.
+///
+/// A server that lists its tools puts the list in `known`. A server that
+/// does not list keeps the tools of its list in `known`, and goes into
+/// [`McpTools::remembered`]. The first call of such a tool opens the
+/// connection. A server with no known list gets [`LIST_TRIES`] tries when
+/// it does not answer in time.
+pub async fn connect_known(
+    servers: &[McpServer],
+    vars: &Vars,
+    meta: &McpMeta,
+    known: &mut Listings,
+) -> McpTools {
+    known.keep(servers);
+    let connections: Vec<_> = servers
+        .iter()
+        .map(|server| Connection::with_meta(server.clone(), connector(server, vars), meta.clone()))
+        .collect();
+    // The asks run inside this call and not in tasks of their own, so
+    // nothing goes on when the caller gives up.
+    let asks = futures_util::future::join_all(connections.iter().map(|connection| {
+        let tries = if known.get(&connection.server).is_some() {
+            1
+        } else {
+            LIST_TRIES
+        };
+        connection.list_patiently(tries)
+    }))
+    .await;
     let mut all = McpTools::default();
     let mut names = BTreeSet::new();
-    for server in servers {
-        let connection =
-            Connection::with_meta(server.clone(), connector(server, vars), meta.clone());
-        match connection.tools(&mut names).await {
-            Ok((tools, skipped)) => {
-                all.tools.extend(tools);
-                all.skipped.extend(skipped);
+    // The names go in config order, so the server that answers first does
+    // not decide which of two tools with one name stays.
+    for (connection, listed) in connections.iter().zip(asks) {
+        let server = &connection.server;
+        let listed = match listed {
+            Ok(listed) => {
+                known.put(server, listed.clone());
+                listed
             }
-            Err(error) => all.failed.push((server.id.clone(), error)),
-        }
+            Err(error) => {
+                // A call needs the token too, so its tools could never run.
+                let last = match error {
+                    McpError::Bearer(_) => None,
+                    _ => known.get(server),
+                };
+                let Some(last) = last else {
+                    all.failed.push((server.id.clone(), error));
+                    continue;
+                };
+                all.remembered.push((server.id.clone(), error));
+                last.to_vec()
+            }
+        };
+        let (tools, skipped) = connection.named(listed, &mut names);
+        all.tools.extend(tools);
+        all.skipped.extend(skipped);
     }
     all
 }
@@ -337,6 +401,11 @@ impl Connection {
         self: &Arc<Self>,
         names: &mut BTreeSet<String>,
     ) -> Result<(Vec<Arc<dyn Tool>>, Vec<String>), McpError> {
+        Ok(self.named(self.list().await?, names))
+    }
+
+    /// Lists the tools of the server, in name order.
+    async fn list(&self) -> Result<Vec<ListedTool>, McpError> {
         let client = self.client().await?;
         let mut listed = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
             .await
@@ -348,6 +417,30 @@ impl Connection {
         // (ADR `a-tick-shows-the-chat-tools`). Name order also decides which
         // of two tools with one name stays.
         listed.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(listed)
+    }
+
+    /// Lists the tools of the server, with up to `tries` tries while it does
+    /// not answer in time. Any other error is an answer, so it ends the
+    /// tries.
+    async fn list_patiently(&self, tries: u32) -> Result<Vec<ListedTool>, McpError> {
+        let mut left = tries;
+        loop {
+            left = left.saturating_sub(1);
+            match self.list().await {
+                Err(McpError::Timeout(_)) if left > 0 => self.forget().await,
+                other => return other,
+            }
+        }
+    }
+
+    /// The tools of `listed` that the config keeps, and a note for each tool
+    /// that was left out. `names` holds the names taken so far.
+    fn named(
+        self: &Arc<Self>,
+        listed: Vec<ListedTool>,
+        names: &mut BTreeSet<String>,
+    ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
         let id = &self.server.id;
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut skipped = Vec::new();
@@ -392,7 +485,7 @@ impl Connection {
         // the two names can sort in different orders. The tools go in the
         // order of the names that the model sees.
         tools.sort_by(|a, b| a.name().cmp(b.name()));
-        Ok((tools, skipped))
+        (tools, skipped)
     }
 
     /// Calls the tool `name` with `arguments`.

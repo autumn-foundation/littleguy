@@ -161,10 +161,16 @@ pub fn search_key(keys: &crate::house_keys::HouseKeys) -> Option<String> {
         .filter(|key| !key.trim().is_empty())
 }
 
+/// The file of the last tool list of each MCP server, beside the database.
+#[cfg(feature = "mcp")]
+pub const MCP_TOOLS_FILE: &str = "mcp-tools.json";
+
 /// Opens each MCP server of the config and returns its tools. `vars`
 /// reads each variable that a server names (ADR 0040). A server that fails
-/// gives no tools, and the log says why. The daemon still starts, so one
-/// broken server does not take the assistant down.
+/// keeps the tools of its last list, which [`MCP_TOOLS_FILE`] beside `db`
+/// holds (ADR `a-late-mcp-server-keeps-its-tools`). With no last list it
+/// gives no tools. The log says why in both cases. The daemon still starts,
+/// so one broken server does not take the assistant down.
 /// Each call carries the fields of `meta` in its `_meta` (ADR
 /// `lessons-prove-their-gain`).
 #[cfg(feature = "mcp")]
@@ -172,11 +178,26 @@ pub async fn mcp_tools(
     servers: &[McpServer],
     vars: Vars,
     meta: &littleguy_core::mcp_meta::McpMeta,
+    db: &Path,
 ) -> Vec<Arc<dyn Tool>> {
     if servers.is_empty() {
         return Vec::new();
     }
-    let found = littleguy_tools::mcp::connect_with_meta(servers, &vars, meta).await;
+    let file = db
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(MCP_TOOLS_FILE);
+    let mut known = known_listings(&file);
+    let before = known.clone();
+    let found = littleguy_tools::mcp::connect_known(servers, &vars, meta, &mut known).await;
+    if known != before
+        && let Err(error) = save_listings(&file, &known)
+    {
+        tracing::warn!(error = %format!("{error:#}"), "the tool lists of the MCP servers did not save");
+    }
+    for (id, error) in &found.remembered {
+        tracing::warn!(server = %id, %error, "an MCP server keeps the tools of its last list");
+    }
     for (id, error) in &found.failed {
         tracing::warn!(server = %id, %error, "an MCP server gives no tools");
     }
@@ -184,6 +205,31 @@ pub async fn mcp_tools(
         tracing::warn!("{note}");
     }
     found.tools
+}
+
+/// The tool lists in `file`. A file that does not read counts as none, since
+/// the next good start writes it again.
+#[cfg(feature = "mcp")]
+fn known_listings(file: &Path) -> littleguy_tools::mcp::Listings {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, "the tool lists of the MCP servers do not read");
+            }
+            return littleguy_tools::mcp::Listings::default();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the tool lists of the MCP servers do not read");
+        littleguy_tools::mcp::Listings::default()
+    })
+}
+
+/// Writes `known` to `file`.
+#[cfg(feature = "mcp")]
+fn save_listings(file: &Path, known: &littleguy_tools::mcp::Listings) -> anyhow::Result<()> {
+    crate::pairs::write_atomic(file, &serde_json::to_vec(known)?)
 }
 
 /// The tools of the MCP servers. This build has no MCP client, so there
@@ -194,6 +240,7 @@ pub fn mcp_tools(
     _servers: &[McpServer],
     _vars: crate::house_keys::Env,
     _meta: &littleguy_core::mcp_meta::McpMeta,
+    _db: &Path,
 ) -> std::future::Ready<Vec<Arc<dyn Tool>>> {
     std::future::ready(Vec::new())
 }
@@ -288,6 +335,9 @@ pub struct Tools {
     workspace: Option<PathBuf>,
     /// The codecs of the workspace snapshots.
     codecs: PayloadCodecs,
+    /// Follows the workspace for the source runs of `sweep` (ADR 0044).
+    #[cfg(feature = "research")]
+    newest: Option<Arc<crate::workspace_blobs::Newest>>,
     /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
     #[cfg(feature = "catalog")]
     catalog: Option<Arc<crate::catalog::Catalog>>,
@@ -323,6 +373,8 @@ impl Tools {
             list: tools,
             workspace: config.files.then(|| workspace_for(db)),
             codecs: PayloadCodecs::default(),
+            #[cfg(feature = "research")]
+            newest: None,
             #[cfg(feature = "catalog")]
             catalog: None,
         }
@@ -451,6 +503,41 @@ impl Tools {
         self.list.iter().map(|tool| tool.name()).collect()
     }
 
+    /// Lets each source run of `sweep` read a copy of the workspace of
+    /// `assistant`, because the engine gives such a run no workspace (ADR
+    /// 0044).
+    #[cfg(feature = "research")]
+    #[must_use]
+    pub fn read_by_sources(mut self, assistant: &autumn_harvest_agent::AgentId) -> Self {
+        let Some(root) = self.workspace.clone() else {
+            return self;
+        };
+        let newest = Arc::new(crate::workspace_blobs::Newest::default());
+        let files = crate::source_files::Files::new(
+            root,
+            self.codecs.clone(),
+            autumn_harvest_agent::WorkspaceMount::agent_scope(assistant.as_str()),
+            Arc::clone(&newest),
+        );
+        self.list = self
+            .list
+            .into_iter()
+            .map(|tool| crate::source_files::SourceFiles::wrap(tool, &files))
+            .collect();
+        self.newest = Some(newest);
+        self
+    }
+
+    /// The workspace store under `root`.
+    fn store(&self, root: PathBuf) -> autumn_harvest_agent::WorkspaceStore {
+        let codecs = self.codecs.clone();
+        #[cfg(feature = "research")]
+        if let Some(newest) = &self.newest {
+            return crate::workspace_blobs::followed(root, codecs, Arc::clone(newest));
+        }
+        crate::workspace_blobs::store(root, codecs)
+    }
+
     /// Gives the harness the tools and the workspace store, and the
     /// profile a workspace.
     #[must_use]
@@ -459,12 +546,10 @@ impl Tools {
         harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile) {
+        let store = self.workspace.clone().map(|root| self.store(root));
         let harness = harness.tools(self.list);
-        match self.workspace {
-            Some(root) => (
-                harness.workspace(crate::workspace_blobs::store(root, self.codecs)),
-                profile.workspace(),
-            ),
+        match store {
+            Some(store) => (harness.workspace(store), profile.workspace()),
             None => (harness, profile),
         }
     }
@@ -586,7 +671,8 @@ mod tests {
             mcp_tools(
                 &[],
                 crate::house_keys::process_env(),
-                &littleguy_core::mcp_meta::McpMeta::default()
+                &littleguy_core::mcp_meta::McpMeta::default(),
+                Path::new("/nonexistent/lg.db")
             )
             .await
             .is_empty()
@@ -605,7 +691,8 @@ mod tests {
             mcp_tools(
                 &[],
                 crate::house_keys::process_env(),
-                &littleguy_core::mcp_meta::McpMeta::default()
+                &littleguy_core::mcp_meta::McpMeta::default(),
+                Path::new("/nonexistent/lg.db")
             )
             .await
             .is_empty()
@@ -626,7 +713,8 @@ mod tests {
             mcp_tools(
                 &[broken],
                 crate::house_keys::process_env(),
-                &littleguy_core::mcp_meta::McpMeta::default()
+                &littleguy_core::mcp_meta::McpMeta::default(),
+                Path::new("/nonexistent/lg.db")
             )
             .await
             .is_empty()
@@ -652,6 +740,7 @@ mod tests {
             &[web],
             crate::house_keys::process_env(),
             &littleguy_core::mcp_meta::McpMeta::default(),
+            Path::new("/nonexistent/lg.db"),
         )
         .await;
         let config = ToolsConfig {
@@ -663,5 +752,47 @@ mod tests {
         let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None).with(mcp);
         assert_eq!(tools.names(), ["web_fetch", "web__echo"]);
         assert_eq!(tools.all().len(), 2);
+    }
+
+    /// A restart while the server sleeps gives the tools of the last start.
+    /// A broken file counts as no list.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn a_restart_keeps_the_tools_of_a_server_that_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let file = dir.path().join(MCP_TOOLS_FILE);
+        let server = littleguy_tools::testing::serve_http(None).await.unwrap();
+        let web = McpServer {
+            id: String::from("web"),
+            transport: littleguy_core::McpTransport::Http {
+                url: server.url.clone(),
+                bearer_env: None,
+            },
+            labels: Vec::new(),
+            effect: autumn_harvest_agent::ToolEffect::ReadOnly,
+            tools: None,
+            timeout_secs: 5,
+        };
+        let start = || async {
+            let tools = mcp_tools(
+                std::slice::from_ref(&web),
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default(),
+                &db,
+            )
+            .await;
+            tools
+                .iter()
+                .map(|tool| tool.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&file, "{ half").unwrap();
+        let first = start().await;
+        assert!(first.contains(&String::from("web__echo")), "{first:?}");
+        drop(server);
+        assert_eq!(start().await, first);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(start().await, Vec::<String>::new());
     }
 }

@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 base64 = { version = "0.23", optional = true }
 autumn-harvest-agent = { version = "0.12.0", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 littleguy-core = { workspace = true }
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "rustls-no-provider"] }
 # Linear-time matching, so no pattern of a model can hang a call.
@@ -20,7 +21,9 @@ rmcp = { version = "3.9", optional = true, default-features = false, features = 
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
 ] }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
+sha2 = { version = "0.11", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { version = "2", optional = true }
@@ -33,7 +36,7 @@ default = ["web", "mcp", "google", "search-notes", "grep-files"]
 # `web_fetch` and `web_search`.
 web = ["dep:reqwest", "littleguy-core/pq-tls", "dep:url"]
 # The tools of each MCP server in the config.
-mcp = ["dep:rmcp", "littleguy-core/pq-tls"]
+mcp = ["dep:rmcp", "dep:futures-util", "dep:serde", "dep:sha2", "littleguy-core/pq-tls"]
 # Gmail and Google Calendar, through a token proxy.
 google = ["dep:base64"]
 # `api_get` and `api_send`: the API of any connected provider, through a token proxy.

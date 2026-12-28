@@ -50,6 +50,11 @@ littleguy invented, and the owner chose to keep this one out too
   kind, with its own short system prompt. It has the tools of the
   assistant, and the engine runs only the read-only ones. It sees the
   workspace when the assistant does. A source run never offers `sweep`.
+  The engine takes the workspace away from each source run, so that many
+  runs never write to one store. So until 2026-12-28 each file tool failed
+  there with "this agent has no workspace". Now littleguy gives each file
+  tool that reads a copy of the workspace as it is during the sweep
+  (`source_files.rs`). No change of the copy is saved.
 - **A sampling policy from the config.** `ConfigPolicies` gives the
   research kind single draws (no strategy, `max_draws = 1`), at most
   `concurrency` at the same time, `draw_effects = ["read_only"]`, the

@@ -1362,6 +1362,10 @@ impl Kit {
         let armed = arm_gate(config, &tools, &self.keys);
         // Each tool call gets a span (ADR `opentelemetry`).
         let tools = tools.spanned();
+        // A source run of `sweep` reads the files of the assistant (ADR
+        // 0044).
+        #[cfg(feature = "research")]
+        let tools = crate::research::with_files(tools, config);
         #[cfg(test)]
         {
             self.tools = tools.all().to_vec();

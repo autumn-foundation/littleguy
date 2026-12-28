@@ -2504,7 +2504,9 @@ A `[research]` section gives the assistant the `sweep` tool. One call
 takes an instruction and a list of `{label, source}` items. The engine
 reads each source in a read-only `research` run of its own and gives back
 one short row per label (`ok`, `status`, `tokens`), the joined answers
-and the spend of the call. The transcript of each source run stays out
+and the spend of the call. A source can be a web page or a file of the
+workspace, which a source run reads but never changes. The transcript of
+each source run stays out
 of the window of the assistant, so it grows by the rows only. A heartbeat
 tick can call it too. No bound has a default of its own
 ([ADR 0034](docs/adr/0034-no-arbitrary-caps-on-model-work.md)).

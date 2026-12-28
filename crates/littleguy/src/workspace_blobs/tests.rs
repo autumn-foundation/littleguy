@@ -246,3 +246,67 @@ fn only_the_key_of_a_snapshot_has_a_generation_and_a_digest() {
         assert_eq!(snapshot_key(&other), None, "{other}");
     }
 }
+
+#[cfg(feature = "research")]
+fn of(text: &str) -> Workspace {
+    let mut workspace = Workspace::default();
+    workspace.write("notes/tea.md", text).unwrap();
+    workspace
+}
+
+/// The tea note that a source run reads, through a reader of its own.
+#[cfg(feature = "research")]
+async fn newest_tea(newest: &Newest, root: &Path) -> Result<Option<String>, AgentError> {
+    let store = reader(root.to_path_buf(), keyed(7));
+    let workspace = newest.load(&store, SCOPE).await?;
+    Ok(workspace.read_text("notes/tea.md").map(str::to_owned))
+}
+
+/// One op saves its files more than once, all in one generation. The last
+/// save counts, also when it brings an earlier text back.
+#[cfg(feature = "research")]
+#[tokio::test]
+async fn the_newest_files_are_the_last_that_the_engine_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let newest = Arc::new(Newest::default());
+    assert_eq!(newest_tea(&newest, dir.path()).await.unwrap(), None);
+    let store = followed(dir.path().to_path_buf(), keyed(7), Arc::clone(&newest));
+    let green = store.save(SCOPE, 1, &of("green")).await.unwrap();
+    for text in ["black", "green", "white"] {
+        store.save(SCOPE, 1, &of(text)).await.unwrap();
+        let read = newest_tea(&newest, dir.path()).await.unwrap();
+        assert_eq!(read.as_deref(), Some(text));
+    }
+    store.load(&mount(&green)).await.unwrap();
+    let read = newest_tea(&newest, dir.path()).await.unwrap();
+    assert_eq!(read.as_deref(), Some("green"));
+}
+
+/// After a start, nothing is noted. The one snapshot of the newest
+/// generation is the head. Two of them give an error and no guess.
+#[cfg(feature = "research")]
+#[tokio::test]
+async fn after_a_start_only_a_sure_snapshot_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path().to_path_buf(), keyed(7));
+    store.save(SCOPE, 1, &of("old")).await.unwrap();
+    store.save(SCOPE, 2, &of("new")).await.unwrap();
+    let fresh = Newest::default();
+    let read = newest_tea(&fresh, dir.path()).await.unwrap();
+    assert_eq!(read.as_deref(), Some("new"));
+    store.save(SCOPE, 2, &of("newer")).await.unwrap();
+    let error = newest_tea(&fresh, dir.path()).await.unwrap_err();
+    assert!(error.message().contains("lg restarted"), "{error}");
+}
+
+/// `lg new` clears the workspace, so the noted snapshot is gone.
+#[cfg(feature = "research")]
+#[tokio::test]
+async fn a_cleared_workspace_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let newest = Arc::new(Newest::default());
+    let store = followed(dir.path().to_path_buf(), keyed(7), Arc::clone(&newest));
+    store.save(SCOPE, 1, &of("green")).await.unwrap();
+    store.reset(SCOPE, 2).await.unwrap();
+    assert_eq!(newest_tea(&newest, dir.path()).await.unwrap(), None);
+}

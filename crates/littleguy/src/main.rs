@@ -161,6 +161,8 @@ mod skill_merge;
 mod skill_vet;
 #[cfg(feature = "skills")]
 mod skills;
+#[cfg(feature = "research")]
+mod source_files;
 mod sprite_task;
 #[cfg(feature = "stale-notes")]
 mod stale_notes;

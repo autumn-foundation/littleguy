@@ -215,6 +215,16 @@ fn wrappings(inner: &Arc<Declares>) -> Vec<(&'static str, Arc<dyn Tool>)> {
             Box::new(move |tool| crate::watched::Watched::wrap(tool, &live))
         }),
         ("spanned", Box::new(crate::telemetry::SpannedTool::wrap)),
+        #[cfg(feature = "research")]
+        ("source files", {
+            let files = crate::source_files::Files::new(
+                std::path::PathBuf::from("/nowhere"),
+                autumn_harvest::payload_codec::PayloadCodecs::default(),
+                String::from("agent:a"),
+                Arc::default(),
+            );
+            Box::new(move |tool| crate::source_files::SourceFiles::over(tool, &files))
+        }),
     ];
     let tool = || Arc::clone(inner) as Arc<dyn Tool>;
     let mut all: Vec<_> = layers

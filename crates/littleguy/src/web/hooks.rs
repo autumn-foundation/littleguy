@@ -2,7 +2,8 @@
 //!
 //! A host such as a Fly Sprite pauses soon after its last inbound request,
 //! about 30 s today. A paused host fires no timer. ADR 0051 has the facts. So something outside calls a hook, and the hook holds the
-//! request open until the work it starts is done.
+//! request open while the work it starts goes on, for [`HOLD`] at most. A
+//! Sprite task holds the host after that (ADR `a-long-tick-answers-early`).
 //!
 //! Each hook needs the bearer token from the variable that `[hooks]`
 //! names. The token is compared in constant time and never logged. A hook
@@ -34,6 +35,7 @@ use autumn_web::reexports::axum::extract::{FromRequest as _, Request as Call};
 use autumn_web::reexports::axum::http::{HeaderMap, StatusCode, header};
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use std::convert::Infallible;
+use std::time::Duration;
 
 use autumn_plugin_markstream::sse::stream;
 use autumn_web::reexports::axum::body::{Body, Bytes};
@@ -42,8 +44,18 @@ use serde::{Deserialize, Serialize};
 use super::Web;
 use super::logins::same;
 use crate::daemon::live::Piece;
-use crate::daemon::{Handle, HookStatus, wire_piece};
+use crate::daemon::{Handle, Held, HookStatus, wire_piece};
 use crate::protocol::{Request, Response as Answer};
+
+/// The longest time that a tick or a wake holds its request open.
+///
+/// zerg cuts a call after 300 seconds, and other links to a Sprite end at
+/// that age too. An answer before that says that the agent still works.
+const HOLD: Duration = Duration::from_mins(4);
+
+/// The longest tick that counts as work. The longest one seen on a slow
+/// disk took 53 minutes.
+const LONGEST_TICK: Duration = Duration::from_hours(2);
 
 /// The header that carries a hook token beside an `Authorization` header
 /// that the host proxy takes for itself.
@@ -386,7 +398,7 @@ fn is_wake_id(id: &str) -> bool {
 }
 
 /// Books a wake of the control plane as due now, ticks, and answers with
-/// the next wake (M5.7).
+/// the next wake (M5.7). It answers after [`HOLD`] at the latest.
 #[post("/hooks/wake")]
 async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
@@ -418,20 +430,23 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, call: Cal
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
-    match owner
-        .handle
-        .fleet_wake(call.wake, call.untrusted_text)
-        .await
-    {
-        Err(_) => stopping(),
-        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{why}\n")).into_response(),
-        Ok(Ok(ticked)) if ticked.worked => {
-            with_status((StatusCode::OK, "woken\n").into_response(), ticked.status)
+    let asked = tokio::time::Instant::now();
+    let booked = owner.handle.fleet_wake(call.wake, call.untrusted_text);
+    match tokio::time::timeout(HOLD, booked).await {
+        // The loop books the wake once its work ends, and a retry with the
+        // same id books no second one. Until then the wake is not safe
+        // here, so the control plane keeps it.
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "the agent is busy, and the wake is not booked yet\n",
+        )
+            .into_response(),
+        Ok(Err(_)) => stopping(),
+        Ok(Ok(Err(why))) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{why}\n")).into_response(),
+        Ok(Ok(Ok(()))) => {
+            let left = HOLD.saturating_sub(asked.elapsed());
+            tick_answer(&owner.handle.hold_tick(left).await, "woken\n")
         }
-        Ok(Ok(ticked)) => with_status(
-            (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
-            ticked.status,
-        ),
     }
 }
 
@@ -518,7 +533,7 @@ fn json(answer: &Answer) -> Response {
     )
 }
 
-/// Ticks the daemon and answers once its runs block.
+/// Ticks the daemon, and answers once its runs block or [`HOLD`] ends.
 #[post("/hooks/tick")]
 async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(web) = state.extension::<Web>() else {
@@ -530,16 +545,38 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    match web.owner.handle.tick().await {
-        Err(_) => stopping(),
-        Ok(ticked) if ticked.worked => {
-            with_status((StatusCode::OK, "ticked\n").into_response(), ticked.status)
-        }
-        Ok(ticked) => with_status(
-            (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
+    tick_answer(&web.owner.handle.hold_tick(HOLD).await, "ticked\n")
+}
+
+/// The answer of a hook that ticked. `done` is its text when the tick
+/// worked.
+///
+/// A tick that still runs answers 200 too, because an older zerg takes
+/// only that status as an answer. Its next wake is now, so zerg asks again
+/// and joins the same tick. After [`LONGEST_TICK`] it is a failure, so an
+/// agent whose loop hangs still fails its wake check.
+fn tick_answer(held: &anyhow::Result<Held>, done: &'static str) -> Response {
+    let (code, text, status) = match *held {
+        Err(_) => return stopping(),
+        Ok(Held::Done(ticked)) if ticked.worked => (StatusCode::OK, done, ticked.status),
+        Ok(Held::Done(ticked)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the tick failed\n",
             ticked.status,
         ),
-    }
+        Ok(Held::Working { age, status }) if age < LONGEST_TICK => {
+            (StatusCode::OK, "still working\n", status)
+        }
+        Ok(Held::Working { age, status }) => {
+            tracing::warn!(minutes = age.as_secs() / 60, "a tick runs for too long");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the tick runs for too long\n",
+                status,
+            )
+        }
+    };
+    with_status((code, text).into_response(), status)
 }
 
 #[cfg(test)]
@@ -547,6 +584,25 @@ mod tests {
     use littleguy_stores::waiting::Waiting;
 
     use super::*;
+
+    fn working(age: Duration) -> Response {
+        let status = HookStatus {
+            next_wake_ms: Some(7),
+            ..HookStatus::default()
+        };
+        tick_answer(&Ok(Held::Working { age, status }), "ticked\n")
+    }
+
+    #[test]
+    fn a_tick_that_still_runs_is_an_answer_until_it_runs_too_long() {
+        let answer = working(HOLD);
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.headers()[NEXT_WAKE_HEADER], "7");
+        let answer = working(LONGEST_TICK);
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // zerg and the links to a Sprite end a call at 300 seconds.
+        assert!(HOLD < Duration::from_secs(300));
+    }
 
     const GOOD: &str = "0123456789abcdef0123456789abcdef";
 

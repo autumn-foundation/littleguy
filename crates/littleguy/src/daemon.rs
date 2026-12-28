@@ -40,7 +40,7 @@ use littleguy_core::{
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
@@ -4734,15 +4734,17 @@ enum Job {
     /// A tick from outside, such as a hook that wakes a sleeping host. The
     /// answer comes once the runs block, so the caller holds the host
     /// awake while they work.
-    Tick { reply: oneshot::Sender<Ticked> },
+    Tick {
+        reply: watch::Sender<Option<Ticked>>,
+    },
     /// The next wake and the waiting counts, for a hook answer.
     Status { reply: oneshot::Sender<HookStatus> },
     /// A wake that the fleet control plane booked is due (M5.7). The daemon
-    /// books it as a wake due now, then ticks.
+    /// books it as a wake due now. The hook then ticks.
     FleetWake {
         key: String,
         note: String,
-        reply: oneshot::Sender<Result<Ticked, String>>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -4807,6 +4809,48 @@ pub struct Ticked {
     pub worked: bool,
     /// The next wake and the waiting counts after the tick.
     pub status: HookStatus,
+}
+
+/// A tick from outside that waits in the job loop or runs there.
+#[derive(Debug, Clone)]
+struct OpenTick {
+    /// When the first caller asked for it.
+    since: tokio::time::Instant,
+    /// What it did, once it ends.
+    done: watch::Receiver<Option<Ticked>>,
+}
+
+impl OpenTick {
+    /// Whether the tick still waits or runs. The loop drops the sender of
+    /// a tick that it never ends, as when the daemon stops.
+    fn is_open(&self) -> bool {
+        self.done.has_changed().is_ok() && self.done.borrow().is_none()
+    }
+
+    /// Waits until the tick ends.
+    async fn ended(mut self) -> Result<Ticked> {
+        let ticked = *self
+            .done
+            .wait_for(Option::is_some)
+            .await
+            .context("the daemon dropped the tick")?;
+        ticked.context("the daemon dropped the tick")
+    }
+}
+
+/// What a caller that waits for a tick for a bounded time learns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The tick ended.
+    Done(Ticked),
+    /// The tick still waits or runs.
+    Working {
+        /// How long ago the first caller asked for it.
+        age: Duration,
+        /// What waits for the owner now, with the next wake due now, so
+        /// the caller asks again at once.
+        status: HookStatus,
+    },
 }
 
 /// What each hook answer says about a daemon.
@@ -4936,6 +4980,8 @@ pub struct Handle {
     live: Option<Arc<live::Live>>,
     /// The reads that answer beside the loop, when the daemon has them.
     reads: Option<Arc<Reads>>,
+    /// The newest tick that [`Self::hold_tick`] started.
+    open_tick: Arc<tokio::sync::Mutex<Option<OpenTick>>>,
 }
 
 impl Handle {
@@ -5178,14 +5224,14 @@ impl Handle {
         answer.await.context("the daemon dropped the request")
     }
 
-    /// Books the fleet wake `key` with its untrusted `note` as due now,
-    /// then ticks. The outer error says the daemon stops. The inner one
-    /// says why the wake was not booked.
+    /// Books the fleet wake `key` with its untrusted `note` as due now. A
+    /// tick then runs it. The outer error says the daemon stops. The inner
+    /// one says why the wake was not booked.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
-    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<Ticked, String>> {
+    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<(), String>> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Sent::from(Job::FleetWake { key, note, reply }))
@@ -5200,13 +5246,66 @@ impl Handle {
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
+    #[cfg(any(test, feature = "subthreads"))]
     pub async fn tick(&self) -> Result<Ticked> {
-        let (reply, answer) = oneshot::channel();
+        self.send_tick().await?.ended().await
+    }
+
+    /// Ticks the daemon as [`Self::tick`] does, and waits for `hold` at
+    /// most. A tick of an earlier call that is still open is the tick of
+    /// this call too. So a caller that asks again never queues a second
+    /// tick behind the first (ADR `a-long-tick-answers-early`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before the tick ends.
+    pub async fn hold_tick(&self, hold: Duration) -> Result<Held> {
+        let asked = tokio::time::Instant::now();
+        let until = asked + hold;
+        // A full job queue can hold the send too.
+        let since = match tokio::time::timeout_at(until, self.join_tick()).await {
+            Ok(tick) => {
+                let tick = tick?;
+                let since = tick.since;
+                if let Ok(ticked) = tokio::time::timeout_at(until, tick.ended()).await {
+                    return ticked.map(Held::Done);
+                }
+                since
+            }
+            Err(_) => asked,
+        };
+        let status = self.reads.as_ref().and_then(|reads| reads.status());
+        Ok(Held::Working {
+            age: since.elapsed(),
+            status: HookStatus {
+                next_wake_ms: Some(jiff::Timestamp::now().as_millisecond()),
+                next_wake_kind: None,
+                waiting: status.and_then(|status| status.waiting),
+            },
+        })
+    }
+
+    /// The open tick of an earlier call, or a new one.
+    async fn join_tick(&self) -> Result<OpenTick> {
+        let mut open = self.open_tick.lock().await;
+        if let Some(tick) = open.as_ref().filter(|tick| tick.is_open()) {
+            return Ok(tick.clone());
+        }
+        let tick = self.send_tick().await?;
+        *open = Some(tick.clone());
+        drop(open);
+        Ok(tick)
+    }
+
+    /// Sends a new tick to the loop.
+    async fn send_tick(&self) -> Result<OpenTick> {
+        let (reply, done) = watch::channel(None);
+        let since = tokio::time::Instant::now();
         self.tx
             .send(Sent::from(Job::Tick { reply }))
             .await
             .context("the daemon is stopping")?;
-        answer.await.context("the daemon dropped the tick")
+        Ok(OpenTick { since, done })
     }
 }
 
@@ -5230,6 +5329,7 @@ pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
             uid: owner_uid,
             live: None,
             reads: None,
+            open_tick: Arc::default(),
         },
         Jobs { tx, rx },
     )
@@ -5328,7 +5428,7 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             daemon.release_held().await;
         }
         Job::Tick { reply } => {
-            let _ = reply.send(hook_tick(daemon).await);
+            let _ = reply.send(Some(hook_tick(daemon).await));
         }
         Job::Status { reply } => {
             let _ = reply.send(daemon.hook_status());
@@ -5337,11 +5437,7 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             let booked = daemon
                 .book_fleet_wake(&key, &note)
                 .map_err(|error| format!("{error:#}"));
-            let answer = match booked {
-                Ok(()) => Ok(hook_tick(daemon).await),
-                Err(error) => Err(error),
-            };
-            let _ = reply.send(answer);
+            let _ = reply.send(booked);
         }
     }
 }
@@ -14230,6 +14326,7 @@ mod tests {
     mod heartbeat_chat;
     #[cfg(feature = "held-memory")]
     mod held;
+    mod held_ticks;
     #[cfg(any(feature = "discord", feature = "sandbox"))]
     mod idle;
     // The test backend lives with the scripts, and the wake with the

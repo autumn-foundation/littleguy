@@ -5,6 +5,8 @@
 //! row here lets the next daemon find it again and tell the assistant when
 //! it ends. The row goes with the end of the job.
 
+use std::fmt;
+
 use autumn_harvest_agent::AgentError;
 use rusqlite::params;
 
@@ -13,15 +15,58 @@ use super::SqliteStores;
 /// The start of the key of the wake at the end of a job.
 pub const END_KEY: &str = "job-end:";
 
+/// An id of a job. Each kind has its own type, so no caller can swap two.
+macro_rules! job_text {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Wraps `text`.
+            #[must_use]
+            pub fn new(text: impl Into<String>) -> Self {
+                Self(text.into())
+            }
+
+            /// The id as text.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+job_text!(
+    /// The id that the assistant knows a job by: the start of the daemon in
+    /// base 36, and a count.
+    JobId
+);
+job_text!(
+    /// The key of the tool call that started a job.
+    CallKey
+);
+job_text!(
+    /// The key of the run of a job at zerg.
+    RunKey
+);
+
 /// One running job on a project Sprite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptJob {
     /// The id that the assistant knows.
-    pub id: String,
+    pub id: JobId,
     /// The key of the call that started it.
-    pub call: String,
+    pub call: CallKey,
     /// The key of the run at zerg.
-    pub run: String,
+    pub run: RunKey,
     /// Its project.
     pub project: String,
     /// Its runtime.
@@ -45,9 +90,9 @@ impl SqliteStores {
                  (id, call, run, project, runtime, seat, started_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
-                    job.id,
-                    job.call,
-                    job.run,
+                    job.id.as_str(),
+                    job.call.as_str(),
+                    job.run.as_str(),
                     job.project,
                     job.runtime,
                     i64::try_from(job.seat).unwrap_or(i64::MAX),
@@ -63,9 +108,9 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn forget_job(&self, id: &str) -> Result<(), AgentError> {
+    pub fn forget_job(&self, id: &JobId) -> Result<(), AgentError> {
         self.write(|tx| {
-            tx.execute("DELETE FROM kept_jobs WHERE id = ?1", params![id])?;
+            tx.execute("DELETE FROM kept_jobs WHERE id = ?1", params![id.as_str()])?;
             Ok(())
         })
     }
@@ -83,9 +128,9 @@ impl SqliteStores {
             )?;
             let rows = statement.query_map([], |row| {
                 Ok(KeptJob {
-                    id: row.get(0)?,
-                    call: row.get(1)?,
-                    run: row.get(2)?,
+                    id: JobId(row.get(0)?),
+                    call: CallKey(row.get(1)?),
+                    run: RunKey(row.get(2)?),
                     project: row.get(3)?,
                     runtime: row.get(4)?,
                     seat: u64::try_from(row.get::<_, i64>(5)?).unwrap_or_default(),
@@ -106,9 +151,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lg.db");
         let job = KeptJob {
-            id: String::from("a-1"),
-            call: String::from("c1"),
-            run: String::from("r1"),
+            id: JobId::new("a-1"),
+            call: CallKey::new("c1"),
+            run: RunKey::new("r1"),
             project: String::from("app"),
             runtime: String::from("bash"),
             seat: 3,
@@ -119,8 +164,8 @@ mod tests {
         stores.keep_job(&job).unwrap();
         drop(stores);
         let stores = SqliteStores::open(&path).unwrap();
-        assert_eq!(stores.kept_jobs().unwrap(), vec![job]);
-        stores.forget_job("a-1").unwrap();
+        assert_eq!(stores.kept_jobs().unwrap(), vec![job.clone()]);
+        stores.forget_job(&job.id).unwrap();
         assert_eq!(stores.kept_jobs().unwrap(), Vec::new());
     }
 }

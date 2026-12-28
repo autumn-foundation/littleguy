@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ToolContext};
 use littleguy_core::{Project, call_key};
-use littleguy_stores::kept_jobs::KeptJob;
+use littleguy_stores::kept_jobs::{CallKey, KeptJob, RunKey};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -348,11 +348,11 @@ pub(super) async fn start_at(
         seat: seat_of(projects),
         projects: Arc::clone(projects),
         project,
-        key: run_key(ctx),
+        key: RunKey::new(run_key(ctx)),
         pace,
     };
     let entry = remote.entry(&job.runtime);
-    let (registry, call) = (Arc::clone(jobs), call_key(ctx));
+    let (registry, call) = (Arc::clone(jobs), CallKey::new(call_key(ctx)));
     let (told, started) = oneshot::channel();
     let id = jobs.enter(&call_key(ctx), entry, |work| async move {
         let begun = remote.begin(&job, timeout_secs).await;
@@ -398,7 +398,7 @@ struct Remote {
     _work_tree: Option<crate::subthreads::holds::JobHold>,
     projects: Arc<Projects>,
     project: Project,
-    key: String,
+    key: RunKey,
     pace: Pace,
 }
 
@@ -418,9 +418,9 @@ impl Remote {
     }
 
     /// The row of the job for the next daemon.
-    fn kept(&self, work: &Work, runtime: &str, call: String) -> KeptJob {
+    fn kept(&self, work: &Work, runtime: &str, call: CallKey) -> KeptJob {
         KeptJob {
-            id: work.id.to_string(),
+            id: work.id.clone(),
             call,
             run: self.key.clone(),
             project: self.project.name.clone(),
@@ -435,7 +435,7 @@ impl Remote {
     async fn begin(&self, job: &StartJob, timeout_secs: u64) -> Result<(), AgentError> {
         let zerg = self.projects.zerg()?;
         let call = RunCall {
-            key: &self.key,
+            key: self.key.as_str(),
             runtime: &job.runtime,
             code: &job.code,
             timeout_secs,
@@ -449,7 +449,7 @@ impl Remote {
             if tries >= START_TRIES || !may_pass(&error) {
                 // The last answer may be lost, so the code may run.
                 if may_pass(&error) {
-                    zerg.stop(&self.project.name, &self.key).await.ok();
+                    zerg.stop(&self.project.name, self.key.as_str()).await.ok();
                 }
                 return Err(zerg_failed(&self.project, &error));
             }
@@ -477,14 +477,14 @@ impl Remote {
             }
             // A stop that failed gets another try after the next pause.
             if cancelled && !stopping {
-                stopping = zerg.stop(name, &self.key).await.is_ok();
+                stopping = zerg.stop(name, self.key.as_str()).await.is_ok();
             }
             pause = if cancelled {
                 self.pace.first
             } else {
                 (pause * 2).min(self.pace.most)
             };
-            match zerg.poll(name, &self.key).await {
+            match zerg.poll(name, self.key.as_str()).await {
                 Ok(seen) => {
                     answered = Instant::now();
                     if let Some(ended) = end_of(&seen) {

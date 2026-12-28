@@ -174,6 +174,9 @@ async fn a_project_sprite_gives_jobs_and_a_wake_with_no_jobs_section() {
     daemon.kit.sprite_projects = Some(Arc::clone(&rig.projects));
     let jobs = daemon.kit.jobs_of(&config, None).unwrap();
     assert!(!jobs.has_sandbox());
+    // Regression: a job had a row in the store only where a wake came. A
+    // config with no plans has no waker, as here.
+    assert!(jobs.is_kept(), "a restart keeps the job with no waker too");
     #[cfg(feature = "followups")]
     assert!(daemon.kit.job_waker(&config).unwrap().is_some());
 }

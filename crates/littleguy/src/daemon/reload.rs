@@ -1060,14 +1060,14 @@ impl Kit {
                 return None;
             }
         }
-        if let Some(jobs) = &self.jobs {
+        if let Some(jobs) = self.jobs.clone() {
             // The registry belongs to the main chat, so its waker stays.
             if !self.is_seated() {
                 jobs.set_waker(waker);
                 #[cfg(feature = "project-sprite")]
-                self.resume_jobs(jobs);
+                self.resume_jobs(&jobs);
             }
-            return Some(Arc::clone(jobs));
+            return Some(jobs);
         }
         let running = config
             .jobs
@@ -1084,9 +1084,23 @@ impl Kit {
         Some(jobs)
     }
 
-    /// Follows the jobs that an older daemon left on a project Sprite.
+    /// Keeps the jobs on project Sprites in the store, and follows the ones
+    /// that an older daemon left there. This needs no `[tools] plans`: only
+    /// the wake at the end of a job does.
     #[cfg(all(feature = "jobs", feature = "project-sprite"))]
-    fn resume_jobs(&self, jobs: &Arc<crate::jobs::Jobs>) {
+    fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
+        if self.sprite_projects.is_none() {
+            return;
+        }
+        if !jobs.is_kept() {
+            match self.stores() {
+                Ok(stores) => jobs.keep_in(stores),
+                Err(error) => {
+                    tracing::warn!(%error, "a restart will lose the running jobs");
+                    return;
+                }
+            }
+        }
         // A command that opens the daemon with no async runtime runs no job.
         if let Some(projects) = &self.sprite_projects
             && tokio::runtime::Handle::try_current().is_ok()

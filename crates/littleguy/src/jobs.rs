@@ -20,6 +20,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
+#[cfg(feature = "project-sprite")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -33,8 +35,9 @@ use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, Too
 use base64::Engine as _;
 use jiff::Timestamp;
 use littleguy_core::call_key;
+pub use littleguy_stores::kept_jobs::JobId;
 #[cfg(feature = "project-sprite")]
-use littleguy_stores::kept_jobs::KeptJob;
+use littleguy_stores::{SqliteStores, kept_jobs::KeptJob};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -68,24 +71,6 @@ pub const TAIL_CHARS: usize = 16 * 1024;
 /// The ended jobs that the registry keeps. The oldest one goes first.
 pub const KEPT_ENDED: usize = 32;
 
-/// The id of one job: the start of the daemon in base 36, and a count.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct JobId(String);
-
-impl JobId {
-    /// The id as text.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for JobId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// Books and cancels the wake that tells the assistant that a job ended.
 pub trait Waker: Send + Sync + fmt::Debug {
     /// Books a wake for the call `key`, about `about`. Returns its id, or
@@ -94,18 +79,6 @@ pub trait Waker: Send + Sync + fmt::Debug {
 
     /// Cancels the wake `wake`.
     fn cancel(&self, wake: i64);
-
-    /// Keeps the running job `job` for the next daemon.
-    #[cfg(feature = "project-sprite")]
-    fn keep(&self, job: &KeptJob);
-
-    /// Forgets the job `id`, which ended.
-    #[cfg(feature = "project-sprite")]
-    fn forget(&self, id: &str);
-
-    /// The jobs that an older daemon kept and that did not end.
-    #[cfg(feature = "project-sprite")]
-    fn kept(&self) -> Vec<KeptJob>;
 }
 
 /// How a job ended.
@@ -262,6 +235,9 @@ pub struct Jobs {
     /// The waker of each job end from now on. A reload sets it, because
     /// `[tools] plans` can change without a restart.
     waker: Mutex<Option<Arc<dyn Waker>>>,
+    /// The store of the running jobs on project Sprites.
+    #[cfg(feature = "project-sprite")]
+    stores: OnceLock<Arc<SqliteStores>>,
     hold: bool,
 }
 
@@ -333,6 +309,8 @@ impl Jobs {
             next: AtomicU64::new(1),
             registry: Mutex::default(),
             waker: Mutex::new(waker),
+            #[cfg(feature = "project-sprite")]
+            stores: OnceLock::new(),
             hold,
         }
     }
@@ -508,19 +486,40 @@ impl Jobs {
         Fut: Future<Output = Option<Ended>> + Send + 'static,
     {
         let resumed = Resumed {
-            id: JobId(kept.id.clone()),
+            id: kept.id.clone(),
             started_ms: kept.started_ms,
         };
-        self.enter_as(&kept.call, entry, Some(resumed), work)
+        self.enter_as(kept.call.as_str(), entry, Some(resumed), work)
+    }
+
+    /// Keeps the running jobs on project Sprites in `stores`. A later call
+    /// changes nothing. The store is apart from the waker: a job outlives a
+    /// restart also where no wake comes.
+    #[cfg(feature = "project-sprite")]
+    pub fn keep_in(&self, stores: Arc<SqliteStores>) {
+        self.stores.set(stores).ok();
+    }
+
+    /// Whether a store keeps the running jobs.
+    #[cfg(feature = "project-sprite")]
+    #[must_use]
+    pub fn is_kept(&self) -> bool {
+        self.stores.get().is_some()
     }
 
     /// The jobs of an older daemon that this one does not follow yet.
     #[cfg(feature = "project-sprite")]
     #[must_use]
     pub fn lost(&self) -> Vec<KeptJob> {
-        let mut kept = self.waker().map_or_else(Vec::new, |waker| waker.kept());
+        let Some(stores) = self.stores.get() else {
+            return Vec::new();
+        };
+        let mut kept = stores.kept_jobs().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the kept jobs were not read");
+            Vec::new()
+        });
         let registry = lock(&self.registry);
-        kept.retain(|job| !registry.jobs.contains_key(&JobId(job.id.clone())));
+        kept.retain(|job| !registry.jobs.contains_key(&job.id));
         drop(registry);
         kept
     }
@@ -528,16 +527,20 @@ impl Jobs {
     /// Keeps the running job `job` for the next daemon.
     #[cfg(feature = "project-sprite")]
     pub fn keep(&self, job: &KeptJob) {
-        if let Some(waker) = self.waker() {
-            waker.keep(job);
+        if let Some(stores) = self.stores.get()
+            && let Err(error) = stores.keep_job(job)
+        {
+            tracing::warn!(%error, job = %job.id, "a restart will lose this job");
         }
     }
 
     /// Forgets the kept job `id`.
     #[cfg(feature = "project-sprite")]
-    pub fn forget(&self, id: &str) {
-        if let Some(waker) = self.waker() {
-            waker.forget(id);
+    pub fn forget(&self, id: &JobId) {
+        if let Some(stores) = self.stores.get()
+            && let Err(error) = stores.forget_job(id)
+        {
+            tracing::warn!(%error, job = %id, "an ended job stays in the store");
         }
     }
 
@@ -573,7 +576,7 @@ impl Jobs {
         }
         let seq = self.next.fetch_add(1, Ordering::SeqCst);
         let Resumed { id, started_ms } = resumed.unwrap_or_else(|| Resumed {
-            id: JobId(format!("{}-{seq}", self.prefix)),
+            id: JobId::new(format!("{}-{seq}", self.prefix)),
             started_ms: now_ms(),
         });
         let end_note = end_note(&entry);
@@ -650,7 +653,7 @@ impl Jobs {
         // The wake is booked first. So a stop between the two tells twice at
         // the most, and the key of the wake stops that.
         #[cfg(feature = "project-sprite")]
-        self.forget(id.as_str());
+        self.forget(&id);
     }
 
     /// Books the wake at the end of the job `id`, unless a status or a wait
@@ -694,7 +697,7 @@ impl Jobs {
     /// Returns a `Tool` error for an id that the registry does not hold.
     pub fn status(&self, id: &str) -> Result<Value, AgentError> {
         let mut registry = lock(&self.registry);
-        let Some(job) = registry.jobs.get_mut(&JobId(id.to_owned())) else {
+        let Some(job) = registry.jobs.get_mut(&JobId::new(id)) else {
             return Err(refuse(format!(
                 "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
                  job_status with no id lists the jobs"
@@ -747,7 +750,7 @@ impl Jobs {
     pub async fn wait(&self, id: &str, wait: Duration) -> Result<Value, AgentError> {
         let end = lock(&self.registry)
             .jobs
-            .get(&JobId(id.to_owned()))
+            .get(&JobId::new(id))
             .map(|job| job.end.clone());
         let Some(mut end) = end else {
             return Err(refuse(format!(
@@ -769,7 +772,7 @@ impl Jobs {
     pub fn cancel(&self, id: &str) -> Result<bool, AgentError> {
         let found = lock(&self.registry)
             .jobs
-            .get(&JobId(id.to_owned()))
+            .get(&JobId::new(id))
             .map(|job| (job.end.borrow().is_some(), job.cancel.clone()));
         let Some((ended, cancel)) = found else {
             return Err(refuse(format!("no job `{id}`")));
@@ -958,28 +961,6 @@ impl Waker for StoredWaker {
             Ok(_) => self.links.changed.store(true, Ordering::SeqCst),
             Err(error) => tracing::warn!(%error, wake, "the wake of a job did not cancel"),
         }
-    }
-
-    #[cfg(feature = "project-sprite")]
-    fn keep(&self, job: &KeptJob) {
-        if let Err(error) = self.stores.keep_job(job) {
-            tracing::warn!(%error, job = %job.id, "a restart will lose this job");
-        }
-    }
-
-    #[cfg(feature = "project-sprite")]
-    fn forget(&self, id: &str) {
-        if let Err(error) = self.stores.forget_job(id) {
-            tracing::warn!(%error, job = %id, "an ended job stays in the store");
-        }
-    }
-
-    #[cfg(feature = "project-sprite")]
-    fn kept(&self) -> Vec<KeptJob> {
-        self.stores.kept_jobs().unwrap_or_else(|error| {
-            tracing::warn!(%error, "the kept jobs were not read");
-            Vec::new()
-        })
     }
 }
 

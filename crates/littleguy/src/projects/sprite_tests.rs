@@ -1663,7 +1663,9 @@ mod jobs {
                 stores: Arc::clone(&stores),
                 links: crate::plans::WakeLinks::default(),
             };
-            Arc::new(Jobs::new(None, 1, Some(Arc::new(waker)), false))
+            let jobs = Jobs::new(None, 1, Some(Arc::new(waker)), false);
+            jobs.keep_in(Arc::clone(&stores));
+            Arc::new(jobs)
         };
         // Each daemon has holds of its own.
         #[cfg(feature = "subthreads")]

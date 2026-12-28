@@ -95,17 +95,6 @@ impl Waker for FakeWaker {
     fn cancel(&self, wake: i64) {
         self.cancelled.lock().unwrap().push(wake);
     }
-
-    #[cfg(feature = "project-sprite")]
-    fn keep(&self, _job: &KeptJob) {}
-
-    #[cfg(feature = "project-sprite")]
-    fn forget(&self, _id: &str) {}
-
-    #[cfg(feature = "project-sprite")]
-    fn kept(&self) -> Vec<KeptJob> {
-        Vec::new()
-    }
 }
 
 struct Fixture {

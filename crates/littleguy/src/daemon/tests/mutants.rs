@@ -5,29 +5,6 @@ use littleguy_stores::mutant_runs::{MutantEnding, NewMutantRun};
 
 use super::*;
 
-fn sandbox(backend: littleguy_core::SandboxBackend) -> littleguy_core::SandboxConfig {
-    littleguy_core::SandboxConfig {
-        backend,
-        network: true,
-        approve: littleguy_core::SandboxApprove::Always,
-        files: littleguy_core::SandboxFiles::Shared,
-        limits: littleguy_core::SandboxLimits::default(),
-        env: littleguy_core::RunEnv::default(),
-    }
-}
-
-#[test]
-fn the_mutant_runner_runs_only_on_the_host_backend() {
-    let mut config = config();
-    assert!(super::super::reload::mutant_sandbox(&config).is_none());
-    config.sandbox = Some(sandbox(littleguy_core::SandboxBackend::Process));
-    assert!(super::super::reload::mutant_sandbox(&config).is_none());
-    config.sandbox = Some(sandbox(littleguy_core::SandboxBackend::Host {
-        work_dir: None,
-    }));
-    assert!(super::super::reload::mutant_sandbox(&config).is_some());
-}
-
 /// Queues a run of `branch` and ends it with `verdict`.
 fn ended(stores: &littleguy_stores::SqliteStores, branch: &str, verdict: &str) -> i64 {
     let run = NewMutantRun {
@@ -104,7 +81,7 @@ async fn the_owner_reads_the_no_gain_log() {
     let Response::Error { message } = &open else {
         panic!("an open with no gate went on");
     };
-    assert!(message.contains("host backend"));
+    assert!(message.contains("[projects.mutants] on"));
 
     // Only the owner reads the log.
     let refused = daemon

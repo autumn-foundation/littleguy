@@ -923,9 +923,9 @@ impl Kit {
         projects.map(Arc::new)
     }
 
-    /// Gives `projects` the mutant gate when `[projects.mutants]` is on and
-    /// `[sandbox]` runs on the `host` backend. Only that backend binds the
-    /// arm folder read-write today. Sends the runner the new settings.
+    /// Gives `projects` the mutant gate when `[projects.mutants]` is on.
+    /// Sends the runner the new settings. Each run goes to the project
+    /// Sprite of its project (ADR `mutants-run-in-shards`).
     #[cfg(feature = "mutants")]
     fn with_mutant_gate(
         &mut self,
@@ -937,16 +937,15 @@ impl Kit {
             .as_ref()
             .is_some_and(|section| section.mutants.on);
         let mut settings = None;
-        let projects = match (projects, mutant_sandbox(config)) {
-            (Some(projects), Some(sandbox)) if on => match self.stores() {
+        let projects = match projects {
+            Some(projects) if on => match self.stores() {
                 Ok(stores) => {
+                    let alert = self.mutant_alert(config, &stores);
                     let projects = Arc::new(projects.with_gate(self.mutants.gate(stores)));
                     settings = Some(crate::mutants::Settings {
                         projects: Arc::clone(&projects),
-                        tool: Arc::new(crate::mutants::CargoMutants {
-                            sandbox: sandbox.clone(),
-                            secrets: config.secret_vars(),
-                        }),
+                        steps: crate::projects::sprite_mutants::steps(Arc::clone(&projects)),
+                        alert,
                     });
                     Some(projects)
                 }
@@ -955,15 +954,49 @@ impl Kit {
                     Some(Arc::new(projects))
                 }
             },
-            (Some(projects), None) if on => {
-                tracing::info!("the mutant gate is off: it runs only on the host backend");
-                Some(Arc::new(projects))
-            }
-            (projects, _) => projects.map(Arc::new),
+            projects => projects.map(Arc::new),
         };
         self.mutants.update(settings);
         self.projects.clone_from(&projects);
         projects
+    }
+
+    /// What tells the agent that a mutant run ended: a wake that is due now,
+    /// in `stores`. `None` when `config` keeps no wakes.
+    #[cfg(all(feature = "mutants", feature = "followups"))]
+    fn mutant_alert(
+        &self,
+        config: &Config,
+        stores: &Arc<SqliteStores>,
+    ) -> Option<crate::mutants::Alert> {
+        if !config.tools.plans {
+            return None;
+        }
+        let stores = Arc::clone(stores);
+        let links = self.wake_links.clone();
+        Some(Arc::new(move |key: &str, text: &str| {
+            let now = jiff::Timestamp::now().as_millisecond();
+            match stores.add_due_wake(key, text, now) {
+                Ok(_) => links
+                    .changed
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+                Err(error) => tracing::warn!(%error, "the end of a mutant run booked no wake"),
+            }
+        }))
+    }
+
+    /// A build without follow-ups keeps no wakes.
+    #[cfg(all(feature = "mutants", not(feature = "followups")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with follow-ups reads the wake links"
+    )]
+    const fn mutant_alert(
+        &self,
+        _config: &Config,
+        _stores: &Arc<SqliteStores>,
+    ) -> Option<crate::mutants::Alert> {
+        None
     }
 
     /// Points the folder of the checkouts at `[projects] dir`, from the
@@ -1429,16 +1462,6 @@ impl Kit {
             refine,
         })
     }
-}
-
-/// The `[sandbox]` that the mutant runner runs on: only one on the `host`
-/// backend. The other backends cannot bind the arm folder read-write yet.
-#[cfg(feature = "mutants")]
-pub(super) fn mutant_sandbox(config: &Config) -> Option<&littleguy_core::SandboxConfig> {
-    config
-        .sandbox
-        .as_ref()
-        .filter(|sandbox| matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. }))
 }
 
 /// Whether the gate of `config` asks whether a message is a task with

@@ -386,3 +386,68 @@ fn a_start_counts_against_the_cap_after_a_restart() {
         Start::Started
     );
 }
+
+#[test]
+fn a_run_with_progress_goes_on_after_a_restart_and_takes_one_place() {
+    let stores = store();
+    let id = stores
+        .queue_mutant_run(&new_run("lg/a/x", "h1"), 1_000)
+        .unwrap();
+    // A run that waits saves nothing.
+    assert!(!stores.save_mutant_progress(id, "{}", "n", true).unwrap());
+    assert_eq!(stores.mutant_progress(id).unwrap(), None);
+    stores.start_mutant_run(id, 2_000, 1).unwrap();
+    // Each step gives the tries back, so many restarts do not end the run.
+    for step in 0..10 {
+        let text = format!("step {step}");
+        assert!(
+            stores
+                .save_mutant_progress(id, &text, "measured 8 of 20 mutants", true)
+                .unwrap()
+        );
+        assert_eq!(stores.requeue_running_mutant_runs().unwrap(), 1);
+        // The cap of the day is one run, and this run has that place.
+        assert_eq!(
+            stores.start_mutant_run(id, 3_000 + step, 1).unwrap(),
+            Start::Started
+        );
+        assert_eq!(stores.mutant_progress(id).unwrap(), Some(text));
+    }
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert_eq!(run.note, "measured 8 of 20 mutants");
+    assert!(stores.finish_mutant_run(id, &gain(), 9_000).unwrap());
+    assert_eq!(stores.mutant_progress(id).unwrap(), None);
+    assert_eq!(stores.mutant_run(id).unwrap().unwrap().note, "");
+}
+
+#[test]
+fn a_run_that_makes_no_progress_ends() {
+    let stores = store();
+    let id = stores
+        .queue_mutant_run(&new_run("lg/a/x", "h1"), 1_000)
+        .unwrap();
+    for at in 0..i64::from(MAX_TRIES) {
+        assert_eq!(
+            stores.start_mutant_run(id, 10 + at, 1).unwrap(),
+            Start::Started
+        );
+        stores.save_mutant_progress(id, "{}", "n", false).unwrap();
+        stores.requeue_running_mutant_runs().unwrap();
+    }
+    assert_eq!(stores.start_mutant_run(id, 20, 1).unwrap(), Start::Gone);
+}
+
+#[test]
+fn a_new_head_drops_the_progress_of_the_old_one() {
+    let stores = store();
+    let old = stores
+        .queue_mutant_run(&new_run("lg/a/x", "h1"), 1_000)
+        .unwrap();
+    stores.start_mutant_run(old, 2_000, 10).unwrap();
+    stores.save_mutant_progress(old, "{}", "", true).unwrap();
+    stores
+        .queue_mutant_run(&new_run("lg/a/x", "h2"), 3_000)
+        .unwrap();
+    assert_eq!(stores.mutant_progress(old).unwrap(), None);
+    assert!(!stores.save_mutant_progress(old, "{}", "", true).unwrap());
+}

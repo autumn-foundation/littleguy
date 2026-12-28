@@ -457,9 +457,10 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # checks (ADR `no-change-is-a-pass`). Needs `patches` for its edit kernel.
 projects = ["patches", "littleguy-stores/verdicts"]
 # `[projects.mutants]`: a pushed branch that changes tests runs the mutant
-# gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`).
-# The runner runs `cargo mutants` on the `host` backend. Needs `projects`.
-mutants = ["projects", "jobs", "host-code", "littleguy-stores/mutants"]
+# gate (ADR `a-test-proves-its-kills`). It runs in shards on the project
+# Sprite, in the background (ADR `mutants-run-in-shards`). Needs `projects`,
+# `project-sprite` and `jobs`.
+mutants = ["projects", "project-sprite", "jobs", "littleguy-stores/mutants"]
 # `sprite = true` in `[[projects.project]]`: the work tree of the project
 # lives on a project Sprite of its own, which zerg holds. `run_code` with
 # `project`, the file tools and the checkpoint tools go there through zerg.

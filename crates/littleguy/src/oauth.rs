@@ -1493,7 +1493,8 @@ proxy = { base_url = "https://eu.widgets.example.com" }
                         .header("host", host)
                         .header("provider-config-key", "acme")
                         .header("connection-id", "c-1")
-                        .json(&serde_json::json!({"type": "url_verification", "challenge": "x"}));
+                        .header("content-type", "application/json")
+                        .body(r#"{"type": "url_verification", "challenge": "x"}"#);
                     if let Some(token) = token {
                         call = call.header("authorization", token);
                     }

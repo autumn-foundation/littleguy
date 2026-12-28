@@ -184,3 +184,13 @@ impl AgentModel for Capped {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    test,
+    feature = "claude",
+    feature = "compaction",
+    feature = "masking",
+    feature = "op-plan",
+    feature = "skills"
+))]
+mod readers;

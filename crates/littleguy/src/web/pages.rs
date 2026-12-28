@@ -3755,6 +3755,43 @@ mod tests {
         );
     }
 
+    /// htmx gives the focus back by id after a link swaps its own list. So
+    /// each patch link has an id, and keeps it when another patch opens.
+    #[test]
+    fn the_patch_links_keep_the_focus() {
+        let patch = |id: i64| PatchEntry {
+            id,
+            title: format!("Patch {id}"),
+            body: String::new(),
+            status: String::from("waiting"),
+            base: String::from("abc"),
+            diff: String::new(),
+            digest: String::from("d"),
+            revises: None,
+            pr: None,
+            pr_url: None,
+            reason: None,
+            warnings: Vec::new(),
+            created_ms: 0,
+        };
+        let patches = Answer::Patches {
+            repo: String::from("me/tea"),
+            patches: vec![patch(1), patch(2)],
+        };
+        let ids = |open: i64| -> Vec<String> {
+            patches_view(&patches, Some(open), None)
+                .into_string()
+                .split("<li><a id=\"")
+                .skip(1)
+                .filter_map(|rest| rest.split_once('"').map(|(id, _)| id.to_owned()))
+                .collect()
+        };
+        let first = ids(1);
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0], first[1]);
+        assert_eq!(first, ids(2));
+    }
+
     /// Issue 119: the History page marks each code point of a tool call
     /// that does not show, such as the code of `propose_script`.
     #[test]

@@ -205,8 +205,9 @@ pub fn missing(docs: &[(String, String)], schema: &Schema) -> Vec<String> {
     problems
 }
 
-/// The live docs files of the repository, with their text.
-fn docs_of(root: &Path) -> Result<Vec<(String, String)>> {
+/// The live docs pages of the repository, with their text: the root docs
+/// files and the top pages of `docs/`.
+pub fn pages_of(root: &Path) -> Result<Vec<(String, String)>> {
     let mut paths: Vec<PathBuf> = ROOT_DOCS.iter().map(|name| root.join(name)).collect();
     let mut pages: Vec<PathBuf> = std::fs::read_dir(root.join(super::DOCS))
         .context("read docs")?
@@ -215,8 +216,17 @@ fn docs_of(root: &Path) -> Result<Vec<(String, String)>> {
         .collect();
     pages.sort();
     paths.extend(pages);
-    paths.extend(files_under(&root.join(SOURCES), &["rs"])?);
     paths.iter().map(|path| read(root, path)).collect()
+}
+
+/// The live docs files of the repository, with their text: the pages and
+/// the Rust sources.
+fn docs_of(root: &Path) -> Result<Vec<(String, String)>> {
+    let mut docs = pages_of(root)?;
+    for path in files_under(&root.join(SOURCES), &["rs"])? {
+        docs.push(read(root, &path)?);
+    }
+    Ok(docs)
 }
 
 /// The problems of the repository at `root`, and the number of files read.

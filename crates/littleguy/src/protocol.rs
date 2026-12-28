@@ -2567,6 +2567,7 @@ impl SubthreadStep {
     /// What tells this step from each other one of its thread. The numbers
     /// start again when the daemon of the thread opens again, so the start
     /// is a part of it.
+    #[cfg(feature = "subthreads")]
     #[must_use]
     pub fn key(&self) -> String {
         format!("{}-{}", self.since_ms, self.number)

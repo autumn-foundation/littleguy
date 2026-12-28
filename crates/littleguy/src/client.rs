@@ -3810,6 +3810,12 @@ mod tests {
         /// key, so no message of another source takes its place.
         #[test]
         fn named_keys_are_their_own(a in "[!-~]{1,121}", b in "[!-~]{1,121}") {
+            // A device name of Windows, such as `con.`, is no valid id.
+            proptest::prop_assume!(
+                [&a, &b]
+                    .into_iter()
+                    .all(|id| littleguy_core::MessageId::new(id.as_str()).is_ok())
+            );
             let (Ok(ka), Ok(kb)) = (message_key(Some(a.clone())), message_key(Some(b.clone()))) else {
                 return Err(proptest::test_runner::TestCaseError::fail("a valid id failed"));
             };

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use autumn_harvest::aead_codec::DataKey;
 use littleguy_core::house_keys::is_sealable;
+use littleguy_stores::held_lock::HeldLock;
 use san_mateo::{KeyRing, Secret};
 use serde::{Deserialize, Serialize};
 
@@ -147,8 +148,8 @@ impl Store {
         let lock = private_file(&mut options)
             .open(&lock_path)
             .with_context(|| format!("opening {}", lock_path.display()))?;
-        lock.lock()
-            .with_context(|| format!("locking {}", lock_path.display()))?;
+        let _lock =
+            HeldLock::alone(lock).with_context(|| format!("locking {}", lock_path.display()))?;
         let mut sealed = self.read()?;
         let out = change(&mut sealed)?;
         self.write(&sealed)?;
@@ -227,17 +228,16 @@ impl Store {
             .with_context(|| format!("opening {}", path.display()))
     }
 
-    /// Marks the workspace key as in use until the returned file drops.
+    /// Marks the workspace key as in use until the returned lock drops.
     /// Many processes can hold the mark, and [`Self::remove`] refuses the
     /// key while one does.
     ///
     /// # Errors
     ///
     /// Returns an error when the lock file does not open or lock.
-    pub fn use_workspace_key(&self) -> Result<File> {
+    pub fn use_workspace_key(&self) -> Result<HeldLock> {
         let lock = self.use_lock()?;
-        lock.lock_shared().context("locking the workspace key")?;
-        Ok(lock)
+        HeldLock::shared(lock).context("locking the workspace key")
     }
 
     /// The data key of the workspace snapshots. The first call makes it and
@@ -302,10 +302,9 @@ impl Store {
         }
         // A running lg keeps the key in memory. It would encrypt new
         // snapshots with a key that no file holds any more.
-        let lock = self.use_lock()?;
-        if lock.try_lock().is_err() {
+        let Ok(_lock) = HeldLock::try_alone(self.use_lock()?) else {
             bail!("a running lg encrypts with {WORKSPACE_KEY}: stop it first");
-        }
+        };
         let workspace = self.path.with_file_name(crate::tools::WORKSPACE_DIR);
         if workspace.exists() {
             bail!(

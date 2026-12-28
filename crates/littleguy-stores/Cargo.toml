@@ -111,7 +111,7 @@ uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 [dev-dependencies]
 san-mateo = { version = "0.3", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 

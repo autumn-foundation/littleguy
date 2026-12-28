@@ -9,6 +9,7 @@ pub mod ahead;
 pub mod answer_retry;
 pub mod argv;
 pub mod as_of;
+pub mod awake_limit;
 pub mod batch_wait;
 pub mod branch_topic;
 pub mod brief_wait;

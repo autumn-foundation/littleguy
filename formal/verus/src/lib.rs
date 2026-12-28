@@ -14,6 +14,7 @@ pub mod argv;
 pub mod build_sweep;
 pub mod busy_drive;
 pub mod as_of;
+pub mod awake_limit;
 pub mod batch_wait;
 pub mod branch_topic;
 pub mod brief_wait;

@@ -21,6 +21,10 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// The most bytes of the output of one git call that the daemon keeps.
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
+/// The header that names the side thread of a remote call to zerg.
+#[cfg(all(feature = "project-sprite", feature = "subthreads"))]
+const THREAD_HEADER: &str = "Zerg-Thread";
+
 /// The most bytes of one part of an output.
 const PART: usize = 64 * 1024;
 
@@ -121,6 +125,10 @@ pub struct Git {
     /// Sprite.
     #[cfg(feature = "project-sprite")]
     marks: String,
+    /// The side thread that has a project Sprite of its own. Each remote call
+    /// names it, so zerg knows which thread pushed a branch.
+    #[cfg(all(feature = "project-sprite", feature = "subthreads"))]
+    seat: Option<u64>,
 }
 
 impl std::fmt::Debug for Git {
@@ -159,6 +167,8 @@ impl Git {
             index: None,
             #[cfg(feature = "project-sprite")]
             marks: String::from("refs/lg/"),
+            #[cfg(all(feature = "project-sprite", feature = "subthreads"))]
+            seat: None,
         }
     }
 
@@ -169,6 +179,7 @@ impl Git {
     #[must_use]
     pub fn of_seat(mut self, seat: u64) -> Self {
         self.marks = format!("refs/lg/seat/{seat}/");
+        self.seat = Some(seat);
         self
     }
 
@@ -450,6 +461,13 @@ impl Git {
                     "GIT_CONFIG_VALUE_0",
                     format!("Authorization: Bearer {}", self.token),
                 );
+            #[cfg(all(feature = "project-sprite", feature = "subthreads"))]
+            if let Some(seat) = self.seat {
+                command
+                    .env("GIT_CONFIG_COUNT", "2")
+                    .env("GIT_CONFIG_KEY_1", "http.extraHeader")
+                    .env("GIT_CONFIG_VALUE_1", format!("{THREAD_HEADER}: {seat}"));
+            }
         }
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);

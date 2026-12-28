@@ -38,6 +38,10 @@ The kernel `tree_seat` picks the work tree of a conversation. Verus proves
 that two threads with their own Sprites never share one, and that none of
 them shares the one of the main chat.
 
+**Each git call of such a thread names it.** The header `Zerg-Thread` goes
+with the token to the git proxy of zerg. So zerg can say which session made
+a branch. An older zerg ignores the header.
+
 **Such a thread holds nobody out.** The hold of a project protects a shared
 work tree. The refs of the git folder still take one writer at a time. A
 send of a large repository to the thread's own Sprite does not keep that

@@ -24,6 +24,8 @@ use crate::runtime_reads::RuntimeFile;
 
 #[cfg(feature = "history-find")]
 pub mod find;
+#[cfg(feature = "history-find")]
+pub mod last;
 pub mod times;
 
 /// The name of the signal that carries an entity op.

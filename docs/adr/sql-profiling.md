@@ -172,6 +172,15 @@ schema version. Four reads change:
   only a seventh of the instructions. `cargo xtask profile sql --logs 90`
   measures the reads, and `docs/sql-profiles/source-reads/` keeps the
   counters.
+- **The last messages of the owner.** The coach and the nightly look for
+  real cases of a skill read the last 150 messages that the owner wrote on
+  the web, in the CLI and in zerg. The read was a find for each key prefix.
+  An owner who never writes in zerg has no message with its prefix, so that
+  find walked the whole kept history for nothing. A find also names the
+  conversation of each clear, which this read does not need. Now one walk
+  takes both prefixes, newest first, and stops at the cap. `cargo xtask
+  profile sql --turns 3200` measures it in its last messages phase, and
+  `docs/sql-profiles/last-messages/` keeps the counters.
 
 ## Consequences
 

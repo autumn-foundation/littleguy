@@ -30,7 +30,7 @@ use super::sprite::{
 };
 use super::zerg::{JobSeen, RunCall, ZergError};
 use super::{Projects, refuse};
-use crate::jobs::{Ended, Entry, JobId, Jobs, StartJob, Work, now_ms, tail, told};
+use crate::jobs::{Ended, Entry, JobId, Jobs, StartJob, Waker, Work, now_ms, tail, told};
 
 /// The default wall clock of a job, in seconds.
 const DEFAULT_SECS: u64 = 3_600;
@@ -120,6 +120,18 @@ pub struct Background {
     pub jobs: Arc<Jobs>,
     /// Whether a wake tells this conversation that a job ended.
     pub alerts: bool,
+    /// The bell of this conversation. `None` is the one of the main chat.
+    pub waker: Option<Arc<dyn Waker>>,
+}
+
+/// What a job needs of the conversation that started it, after a restart.
+#[derive(Debug, Default)]
+pub struct Starter {
+    /// The project where it has a project Sprite of its own.
+    #[cfg(feature = "subthreads")]
+    pub own: Option<String>,
+    /// Its bell. `None` is the one of the main chat.
+    pub waker: Option<Arc<dyn Waker>>,
 }
 
 /// Whether the `run_code` call `input` runs as a job: a `cargo` command that
@@ -168,8 +180,12 @@ pub(super) async fn run_code_at(
         env: BTreeMap::new(),
         timeout_secs: asked_secs(input),
     };
-    let Background { jobs, alerts } = background;
-    let id = start_at(jobs, projects, job, ctx, pace).await?;
+    let Background {
+        jobs,
+        alerts,
+        waker,
+    } = background;
+    let id = start_at(jobs, projects, job, ctx, (pace, waker.clone())).await?;
     let view = tokio::select! {
         view = jobs.wait(id.as_str(), direct) => view?,
         () = ctx.cancel.cancelled() => {
@@ -181,12 +197,18 @@ pub(super) async fn run_code_at(
 }
 
 /// Follows each job that an older daemon left on a project Sprite.
-pub fn resume(jobs: &Arc<Jobs>, projects: &Arc<Projects>) {
-    resume_at(jobs, projects, PACE);
+/// `starter_of` names the conversation at a seat.
+pub fn resume(jobs: &Arc<Jobs>, projects: &Arc<Projects>, starter_of: impl Fn(u64) -> Starter) {
+    resume_at(jobs, projects, starter_of, PACE);
 }
 
 /// [`resume`] with the times of `pace`.
-pub(super) fn resume_at(jobs: &Arc<Jobs>, projects: &Arc<Projects>, pace: Pace) {
+pub(super) fn resume_at(
+    jobs: &Arc<Jobs>,
+    projects: &Arc<Projects>,
+    starter_of: impl Fn(u64) -> Starter,
+    pace: Pace,
+) {
     for kept in jobs.lost() {
         let Ok(project) = projects.project(&kept.project).cloned() else {
             if now_ms().saturating_sub(kept.started_ms) > ORPHAN_MS {
@@ -194,8 +216,9 @@ pub(super) fn resume_at(jobs: &Arc<Jobs>, projects: &Arc<Projects>, pace: Pace) 
             }
             continue;
         };
+        let starter = starter_of(kept.seat);
         #[cfg(feature = "subthreads")]
-        let projects = Arc::new(projects.at_seat(kept.seat));
+        let projects = Arc::new(projects.at_seat(kept.seat, starter.own));
         #[cfg(not(feature = "subthreads"))]
         let projects = Arc::clone(projects);
         let remote = Remote {
@@ -207,7 +230,7 @@ pub(super) fn resume_at(jobs: &Arc<Jobs>, projects: &Arc<Projects>, pace: Pace) 
             key: kept.run.clone(),
             pace,
         };
-        let entry = remote.entry(&kept.runtime);
+        let entry = remote.entry(&kept.runtime, starter.waker);
         let followed = jobs.resume(&kept, entry, |work| async move {
             Some(remote.follow(&work).await)
         });
@@ -303,7 +326,7 @@ pub fn describe(
 }
 
 /// Starts `job` on the project Sprite of its project. Returns its id once
-/// zerg started it.
+/// zerg started it. `waker` hears of its end, or the main chat with `None`.
 ///
 /// # Errors
 ///
@@ -313,17 +336,18 @@ pub async fn start(
     projects: &Arc<Projects>,
     job: StartJob,
     ctx: &ToolContext,
+    waker: Option<Arc<dyn Waker>>,
 ) -> Result<JobId, AgentError> {
-    start_at(jobs, projects, job, ctx, PACE).await
+    start_at(jobs, projects, job, ctx, (PACE, waker)).await
 }
 
-/// [`start`] with the times of `pace`.
+/// [`start`] with the times of the pace.
 pub(super) async fn start_at(
     jobs: &Arc<Jobs>,
     projects: &Arc<Projects>,
     job: StartJob,
     ctx: &ToolContext,
-    pace: Pace,
+    (pace, waker): (Pace, Option<Arc<dyn Waker>>),
 ) -> Result<JobId, AgentError> {
     let project = projects
         .project(job.project.as_deref().unwrap_or_default())?
@@ -344,16 +368,18 @@ pub(super) async fn start_at(
         )));
     }
     projects.zerg()?;
+    #[cfg(feature = "subthreads")]
+    let work_tree = projects.pin(&project).await;
     let remote = Remote {
         #[cfg(feature = "subthreads")]
-        _work_tree: projects.hold_for_job(&project),
+        _work_tree: work_tree,
         seat: seat_of(projects),
         projects: Arc::clone(projects),
         project,
         key: RunKey::new(run_key(ctx)),
         pace,
     };
-    let entry = remote.entry(&job.runtime);
+    let entry = remote.entry(&job.runtime, waker);
     let (registry, call) = (Arc::clone(jobs), CallKey::new(call_key(ctx)));
     let (told, started) = oneshot::channel();
     let id = jobs.enter(&call_key(ctx), entry, |work| async move {
@@ -411,10 +437,11 @@ const fn may_pass(error: &ZergError) -> bool {
 
 impl Remote {
     /// What the registry calls the job.
-    fn entry(&self, runtime: &str) -> Entry {
+    fn entry(&self, runtime: &str, waker: Option<Arc<dyn Waker>>) -> Entry {
         Entry {
             runtime: runtime.to_owned(),
             project: Some(self.project.name.clone()),
+            waker,
             thread: Some(self.seat).filter(|seat| *seat != 0),
         }
     }

@@ -355,6 +355,23 @@ fn the_newest_two_copies_of_old_index_files_stay() {
     assert!(other.exists(), "the copy of another memory stays");
 }
 
+/// A prune frees the oldest name. A new copy of the same millisecond must not
+/// take it, or it is the next one to go. A clock that goes back does the same.
+#[test]
+fn a_new_copy_of_old_index_files_is_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let copy = |at: &str| dir.path().join(format!("{DIRECTORY}.old-index-{at}"));
+    for ahead in ["9000000000001", "9000000000002"] {
+        std::fs::create_dir_all(copy(ahead)).unwrap();
+    }
+    std::fs::create_dir_all(vectors(&path)).unwrap();
+    index::set_aside(&path).unwrap();
+    assert!(!copy("9000000000001").exists());
+    assert!(copy("9000000000002").exists());
+    assert!(copy("9000000000003").join("vector").is_dir());
+}
+
 #[test]
 fn only_a_save_that_ended_keeps_its_vector_files() {
     let dir = tempfile::tempdir().unwrap();

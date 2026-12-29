@@ -1,5 +1,6 @@
 //! What the main chat asks of its side threads (ADR
-//! `a-littleguy-has-side-threads`).
+//! `a-littleguy-has-side-threads`), and what wakes one (ADR
+//! `a-thread-with-its-own-sprite`).
 //!
 //! A message of the main chat to a thread is a row here before any turn
 //! runs. The daemon runs the rows of a thread one after another, and a
@@ -219,6 +220,57 @@ impl SqliteStores {
             )?;
             put(tx, id, text, asker)?;
             Ok(Asked::Waits(thread))
+        })
+    }
+
+    /// Wakes the thread `id` with `text`, which `lg` wrote. Nobody watches
+    /// that turn. A second wake with the same `key` changes nothing. Returns
+    /// the row, or `None` when no such thread takes a message.
+    ///
+    /// The owner opened most threads that work on their own. So this works
+    /// on a thread of either opener, where [`Self::ask_subthread`] does not.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn wake_subthread(
+        &self,
+        id: SubthreadId,
+        key: &str,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<Option<i64>, AgentError> {
+        self.write(|tx| {
+            if !find(tx, id)?.is_some_and(|thread| thread.phase != Phase::Archived) {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO subthread_asks (key, thread, text, attended, at_ms) \
+                 VALUES (?1, ?2, ?3, 0, ?4) ON CONFLICT (key) DO NOTHING",
+                params![key, id.get(), text, now_ms],
+            )?;
+            Ok(tx
+                .query_row(
+                    "SELECT id FROM subthread_asks WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Takes back the message `ask`, when it still waits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn drop_ask(&self, ask: i64) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE subthread_asks SET state = 'stopped' WHERE id = ?1 AND state = 'waits'",
+                params![ask],
+            )?;
+            Ok(())
         })
     }
 
@@ -486,6 +538,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_reaches_a_thread_of_the_owner_once_until_it_is_archived() {
+        let stores = stores();
+        let owned = stores
+            .open_subthread("k", None, Opener::Owner, None, 1)
+            .unwrap();
+        let ask = stores.wake_subthread(owned.id, "job-1", "a job ended", 2);
+        let ask = ask.unwrap().unwrap();
+        let again = stores.wake_subthread(owned.id, "job-1", "a job ended", 3);
+        assert_eq!(again.unwrap(), Some(ask), "a retry books no second one");
+        let next = stores.next_ask(owned.id).unwrap().unwrap();
+        assert_eq!((next.id, next.attended), (ask, false));
+        // A turn that saw the end takes the wake back.
+        stores.drop_ask(ask).unwrap();
+        assert_eq!(stores.next_ask(owned.id).unwrap(), None);
+        stores.move_subthread(owned.id, Event::Archive, 4).unwrap();
+        let late = stores.wake_subthread(owned.id, "job-2", "a job ended", 5);
+        assert_eq!(late.unwrap(), None);
+        let gone = SubthreadId::new(99).unwrap();
+        assert_eq!(stores.wake_subthread(gone, "job-3", "x", 6).unwrap(), None);
+    }
+
+    #[test]
     fn a_repeated_brief_or_message_is_a_loop() {
         let stores = stores();
         let one = opened(&stores, "c1", "fix the docs");
@@ -523,7 +597,9 @@ mod tests {
     #[test]
     fn the_main_chat_writes_only_in_its_own_threads() {
         let stores = stores();
-        let owned = stores.open_subthread("k", None, Opener::Owner, 1).unwrap();
+        let owned = stores
+            .open_subthread("k", None, Opener::Owner, None, 1)
+            .unwrap();
         assert!(matches!(
             stores
                 .ask_subthread(owned.id, "x", &asker("c1", 2))

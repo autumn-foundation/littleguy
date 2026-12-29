@@ -764,6 +764,31 @@ async fn move_old(store: &SanMateoStore, old: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The error for a provider that `catalog` lacks. `file` is the catalog file
+/// of the owner. The list of names ends it, so a misspelt name shows.
+fn no_provider(
+    catalog: &Catalog,
+    integration: &IntegrationSettings,
+    file: Option<&Path>,
+) -> String {
+    let fix = file.map_or_else(
+        || {
+            String::from(
+                "write it in a providers.yaml next to lg.toml, and set `catalog = \"providers.yaml\"` under [san_mateo]",
+            )
+        },
+        |file| format!("add it to {}", file.display()),
+    );
+    let mut names: Vec<&str> = catalog.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    format!(
+        "the integration `{}` names the provider `{}`, and the San Mateo catalog has no such provider. Pick one that it has, or {fix} (README.md, OAuth connections). It has: {}",
+        integration.key,
+        integration.provider,
+        names.join(", ")
+    )
+}
+
 /// The catalog of San Mateo: `base`, or the built-in one, with the
 /// providers of the owner's `file` on top. `None` keeps the built-in one.
 fn catalog(file: Option<&Path>, base: Option<Catalog>) -> Result<Option<Catalog>> {
@@ -853,6 +878,15 @@ async fn put_integrations(
     config: &SanMateoConfig,
     secret: &(impl Fn(&str) -> Option<String> + Sync),
 ) -> Result<()> {
+    for integration in &config.integrations {
+        if san.catalog().get(&integration.provider).is_none() {
+            bail!(no_provider(
+                san.catalog(),
+                integration,
+                config.catalog.as_deref()
+            ));
+        }
+    }
     san.apply_integrations(ENVIRONMENT, &config.integrations, secret)
         .await
         .context("applying the integrations of [san_mateo]")?;

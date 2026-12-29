@@ -328,7 +328,15 @@ fn seatbelt_backend(
     _files: &SandboxFiles,
     _network: bool,
 ) -> Result<Arc<dyn Backend>> {
-    anyhow::bail!("the seatbelt sandbox backend runs only on macOS")
+    let instead = if cfg!(target_os = "linux") {
+        "To isolate code here, use `backend = \"process\"` with `files = \"private\"`, and remove work_dir. Or remove"
+    } else {
+        "Remove"
+    };
+    anyhow::bail!(
+        "the seatbelt sandbox backend runs only on macOS, and this lg runs on {}. {instead} [sandbox] from the config to start without run_code. See Running code in README.md",
+        std::env::consts::OS
+    )
 }
 
 #[cfg(all(feature = "sandbox", not(feature = "host-code")))]

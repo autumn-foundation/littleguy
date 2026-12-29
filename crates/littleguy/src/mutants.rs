@@ -50,6 +50,10 @@ pub const SHARD: usize = 8;
 /// The failures of a step in a row that end a run.
 const MAX_FAILURES: u32 = 3;
 
+/// The steps in a row that zerg ended because nobody polled them, before a
+/// run ends.
+const MAX_UNWATCHED: u32 = 5;
+
 /// The failures of the tests with no mutant that end a run. A second try
 /// tells a flaky test from a broken one.
 const MAX_BASELINE_FAILURES: u32 = 2;
@@ -81,6 +85,9 @@ pub struct ArmStep<'a> {
     pub names: &'a [String],
     /// How long the tool may run, in seconds.
     pub limit_secs: u64,
+    /// Whether an earlier step took the memory of the Sprite, so this one
+    /// runs one compiler and one test at a time.
+    pub frugal: bool,
 }
 
 /// Why a step gave no report.
@@ -90,6 +97,12 @@ pub enum StepError {
     Failed(String),
     /// The tests fail with no mutant, or the arm does not build.
     Baseline(String),
+    /// The build took the memory of the project Sprite, or the Sprite
+    /// restarted. A step with less at once may pass.
+    Memory(String),
+    /// zerg ended the step because `lg` did not poll it. The Sprite of the
+    /// agent paused, which says nothing of the branch.
+    Unwatched(String),
     /// The project Sprite holds no prepared folder any more.
     Unprepared,
     /// zerg does not answer for now. The run waits and goes on later.
@@ -412,6 +425,8 @@ fn still_runs(stores: &SqliteStores, id: i64) -> bool {
 
 /// Where a run is. The store keeps it as JSON after each step.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// A daemon that starts after an upgrade reads the progress of an older one.
+#[serde(default)]
 struct Progress {
     /// The number of the step that runs. It is in the key of the step, so
     /// a restart finds the job of the step.
@@ -436,6 +451,11 @@ struct Progress {
     failures: u32,
     /// The failures of the tests with no mutant, in a row.
     baseline_failures: u32,
+    /// The steps in a row that zerg ended because nobody polled them.
+    unwatched: u32,
+    /// Whether a step took the memory of the Sprite. Each later step then
+    /// runs one compiler and one test at a time.
+    frugal: bool,
     /// The seconds of the steps, less the first one of each arm.
     spent_secs: u64,
 }
@@ -626,6 +646,7 @@ impl Progress {
     fn take(&mut self, did: Did, begun: Begun, head: &str, max: usize) -> Option<Measured> {
         self.end_step(begun.first, now_ms());
         self.failures = 0;
+        self.unwatched = 0;
         match did {
             Did::Prepared(found) => {
                 self.prepared = true;
@@ -655,6 +676,19 @@ impl Progress {
     /// the run, and `Ok` says what failed.
     fn fail(&mut self, error: StepError, begun: Begun) -> Result<String, Measured> {
         self.end_step(begun.first, now_ms());
+        // Neither one says anything of the branch, so neither one counts as a
+        // failure. Both are bounded, so a run always ends.
+        let error = match error {
+            StepError::Memory(why) if !self.frugal => {
+                self.frugal = true;
+                return Ok(why);
+            }
+            StepError::Unwatched(why) if self.unwatched < MAX_UNWATCHED => {
+                self.unwatched += 1;
+                return Ok(why);
+            }
+            error => error,
+        };
         self.failures += 1;
         let why = match error {
             StepError::Baseline(tail) => {
@@ -675,8 +709,12 @@ impl Progress {
                 self.prepared = false;
                 String::from("the project Sprite lost the mutant folder")
             }
+            StepError::Memory(why) => format!(
+                "the build needs more memory than the project Sprite has, even with one compiler: \
+                 {why}"
+            ),
             StepError::Failed(why) | StepError::Away(why) => why,
-            StepError::Refused(why) => return Err(stopped(self, &why)),
+            StepError::Unwatched(why) | StepError::Refused(why) => return Err(stopped(self, &why)),
             StepError::Superseded => return Err(Measured::Superseded),
         };
         if self.failures >= MAX_FAILURES {
@@ -811,6 +849,7 @@ async fn take_step(
         tree,
         names: &names,
         limit_secs,
+        frugal: progress.frugal,
     };
     let report = settings.steps.arm(run, key, step, alive).await?;
     Ok(match arm {

@@ -94,8 +94,9 @@ flowchart LR
 - A lost Sprite loses at most `rpo_secs` of memory writes, as it does for
   the tenant. The default is 30 seconds.
 - A generation is a whole backup of the memory. An idle memory ships
-  nothing: the backup keeps its bytes when the WAL position stays. The
-  fleet keeps the two newest generations.
+  nothing: the backup keeps its bytes when the WAL position stays. Since
+  ADR [`an-idle-memory-takes-no-backup`](an-idle-memory-takes-no-backup.md),
+  it takes no new backup either. The fleet keeps the two newest generations.
 - The replica of a durable owner grows by the backup of its memory.
 - A move of the memory to new dimensions ships one whole generation.
 - An owner that sets `backend = "sqlite"` keeps the memory in the tenant

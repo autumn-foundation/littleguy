@@ -86,7 +86,8 @@ async fn sent_head(of: impl FnOnce(Git) -> Git) -> String {
         String::from("token"),
         "mark",
     ));
-    let serve = async {
+    // The port closes at the answer, so no later request of git waits.
+    let serve = async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
@@ -97,8 +98,16 @@ async fn sent_head(of: impl FnOnce(Git) -> Git) -> String {
         String::from_utf8(head).unwrap()
     };
     let args = ["ls-remote", &url];
-    let (head, called) = tokio::join!(serve, git.run(&args, true));
-    assert!(!called.unwrap().ok);
+    let call = git.run(&args, true);
+    tokio::pin!(serve, call);
+    // A git that never connects ends first. Its words then fail the test,
+    // in place of a wait with no end.
+    let head = tokio::select! {
+        biased;
+        head = &mut serve => head,
+        called = &mut call => panic!("git sent no request: {called:?}"),
+    };
+    assert!(!call.await.unwrap().ok);
     head
 }
 

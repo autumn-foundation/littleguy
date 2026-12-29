@@ -436,6 +436,12 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Windows opens no socket in a process that has no `SystemRoot`, so
+        // git would reach no host.
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
         for setting in [
             "core.hooksPath=/dev/null",
             "core.fsmonitor=false",

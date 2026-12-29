@@ -341,18 +341,26 @@ impl SpriteShards {
         let mut names = Vec::new();
         loop {
             let from = names.len() + 1;
-            let to = names.len() + PAGE;
-            let code = format!("{HEAD}sed -n '{from},{to}p' -- \"$home/list.txt\"\n");
+            let to = (names.len() + PAGE).min(MAX_LISTED);
+            // On the last page, print only the line number of any excess row.
+            // Sampling a prefix would exclude later files from the gate.
+            let stop = if to == MAX_LISTED {
+                format!("{}=;{}q", to + 1, to + 1)
+            } else {
+                format!("{to}q")
+            };
+            let code = format!("{HEAD}sed -n '{from},{to}p;{stop}' -- \"$home/list.txt\"\n");
             let page = self
                 .call(project, &format!("{key}:list:{from}"), &code)
                 .await?;
             let before = names.len();
             names.extend(page.lines().map(str::to_owned));
-            if names.len() - before < PAGE {
-                return Ok(names);
+            if names.len() > MAX_LISTED {
+                return Err(StepError::Refused(format!(
+                    "more than {MAX_LISTED} mutants listed; refusing to sample a partial list"
+                )));
             }
-            if names.len() >= MAX_LISTED {
-                tracing::warn!("the mutant list is cut at {MAX_LISTED} mutants");
+            if names.len() - before < PAGE || names.len() == MAX_LISTED {
                 return Ok(names);
             }
         }

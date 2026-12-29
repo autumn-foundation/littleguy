@@ -900,6 +900,39 @@ mod tests {
         }
     }
 
+    /// The README block for a Mac, pasted on another system.
+    #[cfg(all(feature = "host-code", not(target_os = "macos")))]
+    #[test]
+    fn seatbelt_off_the_mac_names_what_to_write_instead() {
+        let mut settings = config(littleguy_core::SandboxLimits::default());
+        settings.backend = SandboxBackend::Seatbelt {
+            work_dir: PathBuf::from("/tmp"),
+        };
+        settings.files = SandboxFiles::Private {
+            read_only: Vec::new(),
+        };
+        let error = runtime(&settings, &[], &ToolchainWatch::default())
+            .err()
+            .unwrap()
+            .to_string();
+        for part in [
+            "runs only on macOS",
+            std::env::consts::OS,
+            "[sandbox]",
+            "README.md",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        #[cfg(target_os = "linux")]
+        for part in [
+            "use `backend = \"process\"`",
+            "`files = \"private\"`",
+            "work_dir",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+
     #[test]
     fn the_config_bounds_are_the_engine_bounds() {
         use autumn_harvest::sandbox::MAX_TIMEOUT;

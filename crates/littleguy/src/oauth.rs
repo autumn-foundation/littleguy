@@ -1245,6 +1245,61 @@ proxy = { base_url = "https://eu.widgets.example.com" }
         assert!(format!("{:#}", broken.unwrap_err()).contains("bad.yaml"));
     }
 
+    /// The README block of `[patches]` names `github-pat`, which only the
+    /// file of an earlier step has. A misspelt name fails the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provider_that_the_catalog_lacks_names_the_setting_and_the_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = section("github-pat", None);
+        let fake = MemoryTransport::new();
+        let error = start_builtin(&dir.path().join("a.db"), &config, &fake).await;
+        let error = format!("{:#}", error.unwrap_err());
+        for part in [
+            "`acme`",
+            "`github-pat`",
+            "set `catalog = \"providers.yaml\"` under [san_mateo]",
+            "README.md",
+            "airtable-pat",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        let file = dir.path().join("providers.toml");
+        std::fs::write(
+            &file,
+            "[widgets]\ndisplay_name = \"Widgets\"\nauth_mode = \"API_KEY\"\nproxy = { base_url = \"https://widgets.test\" }\n",
+        )
+        .unwrap();
+        config.catalog = Some(file.clone());
+        let error = start_builtin(&dir.path().join("b.db"), &config, &fake).await;
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(
+            error.contains(&format!("add it to {}", file.display())),
+            "{error}"
+        );
+        assert!(error.contains("widgets"), "{error}");
+    }
+
+    /// [`start`] with the built-in catalog of San Mateo.
+    async fn start_builtin(
+        db: &Path,
+        config: &SanMateoConfig,
+        fake: &MemoryTransport,
+    ) -> Result<Connections> {
+        Connections::start(
+            config,
+            "mark",
+            db,
+            None,
+            KeyRing::from_base64("k1", KEY).unwrap(),
+            |_| None,
+            Hooks {
+                transport: Some(Arc::new(fake.clone())),
+                catalog: None,
+            },
+        )
+        .await
+    }
+
     /// The client secret of `LG_ACME_SECRET`. It is long, so a search of
     /// the file bytes finds no false match.
     pub const CLIENT_SECRET: &str = "client-secret-of-acme-7f3a";

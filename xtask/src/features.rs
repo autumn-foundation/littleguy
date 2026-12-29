@@ -162,6 +162,34 @@ fn walk(
     }
 }
 
+/// Each feature that a build of `krate` with its default set has, with the
+/// feature of the `default` list that brings it. A listed feature brings
+/// itself. A feature that a listed one turns on is in the build too, so a
+/// reader who asks "is it on by default?" gets the wrong answer from the
+/// list alone.
+#[must_use]
+pub fn defaults(krate: &Crate) -> BTreeMap<&str, &str> {
+    let listed = krate.features.get("default").into_iter().flatten();
+    let mut found: BTreeMap<&str, &str> = listed
+        .clone()
+        .map(|name| (name.as_str(), name.as_str()))
+        .collect();
+    for root in listed {
+        let mut pending = vec![root.as_str()];
+        while let Some(name) = pending.pop() {
+            // Only a plain name is a feature of this crate. `dep:name` and
+            // `crate/feature` are not keys of the map.
+            for item in krate.features.get(name).into_iter().flatten() {
+                if krate.features.contains_key(item) && !found.contains_key(item.as_str()) {
+                    found.insert(item, root);
+                    pending.push(item);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The comment above each feature of the manifest `text`, by feature.
 #[must_use]
 pub fn comments(text: &str) -> BTreeMap<String, String> {
@@ -207,13 +235,7 @@ pub fn render(crates: &[Crate], manifest: impl Fn(&str) -> Result<String>) -> Re
     let mut missing = Vec::new();
     for krate in crates {
         let notes = comments(&manifest(&krate.manifest)?);
-        let defaults: BTreeSet<&str> = krate
-            .features
-            .get("default")
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let defaults = defaults(krate);
         let _ = write!(out, "\n### `{}`\n\n", krate.name);
         out.push_str("| Feature | Default | What it builds | Crates it adds |\n");
         out.push_str("|---|---|---|---|\n");
@@ -230,10 +252,10 @@ pub fn render(crates: &[Crate], manifest: impl Fn(&str) -> Result<String>) -> Re
             } else {
                 pulled.join(", ")
             };
-            let default = if defaults.contains(feature.as_str()) {
-                "yes"
-            } else {
-                "no"
+            let default = match defaults.get(feature.as_str()) {
+                Some(by) if by == feature => String::from("yes"),
+                Some(by) => format!("yes, with `{by}`"),
+                None => String::from("no"),
             };
             let _ = writeln!(out, "| `{feature}` | {default} | {note} | {pulled} |");
         }
@@ -555,6 +577,59 @@ mod tests {
             table.contains("| `box` | no | Box. | `camel`, `harvest/sandbox` |"),
             "{table}"
         );
+    }
+
+    /// `chain` is in no `default` list, but `acp` turns it on.
+    fn chained() -> Vec<Crate> {
+        vec![krate(
+            "lg",
+            &[
+                ("default", &["web", "acp"]),
+                ("web", &["dep:url"]),
+                ("acp", &["chain"]),
+                ("chain", &["deep"]),
+                ("deep", &["acp"]),
+                ("camel", &["deep"]),
+            ],
+            &["url"],
+        )]
+    }
+
+    #[test]
+    fn a_feature_that_a_default_one_turns_on_is_in_the_default_build() {
+        let crates = chained();
+        assert_eq!(
+            defaults(&crates[0]),
+            BTreeMap::from([
+                ("acp", "acp"),
+                ("chain", "acp"),
+                ("deep", "acp"),
+                ("web", "web")
+            ])
+        );
+        assert_eq!(
+            defaults(&krate("bare", &[("web", &[])], &[])),
+            BTreeMap::new()
+        );
+    }
+
+    #[test]
+    fn the_table_names_the_feature_that_brings_a_default() {
+        let table = render(&chained(), |_| {
+            Ok(String::from(
+                "[features]\n# W.\nweb = []\n# A.\nacp = []\n# C.\nchain = []\n\
+                 # D.\ndeep = []\n# R.\ncamel = []\n",
+            ))
+        })
+        .unwrap();
+        for row in [
+            "| `acp` | yes | A. | none |",
+            "| `chain` | yes, with `acp` | C. | none |",
+            "| `deep` | yes, with `acp` | D. | none |",
+            "| `camel` | no | R. | none |",
+        ] {
+            assert!(table.contains(row), "{row}\n{table}");
+        }
     }
 
     #[test]

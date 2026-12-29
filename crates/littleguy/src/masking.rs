@@ -50,6 +50,7 @@ use autumn_harvest_agent::{
 use serde_json::Value;
 
 use crate::tool_pairs::Pairs;
+use crate::window_cap::history_end;
 
 /// The tools whose results always stay in full. A skill body is standing
 /// know-how for the whole window. The restored notes are the memory of a
@@ -260,7 +261,7 @@ fn hidden(
 /// walk of the roles, where the sizes cost an encode of the request.
 #[must_use]
 pub fn op_has_results(messages: &[ChatMessage]) -> bool {
-    let start = boundary(messages).map_or(0, |end| end + 1);
+    let start = history_end(messages);
     messages[start..]
         .iter()
         .any(|message| message.role == ChatRole::Tool)
@@ -297,7 +298,7 @@ fn soft_walk(
     extra: u64,
     soft: Soft,
 ) -> Option<Vec<ChatMessage>> {
-    let start = boundary(messages).map_or(0, |end| end + 1);
+    let start = history_end(messages);
     let pairs = Pairs::of(messages);
     let mut size = extra.saturating_add(messages[..start].iter().map(bytes).sum::<u64>());
     // The size of each op message as it is sent now.
@@ -349,18 +350,6 @@ fn recent_start(messages: &[ChatMessage], sent: &[u64], recent: u64) -> usize {
     start
 }
 
-/// The index of the last assistant message with no tool call: the answer
-/// that ended the last finished message.
-fn boundary(messages: &[ChatMessage]) -> Option<usize> {
-    messages.iter().rposition(|message| {
-        message.role == ChatRole::Assistant
-            && !message
-                .content
-                .iter()
-                .any(|part| matches!(part, ContentPart::ToolCall { .. }))
-    })
-}
-
 /// `messages` with each tool result of more than `over` characters before
 /// the last answer replaced by a placeholder, and each string of that size
 /// in the arguments of a call. `None` when nothing changes.
@@ -369,7 +358,7 @@ fn boundary(messages: &[ChatMessage]) -> Option<usize> {
 /// call id, so the API still pairs each call with its result.
 #[must_use]
 pub fn masked(messages: &[ChatMessage], over: usize) -> Option<Vec<ChatMessage>> {
-    let end = boundary(messages)?;
+    let end = history_end(messages);
     let pairs = Pairs::of(&messages[..end]);
     let mut out: Option<Vec<ChatMessage>> = None;
     for (index, message) in messages[..end].iter().enumerate() {
@@ -1060,7 +1049,7 @@ mod tests {
                 return Ok(());
             };
             proptest::prop_assert_eq!(out.len(), window.len());
-            let end = boundary(&window).unwrap();
+            let end = history_end(&window);
             proptest::prop_assert_eq!(&out[end..], &window[end..]);
             for (got, was) in out.iter().zip(&window) {
                 proptest::prop_assert_eq!(got.role, was.role);
@@ -1118,7 +1107,7 @@ mod tests {
             recent in 0..400u64,
         ) {
             let soft = Soft { mark, recent };
-            let start = boundary(&window).map_or(0, |end| end + 1);
+            let start = history_end(&window);
             let out = soft_masked(&window, over, 0, soft).unwrap_or_else(|| window.clone());
             proptest::prop_assert_eq!(out.len(), window.len());
             proptest::prop_assert_eq!(&out[..start], &window[..start]);
@@ -1133,7 +1122,7 @@ mod tests {
                 .collect();
             let mut longer = window.clone();
             longer.extend(no_answer);
-            if boundary(&longer) == boundary(&window) {
+            if history_end(&longer) == history_end(&window) {
                 let later = soft_masked(&longer, over, 0, soft).unwrap_or_else(|| longer.clone());
                 for index in 0..window.len() {
                     if out[index] != window[index] {

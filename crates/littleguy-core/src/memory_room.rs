@@ -116,16 +116,48 @@ pub const fn owner_target(stored: u64, configured: u64, context: u64) -> u64 {
     // mirror-end owner_target
 }
 
-/// The context window of the model `name`, in tokens, when lg knows it.
-/// A vendor prefix, such as `anthropic/` of OpenRouter, does not count.
+/// The model id in `name`. A vendor prefix, such as `anthropic/` of
+/// OpenRouter, does not count.
+fn model_id(name: &str) -> &str {
+    name.rsplit_once('/').map_or(name, |(_, model)| model)
+}
+
+/// The tokens that the model `name` takes in one request, when lg knows
+/// them. A vendor prefix does not count.
+///
+/// Anthropic lists one million tokens for each model from 4.6 on, and
+/// 200,000 before. `OpenAI` states a GPT-5 window as the input plus 128,000
+/// tokens of answer, and refuses more input than that. So a GPT-5 entry
+/// here is the input alone.
 #[must_use]
 pub fn window_tokens(name: &str) -> Option<u64> {
-    let model = name.rsplit_once('/').map_or(name, |(_, model)| model);
-    let windows: [(&str, u64); 6] = [
-        ("claude-", 200_000),
+    let model = model_id(name);
+    // The first prefix that fits wins, so a narrower one comes first.
+    let windows: [(&str, u64); 26] = [
+        ("claude-opus-4-6", 1_000_000),
+        ("claude-opus-4.6", 1_000_000),
+        ("claude-opus-4-7", 1_000_000),
+        ("claude-opus-4.7", 1_000_000),
+        ("claude-opus-4-8", 1_000_000),
+        ("claude-opus-4.8", 1_000_000),
+        ("claude-sonnet-4-6", 1_000_000),
+        ("claude-sonnet-4.6", 1_000_000),
+        ("claude-opus-4", 200_000),
+        ("claude-sonnet-4", 200_000),
+        ("claude-haiku-4", 200_000),
+        ("claude-3", 200_000),
+        ("claude-2", 200_000),
+        ("claude-instant", 200_000),
+        ("claude-", 1_000_000),
         ("gpt-4.1", 1_047_576),
         ("gpt-4o", 128_000),
-        ("gpt-5", 400_000),
+        ("gpt-5-chat", 128_000),
+        ("gpt-5.4-mini", 272_000),
+        ("gpt-5.4-nano", 272_000),
+        ("gpt-5.4", 922_000),
+        ("gpt-5.5", 922_000),
+        ("gpt-5.6", 922_000),
+        ("gpt-5", 272_000),
         ("o3", 200_000),
         ("o4-", 200_000),
     ];
@@ -133,6 +165,28 @@ pub fn window_tokens(name: &str) -> Option<u64> {
         .iter()
         .find(|(prefix, _)| model.starts_with(prefix))
         .map(|(_, tokens)| *tokens)
+}
+
+/// The most tokens of answer that a GPT-5 model writes.
+const GPT_5_ANSWER: u64 = 128_000;
+
+/// The least listed window that holds the answer of a GPT-5 model too:
+/// 272,000 tokens of input and [`GPT_5_ANSWER`].
+const GPT_5_TOTAL: u64 = 400_000;
+
+/// The tokens that the model `name` takes in one request, for a window of
+/// `listed` tokens in a model list.
+///
+/// A list gives a GPT-5 model its input and its answer in one number, such
+/// as 400,000. The model refuses more than 272,000 tokens of input. A
+/// smaller window, such as that of `gpt-5-chat`, is not such a sum.
+#[must_use]
+pub fn input_tokens(name: &str, listed: u64) -> u64 {
+    if model_id(name).starts_with("gpt-5") && listed >= GPT_5_TOTAL {
+        listed - GPT_5_ANSWER
+    } else {
+        listed
+    }
 }
 
 #[cfg(test)]
@@ -208,9 +262,74 @@ mod tests {
         );
         assert_eq!(window_tokens("gpt-4o-mini"), Some(128_000));
         assert_eq!(window_tokens("openai/gpt-4.1"), Some(1_047_576));
-        assert_eq!(window_tokens("gpt-5-mini"), Some(400_000));
         assert_eq!(window_tokens("my-local-model"), None);
         assert_eq!(window_tokens(""), None);
+    }
+
+    #[test]
+    fn a_claude_model_from_4_6_on_has_one_million_tokens() {
+        for name in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "anthropic/claude-opus-4.7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert_eq!(window_tokens(name), Some(1_000_000), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_older_claude_model_keeps_200k_tokens() {
+        for name in [
+            "claude-3-5-sonnet-20241022",
+            "anthropic/claude-3.7-sonnet",
+            "claude-opus-4-20250514",
+            "claude-opus-4-1",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-5",
+            "anthropic/claude-haiku-4.5",
+        ] {
+            assert_eq!(window_tokens(name), Some(200_000), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_gpt_5_window_is_the_input_that_it_takes() {
+        for name in [
+            "gpt-5",
+            "gpt-5-mini",
+            "openai/gpt-5.1",
+            "gpt-5.3-codex",
+            "gpt-5.4-mini",
+            "gpt-5.4-nano",
+        ] {
+            assert_eq!(window_tokens(name), Some(272_000), "{name}");
+        }
+        for name in ["gpt-5.4", "gpt-5.5-pro", "gpt-5.6-sol"] {
+            assert_eq!(window_tokens(name), Some(922_000), "{name}");
+        }
+        assert_eq!(window_tokens("gpt-5-chat-latest"), Some(128_000));
+    }
+
+    #[test]
+    fn a_listed_gpt_5_window_leaves_out_the_answer() {
+        assert_eq!(input_tokens("openai/gpt-5", 400_000), 272_000);
+        assert_eq!(input_tokens("~openai/gpt-5-mini", 400_000), 272_000);
+        assert_eq!(input_tokens("openai/gpt-5.5", 1_050_000), 922_000);
+        // A smaller window is not input plus 128k of answer.
+        assert_eq!(input_tokens("openai/gpt-5-chat", 128_000), 128_000);
+        assert_eq!(input_tokens("openai/gpt-5", 399_999), 399_999);
+        // Another vendor lists the input that it takes.
+        assert_eq!(
+            input_tokens("anthropic/claude-opus-5.5", 1_000_000),
+            1_000_000
+        );
+        assert_eq!(input_tokens("qwen/qwen3-coder", 400_000), 400_000);
     }
 
     proptest! {

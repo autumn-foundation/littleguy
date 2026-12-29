@@ -18,8 +18,13 @@
 //! `[permissions] unattended`. [`keys`] checks it against the committed
 //! schema.
 //!
+//! The third kind is a cargo feature, such as "the `web` feature, on by
+//! default". [`claims`] checks the name and the default against the
+//! manifests.
+//!
 //! `check` runs in `cargo xtask ci` and in a test, so CI refuses a page
-//! that names a variable the code dropped or a key that `lg.toml` dropped.
+//! that names a variable the code dropped or a key that `lg.toml` dropped, or
+//! that gives a feature the wrong default.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -27,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use smop::prelude::*;
 
+mod claims;
 mod keys;
 
 /// The docs files at the root of the repository.
@@ -181,17 +187,21 @@ fn code_of(root: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Fails with each variable that the docs name and the code does not,
-/// and with each config key that the docs name and `lg.toml` does not.
+/// with each config key that the docs name and `lg.toml` does not, and
+/// with each false word about a cargo feature.
 pub fn check(root: &Path) -> Result<()> {
     let docs = docs_of(root)?;
     let code = code_of(root)?;
     let mut problems = missing(&docs, &code);
     let (stale_keys, read) = keys::problems(root)?;
     problems.extend(stale_keys);
+    let (false_claims, claims) = claims::problems(root)?;
+    problems.extend(false_claims);
     if problems.is_empty() {
         println!(
             "drift: every LG_ variable in {} docs files is in the code, \
-             and every config key in {read} files is in lg.toml",
+             every config key in {read} files is in lg.toml, \
+             and {claims} mentions of a cargo feature are true",
             docs.len()
         );
         return Ok(());
@@ -200,7 +210,8 @@ pub fn check(root: &Path) -> Result<()> {
         eprintln!("{problem}");
     }
     bail!(
-        "{} places in the docs name a variable or a config key that the code does not",
+        "{} places in the docs name a variable, a config key or a feature that the code does not \
+         have, or give a feature the wrong default",
         problems.len()
     )
 }

@@ -116,7 +116,7 @@ pub struct HouseKeys {
     /// Keeps [`WORKSPACE_KEY`] in the file while this process encrypts
     /// with it.
     #[cfg(feature = "sealed-keys")]
-    in_use: Option<Arc<std::fs::File>>,
+    in_use: Option<Arc<littleguy_stores::held_lock::HeldLock>>,
     env: Env,
 }
 

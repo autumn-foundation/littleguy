@@ -74,6 +74,7 @@ mod digest;
 pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
+pub mod held_lock;
 pub mod kept_answers;
 mod kept_connection;
 pub mod kept_jobs;

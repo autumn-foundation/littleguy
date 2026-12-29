@@ -29,6 +29,8 @@ pub mod secret_scan;
 pub mod sprite;
 #[cfg(all(feature = "project-sprite", feature = "jobs"))]
 pub mod sprite_jobs;
+#[cfg(feature = "mutants")]
+pub mod sprite_mutants;
 #[cfg(feature = "subthreads")]
 pub mod threads;
 #[cfg(feature = "project-sprite")]
@@ -1317,9 +1319,6 @@ async fn push_branch(
             .await
         {
             answer["mutant_gate"] = gate;
-            answer["next"] = json!(
-                "wait for the mutant gate (project_status), then open a draft PR with open_pr"
-            );
         }
     }
     Ok(answer)
@@ -1649,7 +1648,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the draft PR of `topic`, unless the mutant gate holds it.
+/// Opens the draft PR of `topic`, unless the mutant gate found no gain.
 async fn draft_pr(
     projects: &Projects,
     project: &Project,
@@ -1672,11 +1671,13 @@ async fn draft_pr(
     {
         match projects.pr_gate_of(project, &branch, head.trim()).await? {
             gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
-            gate::PrGate::Open(None) => post_pr(projects, project, &branch, title, body).await,
-            gate::PrGate::Open(Some((id, verdict))) => {
-                let body = format!("{body}\n\n{}", redact(projects, &verdict));
+            gate::PrGate::Open { run, says } => {
+                let body = says.map_or_else(
+                    || body.to_owned(),
+                    |says| format!("{body}\n\n{}", redact(projects, &says)),
+                );
                 let opened = post_pr(projects, project, &branch, title, &body).await?;
-                if let Some(url) = opened["url"].as_str() {
+                if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
                     projects.gate_opened(id, url);
                 }
                 Ok(opened)

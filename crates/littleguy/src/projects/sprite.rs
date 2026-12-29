@@ -1012,4 +1012,4 @@ impl Tool for SpriteCode {
 
 #[cfg(test)]
 #[path = "sprite_tests.rs"]
-mod tests;
+pub mod tests;

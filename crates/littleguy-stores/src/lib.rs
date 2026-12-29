@@ -144,7 +144,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 51;
+pub const SCHEMA_VERSION: i64 = 53;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -630,6 +630,11 @@ CREATE TABLE IF NOT EXISTS mutant_gate_fired (
 );
 CREATE TABLE IF NOT EXISTS mutant_run_starts (
     started_ms INTEGER NOT NULL
+);
+-- Version 50 (ADR `mutants-run-in-shards`): where a mutant run is.
+CREATE TABLE IF NOT EXISTS mutant_progress (
+    run_id     INTEGER PRIMARY KEY,
+    progress   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1981,7 +1986,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // improves, and whether a trial loaded it. A run on the prompt has none.
     ("prompt_runs", "skill", "TEXT"),
     ("prompt_trials", "skill_load", "TEXT"),
-    // Version 51 (ADR `a-thread-with-its-own-sprite`): the project where the
+    // Version 53 (ADR `a-thread-with-its-own-sprite`): the project where the
     // thread has a project Sprite of its own. An old thread has none.
     ("subthreads", "project", "TEXT"),
 ];

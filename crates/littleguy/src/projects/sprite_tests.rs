@@ -21,11 +21,11 @@ use super::super::zerg::{RunLines, Zerg};
 use super::{CHECKPOINT_HEADS, SpriteCode};
 use crate::ticks::Attended;
 
-const TOKEN: &str = "zmcp.mark.0123456789abcdef";
+pub const TOKEN: &str = "zmcp.mark.0123456789abcdef";
 
 /// What the fake zerg keeps.
 #[derive(Debug, Default)]
-struct State {
+pub struct State {
     /// The work tree of the project Sprite of `app`.
     tree: PathBuf,
     /// The folder of the checkpoints.
@@ -55,17 +55,32 @@ struct State {
     /// held while it runs.
     #[cfg(feature = "subthreads")]
     watch: Option<(Arc<crate::subthreads::holds::Holds>, u64)>,
+    /// Whether a job runs its code, and the folder that comes first on its
+    /// `PATH`. Without it, a poll answers from `polls`.
+    #[cfg(feature = "mutants")]
+    pub real: Option<PathBuf>,
+    /// The process and the end of each job that ran its code.
+    #[cfg(feature = "mutants")]
+    pub jobs: BTreeMap<String, (u32, Option<(i32, String)>)>,
+}
+
+#[cfg(all(feature = "mutants", target_os = "linux"))]
+impl State {
+    /// Makes the next `times` calls of the op `op` fail.
+    pub fn fail(&mut self, op: &str, times: u32) {
+        self.failing.insert(op.to_owned(), times);
+    }
 }
 
 /// A fake zerg with the project Sprite of `app`.
 #[derive(Clone)]
-struct Fake {
-    base: String,
-    state: Arc<Mutex<State>>,
+pub struct Fake {
+    pub base: String,
+    pub state: Arc<Mutex<State>>,
 }
 
 impl Fake {
-    async fn start(root: &Path) -> Self {
+    pub async fn start(root: &Path) -> Self {
         let tree = root.join("sprite/project");
         let saved = root.join("sprite/saved");
         std::fs::create_dir_all(&tree).unwrap();
@@ -87,7 +102,7 @@ impl Fake {
         Self { base, state }
     }
 
-    fn tree(&self) -> PathBuf {
+    pub fn tree(&self) -> PathBuf {
         self.state.lock().unwrap().tree.clone()
     }
 
@@ -417,6 +432,12 @@ fn run(state: &Arc<Mutex<State>>, op: &Value) -> (u16, &'static str, Vec<u8>) {
 
 /// The job ops: a start keeps its key, and each poll takes the next answer.
 fn job(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
+    #[cfg(feature = "mutants")]
+    let real = state.lock().unwrap().real.clone();
+    #[cfg(feature = "mutants")]
+    if let Some(bin) = real {
+        return real_job(state, &bin, name, op);
+    }
     let mut state = state.lock().unwrap();
     if let Some(left) = state.failing.get_mut(name).filter(|left| **left > 0) {
         *left -= 1;
@@ -443,6 +464,67 @@ fn job(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
         200,
         next.unwrap_or_else(|| seen_job(&Value::Null, &Value::Null, "so far\n")),
     )
+}
+
+/// The job ops on real code, with `bin` first on its `PATH`.
+#[cfg(feature = "mutants")]
+fn real_job(state: &Arc<Mutex<State>>, bin: &Path, name: &str, op: &Value) -> (u16, Value) {
+    let key = op["key"].as_str().unwrap_or_default().to_owned();
+    let mut held = state.lock().unwrap();
+    if name == "start" {
+        held.keys.push(key.clone());
+        if held.jobs.contains_key(&key) {
+            return (200, json!({"state": "running", "log": "ab"}));
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let code = held
+            .tree
+            .parent()
+            .unwrap()
+            .join(format!("job{}", held.jobs.len()));
+        std::fs::write(&code, op["code"].as_str().unwrap()).unwrap();
+        let child = std::process::Command::new("bash")
+            .arg(code)
+            .current_dir(&held.tree)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        held.jobs.insert(key.clone(), (child.id(), None));
+        drop(held);
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            let output = child.wait_with_output().unwrap();
+            let log = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let end = (output.status.code().unwrap_or(143), log);
+            if let Some(job) = state.lock().unwrap().jobs.get_mut(&key) {
+                job.1 = Some(end);
+            }
+        });
+        return (200, json!({"state": "running", "log": "ab"}));
+    }
+    let Some((pid, end)) = held.jobs.get(&key).cloned() else {
+        return (400, json!({"error": "no run of this project has that key"}));
+    };
+    drop(held);
+    if name == "stop" {
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .unwrap();
+        return (200, json!({"stopping": true}));
+    }
+    let seen = end.map_or_else(
+        || seen_job(&Value::Null, &Value::Null, ""),
+        |(exit, log)| seen_job(&json!(exit), &json!("exited"), &log),
+    );
+    (200, seen)
 }
 
 /// The answer of a poll. A null `why` is a job that runs.
@@ -1465,6 +1547,41 @@ mod own_sprite {
                 None
             );
         }
+    }
+
+    /// The runner of the mutant gate knows only the shared Sprite.
+    #[cfg(feature = "mutants")]
+    #[tokio::test]
+    async fn the_mutant_gate_measures_no_branch_of_a_thread_with_its_own_sprite() {
+        use crate::projects::gate::Gate;
+
+        let (rig, _holds, main, third, _fourth) = chats().await;
+        let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        for (chat, topic) in [(main, "one"), (third, "three")] {
+            let gate = Gate {
+                stores: Arc::clone(&stores),
+                wake: Arc::default(),
+            };
+            let chat = Chat {
+                projects: Arc::new(Projects::clone(&chat.projects).with_gate(gate)),
+                fake: chat.fake,
+            };
+            chat.ok("project_sync", json!({})).await;
+            chat.write("tests/new.rs").await;
+            let push = json!({"topic": topic, "message": "Add a test"});
+            let pushed = chat.ok("propose_branch", push).await;
+            let state = if topic == "one" { "measuring" } else { "off" };
+            assert_eq!(pushed["mutant_gate"]["state"], state, "{pushed}");
+            let pr = json!({"topic": topic, "title": "A test", "body": "Adds a test."});
+            chat.ok("open_pr", pr).await;
+        }
+        let runs = stores.mutant_runs(None, 10).unwrap();
+        let branches: Vec<_> = runs.iter().map(|run| run.branch.as_str()).collect();
+        assert_eq!(branches, ["lg/mark/one"]);
+        let calls = rig.api.calls.lock().unwrap().clone();
+        let body: Value = serde_json::from_slice(&calls.last().unwrap().body).unwrap();
+        let text = body["body"].as_str().unwrap();
+        assert!(text.contains("a project Sprite of its own"), "{text}");
     }
 
     /// A drop from the main chat removes the git folder that the threads

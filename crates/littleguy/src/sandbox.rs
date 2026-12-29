@@ -461,50 +461,6 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     }
 }
 
-#[cfg(all(feature = "mutants", any(target_os = "linux", target_os = "macos")))]
-/// The runtime of one arm of a mutant run (ADR `a-test-proves-its-kills`):
-/// the `host` backend in `dir`, with the toolchains and the environment of
-/// `config`, and `timeout` as its wall clock. The code never gets the
-/// variables of `secrets`.
-///
-/// # Errors
-///
-/// Returns an error when the runtime does not start.
-pub fn arm_runtime(
-    config: &SandboxConfig,
-    secrets: &[String],
-    dir: PathBuf,
-    timeout: std::time::Duration,
-) -> Result<Arc<SandboxRuntime>> {
-    // Each arm probes the host toolchains of `config` once, as a runtime
-    // of the daemon does at start (issue #268).
-    let config = &ToolchainWatch::start(Some(config)).apply(config);
-    let backend: Arc<dyn Backend> = Arc::new(host::HostBackend::new(dir, secrets));
-    let limits = littleguy_core::RunLimits {
-        timeout_secs: Some(timeout.as_secs().max(1)),
-        ..littleguy_core::RunLimits::default()
-    };
-    job_runtime_on(backend, config, &limits, 1)
-}
-
-#[cfg(all(
-    feature = "mutants",
-    not(any(target_os = "linux", target_os = "macos"))
-))]
-/// Refuses an arm of a mutant run on a system without the `host` backend.
-///
-/// # Errors
-///
-/// Always.
-pub fn arm_runtime(
-    _config: &SandboxConfig,
-    _secrets: &[String],
-    _dir: PathBuf,
-    _timeout: std::time::Duration,
-) -> Result<Arc<SandboxRuntime>> {
-    anyhow::bail!(host_not_supported())
-}
-
 #[cfg(feature = "jobs")]
 /// The limits of a job when `[jobs] limits` leaves a key out (ADR
 /// `background-jobs`). A cargo build of a real workspace fits them.

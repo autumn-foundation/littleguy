@@ -190,19 +190,6 @@ impl Git {
         format!("{}{name}", self.marks)
     }
 
-    /// The same git with `work_tree` as the checkout and `index` as the
-    /// index file. A mutant arm uses it, so the checkout and its index stay
-    /// as they are.
-    #[cfg(feature = "mutants")]
-    #[must_use]
-    pub fn in_tree(&self, work_tree: PathBuf, index: PathBuf) -> Self {
-        Self {
-            work_tree,
-            index: Some(index),
-            ..self.clone()
-        }
-    }
-
     /// The same git with `index` as the index file. The tree of a project
     /// Sprite builds in its own index, so the index of the git folder stays
     /// as it is.

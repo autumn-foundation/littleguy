@@ -1,0 +1,564 @@
+//! The steps of a mutant run on a project Sprite (ADR
+//! `mutants-run-in-shards`).
+//!
+//! `lg` keeps the commits, so [`prepare`](SpriteShards::prepare) sends the
+//! two trees of the run as a git bundle. They go to a folder beside the work
+//! tree, so the run never sees an edit of the agent, and the agent never
+//! waits for the run. Each arm keeps its build folder there, so a later
+//! shard and a later run build only what changed.
+//!
+//! Each step is a job of zerg with a key of its own. A key starts once, so
+//! `lg` finds the job of a step again after a restart. The scripts read only
+//! numbers, commits and base64 text from `lg`, so no name of the repository
+//! reaches the shell.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use autumn_harvest_agent::BoxFuture;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use littleguy_core::Project;
+use littleguy_core::mutant_plan::{self, ArmReport};
+use littleguy_stores::mutant_runs::MutantRun;
+use tokio::time::Instant;
+
+use super::Projects;
+use super::git::{Git, TempIndex};
+use super::sprite::SYNCED;
+use super::zerg::{JobSeen, RunCall, Zerg, ZergError};
+use crate::mutants::{ArmStep, Prepared, Shards, StepError, Steps};
+
+/// The bytes of the bundle in one call. zerg takes 1 MiB of code, and base64
+/// makes three bytes four.
+const CHUNK: usize = 700_000;
+
+/// The most bytes of a bundle. A branch that adds more is not measured.
+const MAX_BUNDLE: u64 = 64 << 20;
+
+/// The lines of one read of the mutant list. A name has 500 characters at
+/// most, and an answer keeps 256 KiB.
+const PAGE: usize = 500;
+
+/// The most mutants of a list. The sample reads all of them.
+const MAX_LISTED: usize = 50_000;
+
+/// The wall clock of a short call, in seconds.
+const CALL_SECS: u64 = 240;
+
+/// The wall clock of the prepare step, in seconds. A first one installs the
+/// mutant tool and downloads each crate.
+const PREPARE_SECS: u64 = 3_600;
+
+/// The most seconds that a step waits for the lock of the folder. A job that
+/// `lg` left behind ends by then.
+const LOCK_SECS: u64 = 900;
+
+/// What a step gets past its limit: the lock, the checkout and the end of
+/// the tool.
+const STEP_GRACE: u64 = LOCK_SECS + 300;
+
+/// The end of a script that did not get the lock.
+const LOCKED: i32 = 93;
+
+/// The end of a script that found no prepared folder. A restore of a
+/// checkpoint can take it.
+const UNPREPARED: i32 = 92;
+
+/// The end of a script whose tool ran out of time.
+const LATE: i32 = 91;
+
+/// The refs of the two trees in the bundle.
+const NEW_REF: &str = "refs/lg/mutants/new";
+const OLD_REF: &str = "refs/lg/mutants/old";
+
+/// The start of each script: the folder, its lock, and git with no hook.
+///
+/// The run is background work, so it is the first to give up the processor
+/// and the memory. The code of the agent on this Sprite goes first.
+const HEAD: &str = r#"set -u
+{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null
+renice -n 19 -p $$ >/dev/null 2>&1
+work=$PWD
+home=$(dirname -- "$work")/.lg-mutants
+mkdir -p -- "$home" || exit 1
+g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false "$@"; }
+take() {
+  exec 9>"$home/lock"
+  flock -w "$lock_secs" 9 || { echo "another mutant step still runs" >&2; exit 93; }
+}
+put() {
+  mkdir -p -- "$home/$1" || return 1
+  (
+    export GIT_DIR="$home/git" GIT_WORK_TREE="$home/$1" GIT_INDEX_FILE="$home/$1.index"
+    cd -- "$home/$1" && g read-tree --reset -u "$2" && g checkout-index -a -f -q && g clean -ffdxq
+  )
+}
+"#;
+
+/// Prepares the folder: `$chunks` parts of the bundle, the commits `$new`
+/// and `$old`, and `$config`, the tool config of the list.
+///
+/// The git folder borrows the objects of the work tree, so the bundle holds
+/// only what the branch adds.
+const PREPARE: &str = r#"take
+rm -rf -- "$home/ready" "$home/list.txt" "$home/out-new" "$home/out-old"
+if ! cargo mutants --version >/dev/null 2>&1; then
+  (cd -- "$home" && cargo install --locked --jobs 2 "cargo-mutants@$tool") 9>&- || {
+    echo "cargo-mutants did not install" >&2
+    exit 90
+  }
+fi
+[ -d "$home/git" ] || g init -q --bare "$home/git" || exit 1
+mkdir -p -- "$home/git/objects/info" || exit 1
+printf '%s\n' "$work/.git/objects" >"$home/git/objects/info/alternates"
+n=0
+: >"$home/bundle"
+while [ "$n" -lt "$chunks" ]; do
+  cat -- "$home/part.$n" >>"$home/bundle" || exit 1
+  n=$((n + 1))
+done
+rm -f -- "$home"/part.*
+g --git-dir "$home/git" fetch -q --no-tags "$home/bundle" "+refs/lg/mutants/*:refs/lg/mutants/*" || exit 1
+rm -f -- "$home/bundle"
+put new "$new" && put old "$old" || exit 1
+printf '%s' "$config" | base64 -d >"$home/list.toml" || exit 1
+cd -- "$home/new" || exit 1
+CARGO_TERM_COLOR=never cargo fetch --locked 9>&- || echo "cargo fetch failed; the build goes on with the crates that are here" >&2
+CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/list.txt" 9>&- || {
+  echo "cargo mutants --list failed" >&2
+  exit 1
+}
+: >"$home/ready"
+"#;
+
+/// Runs one shard in the arm `$arm`, whose tree is `$tree`, for `$limit`
+/// seconds at most.
+///
+/// `--in-place` changes the tree of the arm, so each step puts it back
+/// first. Only a file that differs gets a new time, so cargo builds only
+/// that. The baseline runs in each shard: a shard can reach a package whose
+/// tests no earlier one ran.
+///
+/// `cargo mutants` starts each build in a process group of its own, which a
+/// kill of this script does not reach. A SIGINT makes the tool end its build
+/// and keep the outcomes so far. Bash starts a background command with SIGINT
+/// ignored, so the script first puts it back. The tool has a session of its
+/// own, so the end of the job does not kill it before it did that. A tool
+/// that still runs after two minutes is killed with its whole session.
+const ARM: &str = r#"take
+[ -e "$home/ready" ] || { echo "the mutant folder is not prepared" >&2; exit 92; }
+put "$arm" "$tree" || { echo "the tree of the arm did not check out" >&2; exit 92; }
+out="$home/out-$arm"
+rm -rf -- "$out" && mkdir -p -- "$out" || exit 1
+printf '%s' "$config" | base64 -d >"$out/run.toml" || exit 1
+export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$home/target-$arm"
+cd -- "$home/$arm" || exit 1
+(
+  trap - INT
+  exec setsid cargo mutants --in-place --no-shuffle --baseline run --config "$out/run.toml" --output "$out"
+) >"$out/run.log" 2>&1 9>&- &
+tool=$!
+late=
+end=$((SECONDS + limit))
+trap 'late=stopped; end=$SECONDS; kill -INT "$tool" 2>/dev/null' TERM INT HUP
+while kill -0 "$tool" 2>/dev/null; do
+  if [ -z "$late" ] && [ "$SECONDS" -ge "$end" ]; then
+    late=late
+    kill -INT "$tool" 2>/dev/null
+  fi
+  if [ -n "$late" ] && [ "$SECONDS" -ge $((end + 120)) ]; then
+    pkill -KILL -s "$tool" 2>/dev/null
+    kill -KILL "$tool" 2>/dev/null
+  fi
+  sleep 1
+done
+wait "$tool"
+code=$?
+tail -n 12 -- "$out/run.log"
+if [ "$code" -eq 4 ]; then tail -n 30 -- "$out/mutants.out/log/baseline.log" 2>/dev/null; fi
+[ -z "$late" ] || exit 91
+exit "$code"
+"#;
+
+/// Whether a run of `cargo mutants` that ended with `code` wrote its
+/// outcome file. 0: all caught. 2: some missed. 3: some timed out. 4: the
+/// baseline failed.
+const fn wrote_outcomes(code: i32) -> bool {
+    matches!(code, 0 | 2..=4)
+}
+
+/// The last lines of `text`, for a reason.
+fn last_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(12)..].join("\n")
+}
+
+/// The pace of the polls.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// The first pause. Each later one doubles, up to `most`.
+    pub first: Duration,
+    /// The longest pause. zerg ends a job with no poll for ten minutes.
+    pub most: Duration,
+    /// How long zerg may give no answer before the run waits.
+    pub give_up: Duration,
+}
+
+/// The pace of a real run.
+pub const PACE: Pace = Pace {
+    first: Duration::from_secs(2),
+    most: Duration::from_secs(30),
+    give_up: Duration::from_mins(8),
+};
+
+/// Why zerg failed a call: a refusal that stays, or no answer for now.
+fn failed(error: &ZergError) -> StepError {
+    match error.status() {
+        Some(status) if status < 500 && !matches!(status, 408 | 409 | 429) => {
+            StepError::Refused(error.to_string())
+        }
+        _ => StepError::Away(error.to_string()),
+    }
+}
+
+/// The steps of mutant runs through zerg.
+#[derive(Debug, Clone)]
+pub struct SpriteShards {
+    /// The project tools, with the client of zerg.
+    pub projects: Arc<Projects>,
+    /// The pace of the polls.
+    pub pace: Pace,
+}
+
+impl SpriteShards {
+    fn zerg(&self) -> Result<&Zerg, StepError> {
+        self.projects
+            .zerg()
+            .map_err(|error| StepError::Refused(error.to_string()))
+    }
+
+    fn project(&self, run: &MutantRun) -> Result<Project, StepError> {
+        self.projects
+            .project(&run.project)
+            .cloned()
+            .map_err(|error| StepError::Refused(error.to_string()))
+    }
+
+    /// Runs the short `code` under `key`, and returns its stdout.
+    async fn call(&self, project: &str, key: &str, code: &str) -> Result<String, StepError> {
+        let call = RunCall {
+            key,
+            runtime: "bash",
+            code,
+            timeout_secs: CALL_SECS,
+        };
+        let ran = self
+            .zerg()?
+            .run(project, &call)
+            .await
+            .map_err(|error| failed(&error))?;
+        if ran.exit != 0 {
+            let why = last_lines(&ran.stderr);
+            return Err(StepError::Failed(format!("exit {}: {why}", ran.exit)));
+        }
+        if ran.cut {
+            return Err(StepError::Failed(String::from("an answer was too long")));
+        }
+        Ok(ran.stdout)
+    }
+
+    /// Runs `code` as the job `key` to its end. A job that started before a
+    /// restart of `lg` goes on.
+    async fn job(
+        &self,
+        project: &str,
+        key: &str,
+        code: &str,
+        secs: u64,
+        alive: &(dyn Fn() -> bool + Sync),
+    ) -> Result<JobSeen, StepError> {
+        let zerg = self.zerg()?;
+        let call = RunCall {
+            key,
+            runtime: "bash",
+            code,
+            timeout_secs: secs,
+        };
+        zerg.start(project, &call)
+            .await
+            .map_err(|error| failed(&error))?;
+        let mut pause = self.pace.first;
+        let mut answered = Instant::now();
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(self.pace.most);
+            if !alive() {
+                if let Err(error) = zerg.stop(project, key).await {
+                    // zerg ends a job that nobody polls.
+                    tracing::warn!(%error, "a mutant step did not stop");
+                }
+                return Err(StepError::Superseded);
+            }
+            match zerg.poll(project, key).await {
+                Ok(seen) if seen.state == "ended" => return ended(seen),
+                Ok(_) => answered = Instant::now(),
+                Err(error) => {
+                    let why = failed(&error);
+                    if matches!(why, StepError::Refused(_))
+                        || answered.elapsed() >= self.pace.give_up
+                    {
+                        return Err(why);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends `bundle` in parts. Returns how many.
+    async fn send(&self, project: &str, key: &str, bundle: &Path) -> Result<usize, StepError> {
+        let bytes = tokio::fs::read(bundle)
+            .await
+            .map_err(|e| StepError::Failed(format!("the bundle does not read: {e}")))?;
+        let mut sent = 0;
+        for part in bytes.chunks(CHUNK) {
+            let code = format!(
+                "{HEAD}base64 -d >\"$home/part.{sent}\" <<'LG_END'\n{}\nLG_END\n",
+                STANDARD.encode(part)
+            );
+            self.call(project, &format!("{key}:part:{sent}"), &code)
+                .await?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// The names of the list that the prepare step wrote.
+    async fn names(&self, project: &str, key: &str) -> Result<Vec<String>, StepError> {
+        let mut names = Vec::new();
+        loop {
+            let from = names.len() + 1;
+            let to = names.len() + PAGE;
+            let code = format!("{HEAD}sed -n '{from},{to}p' -- \"$home/list.txt\"\n");
+            let page = self
+                .call(project, &format!("{key}:list:{from}"), &code)
+                .await?;
+            let before = names.len();
+            names.extend(page.lines().map(str::to_owned));
+            if names.len() - before < PAGE {
+                return Ok(names);
+            }
+            if names.len() >= MAX_LISTED {
+                tracing::warn!("the mutant list is cut at {MAX_LISTED} mutants");
+                return Ok(names);
+            }
+        }
+    }
+
+    async fn prepared(
+        &self,
+        run: &MutantRun,
+        key: &str,
+        alive: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Prepared, StepError> {
+        let project = self.project(run)?;
+        let git = self.projects.shared_git(&project);
+        let (old, bundle) = bundle_of(&git, run).await.map_err(StepError::Refused)?;
+        let chunks = self.send(&project.name, key, bundle.path()).await?;
+        drop(bundle);
+        let config = STANDARD.encode(mutant_plan::tool_config(&run.files, None));
+        let new = commit(&run.head)?;
+        let code = format!(
+            "lock_secs={LOCK_SECS} chunks={chunks} new={new} old={old} config={config} \
+             tool={}\n{HEAD}{PREPARE}",
+            crate::mutants::TOOL_VERSION
+        );
+        let seen = self
+            .job(
+                &project.name,
+                &format!("{key}:job"),
+                &code,
+                PREPARE_SECS,
+                alive,
+            )
+            .await?;
+        match seen.exit {
+            Some(0) => {}
+            Some(code) => {
+                return Err(StepError::Failed(format!(
+                    "the prepare step ended with {code}: {}",
+                    last_lines(&seen.tail)
+                )));
+            }
+            None => return Err(StepError::Failed(String::from("the prepare step was lost"))),
+        }
+        let names = self.names(&project.name, key).await?;
+        Ok(Prepared { names, old })
+    }
+
+    async fn ran(
+        &self,
+        run: &MutantRun,
+        key: &str,
+        step: &ArmStep<'_>,
+        alive: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ArmReport, StepError> {
+        let project = self.project(run)?;
+        let config = STANDARD.encode(mutant_plan::tool_config(&run.files, Some(step.names)));
+        let code = format!(
+            "lock_secs={LOCK_SECS} arm={} tree={} limit={} config={config}\n{HEAD}{ARM}",
+            step.arm.name(),
+            commit(step.tree)?,
+            step.limit_secs,
+        );
+        let seen = self
+            .job(
+                &project.name,
+                &format!("{key}:job"),
+                &code,
+                step.limit_secs + STEP_GRACE,
+                alive,
+            )
+            .await?;
+        let tail = last_lines(&seen.tail);
+        let cut = match seen.exit {
+            Some(LATE) => true,
+            Some(UNPREPARED) => return Err(StepError::Unprepared),
+            Some(LOCKED) => return Err(StepError::Failed(tail)),
+            Some(code) if wrote_outcomes(code) => false,
+            Some(code) => {
+                return Err(StepError::Failed(format!(
+                    "cargo mutants ended with {code}: {tail}"
+                )));
+            }
+            None => return Err(StepError::Failed(String::from("the step was lost"))),
+        };
+        let code = format!(
+            "{HEAD}cat -- \"$home/out-{}/mutants.out/outcomes.json\"\n",
+            step.arm.name()
+        );
+        let read = self
+            .call(&project.name, &format!("{key}:outcomes"), &code)
+            .await;
+        if cut {
+            // The time can end before the tool writes an outcome.
+            let text = match read {
+                Ok(text) => text,
+                Err(StepError::Failed(_)) => String::new(),
+                Err(error) => return Err(error),
+            };
+            return Ok(ArmReport {
+                cut: true,
+                ..mutant_plan::parse_outcomes(&text).unwrap_or_default()
+            });
+        }
+        let report = mutant_plan::parse_gate_outcomes(&read?)
+            .map_err(|error| StepError::Failed(error.to_string()))?;
+        if report.baseline_ok {
+            Ok(report)
+        } else {
+            Err(StepError::Baseline(tail))
+        }
+    }
+}
+
+impl Shards for SpriteShards {
+    fn prepare<'a>(
+        &'a self,
+        run: &'a MutantRun,
+        key: &'a str,
+        alive: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Prepared, StepError>> {
+        Box::pin(self.prepared(run, key, alive))
+    }
+
+    fn arm<'a>(
+        &'a self,
+        run: &'a MutantRun,
+        key: &'a str,
+        step: ArmStep<'a>,
+        alive: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<ArmReport, StepError>> {
+        Box::pin(async move { self.ran(run, key, &step, alive).await })
+    }
+}
+
+/// The steps of a real run.
+#[must_use]
+pub fn steps(projects: Arc<Projects>) -> Steps {
+    Arc::new(SpriteShards {
+        projects,
+        pace: PACE,
+    })
+}
+
+/// `seen`, a job that ended, or why it says nothing of the branch.
+fn ended(seen: JobSeen) -> Result<JobSeen, StepError> {
+    match seen.why.as_deref() {
+        Some("exited") => Ok(seen),
+        why => {
+            let mut text = format!(
+                "the project Sprite ended a step: {}",
+                why.unwrap_or("unknown")
+            );
+            let tail = last_lines(&seen.tail);
+            if !tail.is_empty() {
+                let _ = write!(text, ": {tail}");
+            }
+            Err(StepError::Failed(text))
+        }
+    }
+}
+
+/// `text`, when it is a commit id. A script takes no other text.
+fn commit(text: &str) -> Result<&str, StepError> {
+    if (40..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(text)
+    } else {
+        Err(StepError::Refused(String::from(
+            "the run names no commit of git",
+        )))
+    }
+}
+
+/// The commit of the old arm of `run`, and a bundle of both arms less the
+/// commit that the project Sprite holds already.
+async fn bundle_of(git: &Git, run: &MutantRun) -> Result<(String, TempIndex), String> {
+    if !git.is_made() {
+        return Err(format!("{} is not checked out", run.project));
+    }
+    let old = super::gate::old_commit(git, run).await?;
+    git.ok(&["update-ref", NEW_REF, &run.head], false).await?;
+    git.ok(&["update-ref", OLD_REF, &old], false).await?;
+    // The guard removes the file, as it removes an index.
+    let file = TempIndex::new(&git.meta_dir, "lg-mutants.bundle");
+    let path = file.path().to_string_lossy().into_owned();
+    let synced = git.mark(SYNCED);
+    let less = format!("^{synced}");
+    let mut args = vec!["bundle", "create", "-q", &path, NEW_REF, OLD_REF];
+    if git
+        .ok(&["rev-parse", "--verify", "-q", &synced], false)
+        .await
+        .is_ok()
+    {
+        args.push(&less);
+    }
+    git.ok(&args, false).await?;
+    let size = std::fs::metadata(file.path())
+        .map_err(|e| format!("git wrote no bundle: {e}"))?
+        .len();
+    if size > MAX_BUNDLE {
+        return Err(format!(
+            "the branch adds {size} bytes, past the bound of the mutant gate"
+        ));
+    }
+    Ok((old, file))
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[path = "sprite_mutants_tests.rs"]
+mod tests;

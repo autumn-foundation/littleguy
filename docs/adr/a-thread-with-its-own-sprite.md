@@ -80,6 +80,12 @@ session.
 zerg cannot join a write to its session by the trace. A server that does not
 know the field ignores it.
 
+**The mutant gate does not measure the branch of such a thread.** Its runner
+(ADR `mutants-run-in-shards`) works on the shared project Sprite, and the
+project may have none. A run on the Sprite of the thread would keep it awake
+for hours after the work ended. The answer of `propose_branch` and the body of
+the PR say that the gate did not run.
+
 ## Consequences
 
 - A woken turn is unattended. It codes only in a project with

@@ -1634,6 +1634,8 @@ mod jobs {
             "cargo \\\n  test",
             "RUSTFLAGS=\"-D warnings\" cargo clippy",
             "RUSTFLAGS='-C opt-level=0 -D warnings' A=\"b\" cargo test",
+            "CARGO_TARGET_DIR=\"$PWD\"/target cargo test",
+            "A=\"a \\\" b\" B='c\\' cargo test",
         ] {
             assert!(runs_cargo(slow), "{slow}");
         }

@@ -119,17 +119,22 @@ pub fn parse_openrouter(text: &str) -> Result<HashMap<String, u64>, AgentError> 
     Ok(windows)
 }
 
-/// The window of `name` in `windows`. A `~` alias of OpenRouter names a
-/// model with no `~`, so a name not in the list is also read without it.
+/// The window of `name` in `windows`.
+///
+/// A `~` alias of OpenRouter names a model with no `~`, so a name not in
+/// the list is also read without it.
+/// A routing variant such as `:nitro` works on each model, and no list
+/// holds it. So such a name is read without its suffix last.
 #[must_use]
 pub fn window_in<S: std::hash::BuildHasher>(
     windows: &HashMap<String, u64, S>,
     name: &str,
 ) -> Option<u64> {
-    windows
-        .get(name)
-        .or_else(|| windows.get(name.trim_start_matches('~')))
-        .copied()
+    let plain = name.trim_start_matches('~');
+    let model = plain.rsplit_once(':').map_or(plain, |(model, _)| model);
+    [name, plain, model]
+        .into_iter()
+        .find_map(|name| windows.get(name).copied())
 }
 
 /// Reads the model list in the form of OpenRouter under the base URL
@@ -248,6 +253,25 @@ mod tests {
             Some(200_000)
         );
         assert_eq!(window_in(&windows, "~other/model"), None);
+    }
+
+    /// `OpenRouter` takes `:nitro`, `:floor` and `:exacto` on each model, and
+    /// lists none of them. Such a name has the window of its model.
+    #[test]
+    fn a_routing_variant_reads_the_model_it_routes() {
+        let windows = HashMap::from([
+            (String::from("vendor/small"), 128_000),
+            (String::from("vendor/small:free"), 32_000),
+        ]);
+        for name in [
+            "vendor/small:nitro",
+            "vendor/small:floor",
+            "~vendor/small:exacto",
+        ] {
+            assert_eq!(window_in(&windows, name), Some(128_000), "{name}");
+        }
+        assert_eq!(window_in(&windows, "vendor/small:free"), Some(32_000));
+        assert_eq!(window_in(&windows, "other/model:nitro"), None);
     }
 
     #[test]

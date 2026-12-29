@@ -143,6 +143,12 @@ pub struct Lister {
     /// The remote that keeps the connections of a grant. A grant lists no
     /// connection.
     remote: Option<String>,
+    /// The person whose connections count.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    owner: String,
+    /// The client of the remote that keeps the connections of a grant.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    client: Option<RemoteClient>,
 }
 
 impl std::fmt::Debug for Lister {
@@ -173,6 +179,27 @@ impl Lister {
                 refresh_exhausted: c.refresh_exhausted,
             })
             .collect())
+    }
+
+    /// Whether the owner has a working connection of `integration`. The
+    /// daemon asks at each tick while a call waits for a connect (ADR
+    /// `a-call-waits-for-a-connect`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store does not read, or the remote does
+    /// not answer.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    pub async fn has(&self, integration: &str) -> Result<bool> {
+        if let Some(client) = &self.client {
+            // The remote gives a link while the connection is missing.
+            let link = asked(client.connect_link(integration)).await?;
+            return Ok(link.is_none());
+        }
+        let found = find_newest(&self.san, integration, &self.owner)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(found.is_some())
     }
 }
 
@@ -485,9 +512,7 @@ impl Connections {
         })
     }
 
-    /// Whether the owner has a working connection of `integration`. The
-    /// daemon asks at each tick while a call waits for a connect (ADR
-    /// `a-call-waits-for-a-connect`).
+    /// [`Lister::has`], for the daemon.
     ///
     /// # Errors
     ///
@@ -495,15 +520,7 @@ impl Connections {
     /// not answer.
     #[cfg(any(feature = "google", feature = "api"))]
     pub async fn has_connection(&self, integration: &str) -> Result<bool> {
-        if let Keeper::Grant(client) = &self.keeper {
-            // The remote gives a link while the connection is missing.
-            let link = asked(client.connect_link(integration)).await?;
-            return Ok(link.is_none());
-        }
-        let found = find_newest(&self.san, integration, &self.owner)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        Ok(found.is_some())
+        self.lister().has(integration).await
     }
 
     /// Every connection, with no credentials.
@@ -539,6 +556,13 @@ impl Connections {
         Lister {
             san: self.san.clone(),
             remote: matches!(self.keeper, Keeper::Grant(_)).then(|| self.server_url.clone()),
+            #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+            owner: self.owner.clone(),
+            #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+            client: match &self.keeper {
+                Keeper::Grant(client) => Some(client.as_ref().clone()),
+                Keeper::Local(_) | Keeper::Bearer => None,
+            },
         }
     }
 
@@ -802,7 +826,12 @@ fn catalog_file(file: &Path) -> Result<Catalog> {
 /// # Errors
 ///
 /// Returns the text of the failure when the store does not read.
-#[cfg(any(feature = "google", feature = "api", feature = "camel-san-mateo"))]
+#[cfg(any(
+    feature = "google",
+    feature = "api",
+    feature = "camel-san-mateo",
+    feature = "thread-connects"
+))]
 async fn find_newest(
     san: &SanMateo,
     integration: &str,
@@ -935,6 +964,13 @@ keyed:
     /// Stores a Google connection for `owner`, as a finished connect would.
     pub async fn import_google(connections: &Connections, owner: &str) {
         import(connections, "google", "at-google", owner).await;
+    }
+
+    /// The service of `connections`, for a test that gives the connections
+    /// to a daemon and connects an account later.
+    #[cfg(all(feature = "thread-connects", feature = "api"))]
+    pub fn service(connections: &Connections) -> SanMateo {
+        connections.san.clone()
     }
 
     /// Stores a connection of `integration` with the access token `token`

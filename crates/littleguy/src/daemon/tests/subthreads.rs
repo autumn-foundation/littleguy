@@ -1248,6 +1248,9 @@ async fn the_spend_brings_back_the_files_of_the_threads() {
     }
 }
 
+#[cfg(all(feature = "thread-connects", feature = "api"))]
+mod connects;
+
 #[cfg(feature = "sandbox")]
 mod asking {
     use std::sync::atomic::Ordering;

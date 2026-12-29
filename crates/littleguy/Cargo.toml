@@ -79,7 +79,7 @@ fs4 = { version = "1.1", optional = true, default-features = false }
 win32job = "2.1"
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources", "subthreads", "thread-notices", "thread-steps", "session-cases", "skill-improve"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources", "subthreads", "thread-notices", "thread-steps", "thread-connects", "session-cases", "skill-improve"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit`, and `[editor]` (ADR
@@ -214,6 +214,11 @@ thread-notices = ["subthreads"]
 # shows it too (ADR `a-side-thread-says-what-it-does-now`). Without it, a
 # thread says only "working".
 thread-steps = ["subthreads"]
+# A call of a side thread that waits for an account goes on by itself, as in
+# the main chat, once the owner connects the account (ADR
+# `a-side-thread-goes-on-after-a-connect`). Without it, the call waits for
+# `lg approve`. Needs `oauth`, and a tool of `api` or `google` that asks.
+thread-connects = ["subthreads", "oauth"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots, the memory pass
 # and the armed heartbeat, and whether that heartbeat spends a model call

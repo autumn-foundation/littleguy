@@ -163,6 +163,19 @@ pub const fn reads_again(known: bool, same: bool) -> bool {
     // mirror-end reads_again
 }
 
+/// Whether the call of a side thread that waits for an account goes on by
+/// itself (ADR `a-side-thread-goes-on-after-a-connect`).
+///
+/// `waits` says that the call waits for a connect and nobody decided it,
+/// `connected` that the owner has that account now, and `stopping` that the
+/// turn must end.
+#[must_use]
+pub const fn goes_on(waits: bool, connected: bool, stopping: bool) -> bool {
+    // mirror-begin goes_on
+    waits && connected && !stopping
+    // mirror-end goes_on
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +262,14 @@ mod tests {
         assert!(attended(false, false), "the owner wrote it");
         assert!(attended(true, true));
         assert!(!attended(true, false), "a heartbeat asked");
+    }
+
+    #[test]
+    fn a_call_goes_on_only_with_its_account_and_never_in_a_stop() {
+        assert!(goes_on(true, true, false));
+        assert!(!goes_on(true, false, false), "no account yet");
+        assert!(!goes_on(false, true, false), "it waits for an approval");
+        assert!(!goes_on(true, true, true), "the turn must end");
     }
 
     #[test]

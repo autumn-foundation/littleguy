@@ -190,6 +190,38 @@ pub fn reads_again(known: bool, same: bool) -> (r: bool)
     // mirror-end reads_again
 }
 
+pub open spec fn goes_on_spec(waits: bool, connected: bool, stopping: bool) -> bool {
+    waits && connected && !stopping
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs goes_on
+pub fn goes_on(waits: bool, connected: bool, stopping: bool) -> (r: bool)
+    ensures
+        r == goes_on_spec(waits, connected, stopping),
+        r ==> connected,
+        stopping ==> !r,
+{
+    // mirror-begin goes_on
+    waits && connected && !stopping
+    // mirror-end goes_on
+}
+
+/// A connect moves only a thread that waits: it starts a turn that ran
+/// before, and never one of a thread that rests or is archived.
+pub proof fn a_connect_moves_only_a_thread_that_waits(
+    phase: Phase,
+    connected: bool,
+    stopping: bool,
+)
+    ensures
+        goes_on_spec(phase == Phase::Waiting, connected, stopping) ==> step_spec(
+            phase,
+            Event::Start,
+        ) == Some(Phase::Working),
+        phase == Phase::Archived ==> !goes_on_spec(phase == Phase::Waiting, connected, stopping),
+{
+}
+
 /// The profile of a side thread: what its run read last, what the host
 /// keeps, and the daemon that is open, if one is. A profile is a number
 /// here, because only its equality counts.

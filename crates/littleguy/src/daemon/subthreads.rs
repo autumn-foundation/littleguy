@@ -41,6 +41,8 @@ use crate::protocol::{
 use crate::subthreads::lookup::MainChat;
 use crate::subthreads::{Files, Seat, name_from, system_tail};
 
+#[cfg(feature = "thread-connects")]
+mod connects;
 mod files;
 #[cfg(feature = "thread-notices")]
 mod notices;
@@ -412,6 +414,10 @@ pub struct Threads {
     /// The tries of each notice that did not go out.
     #[cfg(feature = "thread-notices")]
     notices: Mutex<BTreeMap<SubthreadId, notices::Tries>>,
+    /// The account that each thread waits for. A restart reads it again
+    /// from the file.
+    #[cfg(feature = "thread-connects")]
+    connects: Mutex<BTreeMap<SubthreadId, connects::Wanted>>,
     /// The profile that the run of each closed thread read last. A daemon
     /// takes it at its open, so a lost close leaves none.
     profiles: Mutex<BTreeMap<SubthreadId, Profile>>,
@@ -442,6 +448,8 @@ impl Default for Threads {
             wakes: Mutex::default(),
             #[cfg(feature = "thread-notices")]
             notices: Mutex::default(),
+            #[cfg(feature = "thread-connects")]
+            connects: Mutex::default(),
             profiles: Mutex::default(),
             settled: tokio::sync::Mutex::default(),
             starts: tokio::sync::Mutex::default(),
@@ -679,7 +687,18 @@ impl Threads {
     /// Drives each thread when it is due, until the host stops. It runs
     /// beside the loop of the main chat, so a long turn there holds up no
     /// deadline and no notice of a thread.
+    ///
+    /// The look for the accounts can wait for a remote, so it has a clock
+    /// of its own.
     pub(super) async fn wake_forever(self: Arc<Self>) {
+        #[cfg(feature = "thread-connects")]
+        tokio::join!(Arc::clone(&self).watch_connects(), self.wake_on_time());
+        #[cfg(not(feature = "thread-connects"))]
+        self.wake_on_time().await;
+    }
+
+    /// The clock of [`Self::wake_forever`].
+    async fn wake_on_time(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(super::TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -854,6 +873,8 @@ impl Threads {
             let Sent { job, from, at } = match next {
                 Next::Job(sent) => *sent,
                 Next::Drive => {
+                    #[cfg(feature = "thread-connects")]
+                    Box::pin(self.go_on(&mut daemon, &stores, id)).await;
                     self.settle(&mut daemon, &stores, id).await;
                     continue;
                 }
@@ -1240,6 +1261,8 @@ impl Threads {
         }
         #[cfg(feature = "thread-notices")]
         self.mind_notice(daemon, id);
+        #[cfg(feature = "thread-connects")]
+        self.mind_connect(daemon, id);
         daemon.publish();
         let event = if daemon.waiting.is_some() {
             Event::Ask

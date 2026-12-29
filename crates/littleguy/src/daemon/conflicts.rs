@@ -74,7 +74,7 @@ impl Daemon {
     #[cfg(feature = "fact-conflicts")]
     pub(super) async fn restore_end(&mut self, id: i64) -> Result<Response> {
         let Some(stores) = self.memory_stores()? else {
-            return Ok(Response::Error { message: off() });
+            return Ok(self.no_memory(off()));
         };
         let record = stores.record();
         let store = crate::memory::undated(&stores);
@@ -88,7 +88,7 @@ impl Daemon {
     #[cfg(feature = "fact-conflicts")]
     pub(super) async fn end_entry(&mut self, block: &str, text: &str) -> Result<Response> {
         let Some(stores) = self.memory_stores()? else {
-            return Ok(Response::Error { message: off() });
+            return Ok(self.no_memory(off()));
         };
         let scope = crate::memory::assistant_scope(self.kit.config.owner.as_str());
         if let Err(message) = crate::conflicts::end_for_owner(&stores, &scope, block, text).await {

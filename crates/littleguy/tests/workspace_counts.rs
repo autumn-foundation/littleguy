@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+const TOKEN: &str = "workspace-test-0123456789abcdef-test";
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// The skills reach the assistant through `[refine]`, so the config has it.
@@ -30,7 +32,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 fn config() -> TestResult<String> {
     let bind = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     Ok(format!(
-        "owner = \"tester\"\n[ui]\nbind = \"{bind}\"\n[refine]\n[skills.evals]\non = false\n"
+        "owner = \"tester\"\n[hooks]\nbind = \"{bind}\"\n[refine]\n[skills.evals]\non = false\n"
     ))
 }
 
@@ -121,6 +123,7 @@ fn a_tab_reads_no_listing_of_another_tab() -> TestResult {
             .arg("--db")
             .arg(home.path().join("lg.db"))
             .env("HOME", home.path())
+            .env("LG_HOOK_TOKEN", TOKEN)
             .env("LG_LOG", "warn")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -134,6 +137,16 @@ fn a_tab_reads_no_listing_of_another_tab() -> TestResult {
         std::thread::sleep(Duration::from_millis(50));
     }
     let (address, cookie) = sign_in(&socket)?;
+    // The socket can answer before the first maintenance tick. Run one
+    // through the same daemon loop before sampling the global SQL counts.
+    let mut stream = TcpStream::connect(&address)?;
+    write!(
+        stream,
+        "POST /hooks/tick HTTP/1.0\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n\r\n"
+    )?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    assert!(answer.ends_with("\r\n\r\nticked\n"), "{answer}");
     let view = |tab: &str| -> TestResult<(u64, u64)> {
         let before = runs(&socket)?;
         let page = get(&address, &format!("/workspace?tab={tab}"), &cookie)?;

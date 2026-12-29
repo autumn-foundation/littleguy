@@ -88,7 +88,8 @@ enum Command {
     Roadmap,
     /// Check that each `LG_` environment variable that the docs name is in
     /// the code, and each config key that the live docs name is in the
-    /// schema of `lg.toml`. A page that names a dropped name fails.
+    /// schema of `lg.toml`. A page that names a dropped name fails. So does
+    /// a page that gives a cargo feature the wrong default.
     Drift,
     /// Check that no list of `README.md` repeats a bullet label.
     Labels,

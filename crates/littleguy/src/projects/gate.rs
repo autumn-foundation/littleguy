@@ -351,8 +351,8 @@ impl Projects {
         Some(json!(latest))
     }
 
-    /// Opens the branch of the run `id` as a draft PR for the owner, though
-    /// the gate found no gain. Only the newest run of the branch opens, and
+    /// Opens the branch of the run `id` as a PR for the owner, though the
+    /// gate found no gain. Only the newest run of the branch opens, and
     /// only when it ended `no_gain` at the head that the branch holds. The
     /// title is the subject of the head commit. The body states the
     /// verdict. Returns the URL of the PR.

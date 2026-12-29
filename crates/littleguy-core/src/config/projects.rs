@@ -4,8 +4,8 @@
 //! Each project is a repository that the git proxy of zerg reaches. The
 //! daemon clones and pushes through it with the MCP token of the agent,
 //! so no token of the owner reaches the host. A push goes only to a branch
-//! under `lg/<agent>/`, and the agent opens a draft PR through the San
-//! Mateo remote. So the section needs `[san_mateo] remote`.
+//! under `lg/<agent>/`, and the agent opens a PR through the San Mateo
+//! remote. So the section needs `[san_mateo] remote`.
 
 use std::path::PathBuf;
 
@@ -181,9 +181,14 @@ struct RawProject {
     base: Option<String>,
     /// Whether a heartbeat, a wake or another run that no person watches
     /// may code in the project: sync, edit, run code, push a branch and
-    /// open a draft PR. The default is false. The owner turns it on (ADR
+    /// open a PR. The default is false. The owner turns it on (ADR
     /// `one-permission-model`).
     unattended: Option<bool>,
+    /// Whether `open_pr` opens each PR of the project ready for review.
+    /// The default is false: a PR opens as a draft, and the owner marks it
+    /// ready. A review bot that skips drafts, such as Codex, starts by
+    /// itself on a PR that is ready.
+    ready_prs: Option<bool>,
     /// Whether the work tree of the project lives on its own project
     /// Sprite, which zerg holds (ADR `a-project-runs-on-its-own-sprite`).
     /// lg keeps only the git folder then. zerg writes the key once the
@@ -243,6 +248,9 @@ pub struct Project {
     pub base: Option<String>,
     /// Whether a run that no person watches may code in the project.
     pub unattended: bool,
+    /// Whether a PR of the project opens ready for review, and not as a
+    /// draft.
+    pub ready_prs: bool,
     /// Whether the work tree lives on the project Sprite of the project.
     pub sprite: bool,
 }
@@ -368,7 +376,7 @@ fn projects(
         if projects.iter().any(|p| p.name == project.name) {
             return Err(bad(format!("two projects are named `{}`", project.name)));
         }
-        // The draft PR goes through the San Mateo remote, which knows only
+        // The PR goes through the San Mateo remote, which knows only
         // the integrations of the config.
         let known = san_mateo.is_some_and(|section| {
             section
@@ -411,6 +419,7 @@ fn projects(
             repo: project.repo.to_ascii_lowercase(),
             base: project.base,
             unattended,
+            ready_prs: project.ready_prs.unwrap_or(false),
             sprite: project.sprite.unwrap_or(false),
         });
     }

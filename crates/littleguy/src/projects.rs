@@ -5,7 +5,8 @@
 //! daemon clones and fetches it into `<dir>/<name>`, with its git folder
 //! at `<dir>/.git/<name>`, outside the checkout. The model reads and edits
 //! the files of the checkout through the daemon, pushes a branch under
-//! `lg/<agent>/` and opens a draft PR. No tool merges, marks ready,
+//! `lg/<agent>/` and opens a PR, as a draft unless the owner set
+//! `ready_prs` on the project. No tool merges, marks ready,
 //! deletes a branch or pushes another one, and zerg refuses such a push as
 //! well.
 //!
@@ -125,7 +126,7 @@ pub struct Projects {
     pub agent: String,
     /// The MCP token of the agent.
     token: String,
-    /// The San Mateo remote, for the draft PRs.
+    /// The San Mateo remote, for the PRs.
     pub api: Arc<dyn ProviderApi>,
     /// The values of the house keys. A branch that holds one is refused.
     pub secrets: Arc<Vec<String>>,
@@ -729,6 +730,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
             "repo": project.repo,
             "base": project.base,
             "unattended": project.unattended,
+        "ready_prs": project.ready_prs,
             "checked_out": false,
         }));
     }
@@ -781,6 +783,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         "repo": project.repo,
         "base": base,
         "unattended": project.unattended,
+        "ready_prs": project.ready_prs,
         "sprite": project.sprite,
         "checked_out": true,
         "head": head.trim(),
@@ -1200,7 +1203,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "propose_branch",
         told(projects, "Commit every change of a project checkout and push it through zerg to your branch \
          `lg/<you>/<topic>`. Push the same topic again to add commits. Nothing merges; open a \
-         draft PR with open_pr. A branch never changes .github/, and never holds a secret. \
+         PR with open_pr. A branch never changes .github/, and never holds a secret. \
          You cannot have the topic `a` and the topic `a/b` at the same time."),
         json!({
             "type": "object",
@@ -1300,7 +1303,7 @@ async fn push_branch(
         "files_total": changes.len(),
         "files_cut": changes.len() > MAX_LISTED_FILES,
         "stat": cut(&stat, MAX_DIFF_CHARS),
-        "next": "open a draft PR with open_pr, or push more commits to the same topic",
+        "next": "open a PR with open_pr, or push more commits to the same topic",
     });
     if !committed {
         answer["note"] = json!(
@@ -1608,13 +1611,15 @@ async fn check_tree(
     })
 }
 
-/// `open_pr`: a draft PR from a branch of the agent.
+/// `open_pr`: a PR from a branch of the agent.
 fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::new(
         "open_pr",
-        "Open a draft PR from a branch that you pushed with propose_branch into the base branch \
-         of the project. The PR is always a draft: the owner reviews, marks it ready and merges. \
+        "Open a PR from a branch that you pushed with propose_branch into the base branch \
+         of the project. The PR opens as a draft, or ready for review when project_status \
+         shows `ready_prs` for the project. The owner chooses which, and only the owner merges. A rule of \
+         the repository on drafts does not hold the PR back: open it as it comes, and say so. \
          Open one PR per branch.",
         json!({
             "type": "object",
@@ -1639,7 +1644,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 if projects.holds_secret(&[topic, title, body]) {
                     return Err(refuse("the PR text holds the value of a house key"));
                 }
-                draft_pr(&projects, &project, topic, title, body).await
+                gated_pr(&projects, &project, topic, title, body).await
             }
         },
     )
@@ -1648,8 +1653,8 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the draft PR of `topic`, unless the mutant gate found no gain.
-async fn draft_pr(
+/// Opens the PR of `topic`, unless the mutant gate found no gain.
+async fn gated_pr(
     projects: &Projects,
     project: &Project,
     topic: &str,
@@ -1737,7 +1742,8 @@ fn error_detail(error: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Sends `POST /pulls` for a draft PR of `branch` into the base.
+/// Sends `POST /pulls` for a PR of `branch` into the base, as a draft
+/// unless the project has `ready_prs`.
 async fn post_pr(
     projects: &Projects,
     project: &Project,
@@ -1751,7 +1757,7 @@ async fn post_pr(
         "body": body,
         "head": branch,
         "base": base,
-        "draft": true,
+        "draft": !project.ready_prs,
     });
     let answer = projects
         .api
@@ -1776,7 +1782,7 @@ async fn post_pr(
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
         return Err(refuse(format!(
-            "the draft PR was not opened ({})",
+            "the PR was not opened ({})",
             github_why(projects, answer.status, &answer.body)
         )));
     }
@@ -1784,7 +1790,7 @@ async fn post_pr(
         "number": doc["number"],
         "url": doc["html_url"],
         "branch": branch,
-        "draft": true,
+        "draft": !project.ready_prs,
     }))
 }
 

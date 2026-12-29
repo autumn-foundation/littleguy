@@ -6887,6 +6887,29 @@ mod tests {
         }
     }
 
+    /// ADR `coding-in-a-project`: a PR opens as a draft, unless the owner
+    /// sets `ready_prs`.
+    #[test]
+    fn a_project_opens_drafts_until_ready_prs_is_set() {
+        let ready = |key: &str| {
+            Config::parse(&format!(
+                "owner = \"m\"\n[san_mateo]\nremote = {{ url = \"https://zerg.fly.dev/sm\", \
+                 bearer_env = \"ZERG_MCP_TOKEN\" }}\n\
+                 [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n\
+                 [projects]\n[[projects.project]]\nname = \"app\"\n\
+                 integration = \"github\"\nrepo = \"a/b\"\n{key}"
+            ))
+            .unwrap()
+            .projects
+            .unwrap()
+            .projects[0]
+                .ready_prs
+        };
+        assert!(!ready(""));
+        assert!(!ready("ready_prs = false\n"));
+        assert!(ready("ready_prs = true\n"));
+    }
+
     #[test]
     fn the_projects_section_needs_the_remote_and_finds_the_git_proxy() {
         let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
@@ -6909,6 +6932,7 @@ mod tests {
                 repo: String::from("acme/app"),
                 base: None,
                 unattended: false,
+                ready_prs: false,
                 sprite: false,
             })
         );

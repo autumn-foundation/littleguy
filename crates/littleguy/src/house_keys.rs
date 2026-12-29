@@ -396,7 +396,19 @@ pub fn values(keys: &HouseKeys, config: &littleguy_core::Config) -> Vec<String> 
     names.push(String::from(KEY_VAR));
     names.sort();
     names.dedup();
-    names.iter().filter_map(|name| keys.get(name)).collect()
+    let mut secrets: Vec<_> = names.iter().filter_map(|name| keys.get(name)).collect();
+    // The ring reads the environment directly. Match each key even without its id.
+    if let Some(retired) = (keys.env)(RETIRED_VAR) {
+        for entry in retired.split(',') {
+            if let Some((_, key)) = entry.split_once('=') {
+                let key = key.trim();
+                if !key.is_empty() {
+                    secrets.push(key.to_owned());
+                }
+            }
+        }
+    }
+    secrets
 }
 
 /// The shortest secret that the scan looks for. A shorter value would

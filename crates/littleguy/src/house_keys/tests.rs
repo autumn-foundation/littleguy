@@ -216,6 +216,19 @@ fn a_failed_reseal_changes_no_key() {
     assert_eq!(std::fs::read_to_string(path_for(&db)).unwrap(), before);
 }
 
+#[cfg(feature = "patches")]
+#[test]
+fn patch_scans_include_each_retired_key_without_its_id() {
+    let retired = format!(" k1 = {} , k2={}, ", key(1), key(2));
+    let keys = HouseKeys::env_only(env(&[(KEY_VAR, &key(3)), (RETIRED_VAR, &retired)]));
+    let config = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
+    let mut secrets = values(&keys, &config);
+    secrets.sort();
+    let mut expected = [key(1), key(2), key(3)];
+    expected.sort();
+    assert_eq!(secrets, expected);
+}
+
 #[test]
 fn the_ring_errors_never_show_a_key() {
     let short = STANDARD.encode([9_u8; 16]);

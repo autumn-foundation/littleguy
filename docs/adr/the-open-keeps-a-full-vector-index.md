@@ -81,4 +81,29 @@ first step existed.
   nearly the same score can change places.
 - The memory on a durable fleet fills its index at each open, as before.
   The fleet opens and restores that directory, so its file times say less.
+  Since 2026-12-28 it runs the first step too: see below.
 - Remove both steps when the open of the plugin skips a full index itself.
+
+## Update, 2026-12-28: files that do not agree
+
+Two fleet agents served with no memory after an upgrade: "the vector
+operation is not valid". A save writes the vectors, then the ids of their
+nodes. When a stop cuts the save between them, the vector file holds a key
+that no id names. The fill gives that key to the next node without an id,
+and the engine refuses it as a duplicate. So each later open failed too.
+
+The cause comes from a test that fails with the same error. The files of
+the two agents were not read.
+
+- **A durable open runs `drop_unordered` too.** It costs nothing there: a
+  fleet open fills the index from each node anyway.
+- **An index that the engine refuses goes, once.** The times of the files
+  can agree on a volume that came back from a copy. So when an open fails,
+  lg takes the vector index files and the record of the temporal vector
+  index away, and opens again. Both are derived data. The nodes, the history
+  and the log stay as they are.
+- **The old index files stay.** Both cases move them to
+  `<directory>.old-index-<ms>` beside the memory, and never delete them
+  there and then. The newest two copies stay, for a look at the cause.
+- **A locked directory stays as it is.** The error of another open handle
+  removes nothing.

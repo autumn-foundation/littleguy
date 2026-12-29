@@ -9,7 +9,8 @@
 //! Three bounds keep a loop of wakes small: [`MAX_PENDING`] wakes at once,
 //! [`MAX_AHEAD`] into the future, and [`MAX_CHAIN`] booked since the last
 //! message of a person. A cancelled wake is not in the chain, and a due
-//! wake does not cancel. The store keeps the id of the last wake before
+//! wake does not cancel. The wake at the end of a background job is not in
+//! the chain: it ends work, so the assistant always hears of it. The store keeps the id of the last wake before
 //! that message. Thus the chain does not start again after a restart, and a
 //! change of the clock does not change the chain.
 
@@ -17,6 +18,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use littleguy_core::wake_undo::{Held, Step, put_back, room, take_back};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use super::kept_jobs::END_KEY;
 use super::{Failure, SqliteStores};
 
 /// The most wakes that wait at once.
@@ -91,11 +93,12 @@ fn pending_count(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
 pub const REPORT_KEY: &str = "thread:";
 
 /// How many wakes of the chain since `mark` count. The report of a side
-/// thread is not a wake that the assistant booked, so it takes no place.
+/// thread is not a wake that the assistant booked, so it takes no place. The
+/// end of a background job takes none either.
 fn chained_count(tx: &Transaction<'_>, mark: i64) -> rusqlite::Result<i64> {
     tx.query_row(
         "SELECT COUNT(*) FROM wakes WHERE id > ?1 AND status != 'cancelled' \
-         AND (key IS NULL OR key NOT LIKE 'thread:%')",
+         AND (key IS NULL OR (key NOT LIKE 'thread:%' AND key NOT LIKE 'job-end:%'))",
         params![mark],
         |row| row.get(0),
     )
@@ -157,7 +160,7 @@ impl SqliteStores {
                 ))));
             }
             let mark = chain_start(tx)?;
-            if chained_count(tx, mark)? >= MAX_CHAIN {
+            if !key.starts_with(END_KEY) && chained_count(tx, mark)? >= MAX_CHAIN {
                 return Ok(Err(refuse(format!(
                     "you booked {MAX_CHAIN} wakes since the owner last wrote. That is the \
                      limit of one chain. The next message of the owner starts a new chain"
@@ -640,6 +643,30 @@ mod tests {
         // A message from a person starts a new chain.
         stores.mark_person().unwrap();
         stores.add_wake("more", 99 * MINUTE, "x", 50).unwrap();
+    }
+
+    // Regression: after ten wakes, the end of a job told nobody.
+    #[test]
+    fn the_end_of_a_job_always_books_a_wake() {
+        let stores = stores();
+        for n in 0..MAX_CHAIN + 2 {
+            let id = stores
+                .add_wake(&format!("{END_KEY}{n}"), 60 * MINUTE, "x", n)
+                .unwrap();
+            // It ran, so it is not pending.
+            stores.finish_wakes(60 * MINUTE).unwrap();
+            assert!(id > 0);
+        }
+        // They leave the whole chain to the assistant.
+        for n in 0..MAX_CHAIN {
+            stores
+                .add_wake(&format!("own{n}"), 60 * MINUTE, "x", n)
+                .unwrap();
+        }
+        chain_full(stores.add_wake("more", 99 * MINUTE, "x", 50));
+        stores
+            .add_wake(&format!("{END_KEY}last"), 60 * MINUTE, "x", 50)
+            .unwrap();
     }
 
     /// Books one wake per message of a person, as in #131.

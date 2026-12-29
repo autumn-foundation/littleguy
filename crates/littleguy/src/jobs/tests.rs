@@ -126,6 +126,7 @@ fn fixture(running: u32) -> Fixture {
 const fn in_sandbox() -> Places {
     Places {
         sandbox: true,
+        alerts: false,
         #[cfg(feature = "project-sprite")]
         projects: None,
     }
@@ -234,7 +235,7 @@ async fn an_unknown_id_is_refused() {
     let f = fixture(2);
     let error = f.jobs.status("nope").unwrap_err();
     assert!(
-        error.message().contains("lg restarts"),
+        error.message().contains("A restart of lg"),
         "{}",
         error.message()
     );
@@ -438,10 +439,16 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
 fn a_wait_ends_before_the_tool_timeout() {
     let timeout = autumn_harvest_agent::harness::DEFAULT_TOOL_TIMEOUT;
     assert!(Duration::from_secs(MAX_WAIT_SECS) < timeout);
-    assert_eq!(wait_for(None), Duration::from_secs(MAX_WAIT_SECS));
-    assert_eq!(wait_for(Some(30)), Duration::from_secs(30));
-    assert_eq!(wait_for(Some(0)), Duration::from_secs(1));
-    assert_eq!(wait_for(Some(u64::MAX)), Duration::from_secs(MAX_WAIT_SECS));
+    assert_eq!(
+        wait_for(None, MAX_WAIT_SECS),
+        Duration::from_secs(MAX_WAIT_SECS)
+    );
+    assert_eq!(wait_for(Some(30), MAX_WAIT_SECS), Duration::from_secs(30));
+    assert_eq!(wait_for(Some(0), MAX_WAIT_SECS), Duration::from_secs(1));
+    assert_eq!(
+        wait_for(Some(u64::MAX), MAX_WAIT_SECS),
+        Duration::from_secs(MAX_WAIT_SECS)
+    );
 }
 
 #[test]
@@ -540,4 +547,26 @@ fn a_status_acknowledges_only_the_end_that_it_shows() {
     );
     assert!(job.seen);
     assert!(acknowledge(&mut job, snapshot.as_ref()).is_none());
+}
+
+// Mark: a long build "should never hold up the agent".
+#[tokio::test]
+async fn with_an_alert_no_tool_tells_the_assistant_to_wait() {
+    let f = fixture(1);
+    let places = Places {
+        alerts: true,
+        ..in_sandbox()
+    };
+    let tools = tools(&f.jobs, &places);
+    assert!(tools[0].description().contains(ALERT));
+    let wait = &tools[2];
+    let schema = wait.input_schema();
+    assert_eq!(
+        schema["properties"]["wait_secs"]["maximum"],
+        ALERTED_WAIT_SECS
+    );
+    let id = f.jobs.start("c1", job("one"), &[]).unwrap();
+    let view = f.jobs.status(id.as_str()).unwrap();
+    assert_eq!(told(view.clone(), true)["note"], ALERT);
+    assert_ne!(told(view, false)["note"], ALERT);
 }

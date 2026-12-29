@@ -223,7 +223,7 @@ async fn open_pr_waits_for_no_run() {
     let note = pushed["mutant_gate"]["note"].as_str().unwrap();
     assert!(note.contains("Do not wait"), "{note}");
     assert!(
-        pushed["next"].as_str().unwrap().starts_with("open a draft"),
+        pushed["next"].as_str().unwrap().starts_with("open a PR"),
         "{pushed}"
     );
     let opened = open(&rig, "calc").await.unwrap();

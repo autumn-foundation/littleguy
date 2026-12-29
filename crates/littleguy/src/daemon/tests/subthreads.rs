@@ -1190,6 +1190,7 @@ fn app_project(sprite: bool) -> littleguy_core::ProjectsConfig {
             repo: String::from("acme/app"),
             base: None,
             unattended: true,
+            ready_prs: false,
             sprite,
         }],
     }

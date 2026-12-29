@@ -865,7 +865,7 @@ table decides what a run with no one present may do
 `[permissions] unattended = ["workspace"]`, a tick may change the files of its
 workspace too, so a heartbeat can keep a file of findings or a draft.
 With `"code"`, it may run code. A project with `unattended = true` lets a
-tick sync, edit, build, push and open a draft PR in it. Beyond that, a
+tick sync, edit, build, push and open a PR in it. Beyond that, a
 tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
@@ -2043,15 +2043,17 @@ integration = "github"
 repo = "acme/app"
 # base = "trunk"       # the default is the default branch of the repository
 # unattended = false   # true lets a heartbeat code here, builds included
+# ready_prs = false    # true opens each PR ready for review, not as a draft
 # sprite = false       # zerg writes true when the project has a project Sprite
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
 clean checkout to the base or to one of its branches), `project_read`,
 `project_edit` (exact edits, never under `.github/`), `propose_branch`
-(commit and push `lg/<agent>/<topic>`), `open_pr` (a draft PR, always)
-and `project_drop`. No tool merges, marks a PR ready or pushes another
-branch, and zerg refuses such a push too. The git folder of a project
+(commit and push `lg/<agent>/<topic>`), `open_pr` (a draft PR, or
+one that is ready for review with `ready_prs = true`) and `project_drop`.
+A review bot that skips drafts, such as Codex, starts by itself on a PR that
+is ready. No tool merges, marks a draft ready or pushes another branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
 
 The issue tools (ADR `an-agent-files-issues`): `read_issues` lists the
@@ -2067,7 +2069,7 @@ project, whether it is on or not. zerg names it for each agent with a
 project.
 
 A heartbeat works in a project only with `unattended = true`. Then it
-may sync, edit, run code, push and open draft PRs there, with no
+may sync, edit, run code, push and open PRs there, with no
 approval and no cap (ADR `one-permission-model`). On the `host` backend
 that code runs as `lg`, with no isolation. `run_code` in an isolated
 checkout waits for the next engine release (ADR `coding-in-a-project`).

@@ -280,3 +280,27 @@ list from its GitHub roles and names no `base`, so the first
   copy in the config would go stale.
 - A checkout from an older `lg` has no such ref. Its base stays `main`
   until the next sync.
+
+## Amendment: a project may open its PRs ready for review
+
+2026-12-29. Mark: "Opening in draft status is nice, but automated codex
+reviews aren't triggered until ready for review. Which means that is a step
+that is reliant on me flipping it".
+
+- **`ready_prs = true` on a project** opens each PR of the project ready for
+  review. The default stays `false`: a draft. The owner sets the key, and
+  the model cannot: `open_pr` takes no argument for it.
+- **The key is per project**, as `unattended` is. A review bot is a setting
+  of a repository.
+- **`project_status` shows the key**, and the result of `open_pr` says
+  whether the PR is a draft.
+- **A rule of the repository does not hold a PR back.** The AGENTS.md of
+  autumn-harvest asks for a draft only on the word of the user, and
+  `open_pr` opened drafts only, so the agent asked the owner first. The
+  tool now says to open the PR as it comes.
+- **It changes the PRs that open after it.** No tool marks an open draft
+  ready, and no tool merges.
+- **The mutant gate stays.** It still refuses a branch with no gain. A PR
+  may open while the gate measures, and its body says so.
+- zerg checks the same switch in its proxy (zerg ADR
+  `repos-through-zerg`), so a project that is off opens drafts only.

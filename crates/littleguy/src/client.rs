@@ -688,7 +688,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
         Response::MutantRuns { runs, fired } => (render_mutant_runs(runs, *fired), true),
         Response::MutantBranchOpened { id, url } => {
-            (format!("mutant run {id} opened the draft PR {url}"), true)
+            (format!("mutant run {id} opened the PR {url}"), true)
         }
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)

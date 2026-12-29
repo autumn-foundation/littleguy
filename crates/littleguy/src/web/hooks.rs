@@ -384,6 +384,10 @@ pub struct FleetWakeCall {
     /// The note of the wake. The assistant wrote it, maybe after it read a
     /// page, so it is untrusted text.
     pub untrusted_text: String,
+    /// The failed check that the wake is about, when it is about one. The
+    /// side thread that pushed the branch then takes the wake.
+    #[serde(default)]
+    pub check: Option<crate::daemon::FailedCheck>,
 }
 
 /// The longest wake id, in bytes.
@@ -431,7 +435,9 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, call: Cal
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
     let asked = tokio::time::Instant::now();
-    let booked = owner.handle.fleet_wake(call.wake, call.untrusted_text);
+    let booked = owner
+        .handle
+        .fleet_wake(call.wake, call.untrusted_text, call.check);
     match tokio::time::timeout(HOLD, booked).await {
         // The loop books the wake once its work ends, and a retry with the
         // same id books no second one. Until then the wake is not safe

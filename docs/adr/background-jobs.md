@@ -217,14 +217,15 @@ and its turn stood still.
   its output. A longer one answers with the job id, and the turn goes on.
 - **The answer says what comes next.** While a job runs, the tools tell the
   assistant that it wakes at the end, and not to wait. `job_wait` waits one
-  minute at most. That holds where a wake comes. A side thread gets no wake,
-  so it keeps the wait of eight minutes, and it holds up only itself. An
-  assistant with `[tools] plans` off keeps it too.
+  minute at most. That holds where a wake comes. In the main chat, an
+  assistant with `[tools] plans` off gets no wake, so it keeps the wait of
+  eight minutes. A side thread first got no wake either. It now hears the end
+  of its own jobs
+  ([ADR: A side thread can have a project Sprite of its own](a-thread-with-its-own-sprite.md)).
 - **The alert always comes.** The wake at the end of a job takes no place in
   the chain of ten wakes, as the report of a side thread takes none.
   Before, the eleventh job since the last message of the owner ended in
-  silence. The wake names the project, the log and the side thread that
-  started the job.
+  silence. The wake of the main chat names the project and the log.
 - **A restart keeps the job.** The table `kept_jobs` holds each running job
   on a project Sprite. The next daemon follows it again under the same id,
   and holds its project for the same conversation. zerg ends a job that

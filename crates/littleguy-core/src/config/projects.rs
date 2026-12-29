@@ -72,15 +72,17 @@ pub(super) struct RawProjects {
 #[serde(deny_unknown_fields)]
 pub(super) struct RawMutants {
     /// Whether a pushed branch that changes a test path runs the mutant
-    /// gate. Off: no run, and `open_pr` works as before. It is on by
-    /// default.
+    /// gate, in the background on the project Sprite. A project with no
+    /// Sprite of its own runs none. Off: no run, and `open_pr` works as
+    /// before. It is on by default.
     on: Option<bool>,
     /// The mutants of one run, from 10 to 2000. Over the bound, a fixed
     /// sample of the head runs. It is 100 by default.
     #[schemars(range(min = 10, max = 2_000))]
     max_mutants: Option<u32>,
-    /// The wall clock of one arm in seconds, from 60 to 21600. It is 3600
-    /// by default.
+    /// The time of the first build and test of one arm in seconds, from 60
+    /// to 21600. The later shards of a run get twice this time together. It
+    /// is 3600 by default.
     #[schemars(range(min = 60, max = 21_600))]
     timeout_secs: Option<u64>,
     /// The runs that may start in one day, from 1 to 200. It is 10 by
@@ -100,7 +102,8 @@ pub struct MutantsConfig {
     pub on: bool,
     /// The mutants of one run.
     pub max_mutants: u32,
-    /// The wall clock of one arm, in seconds.
+    /// The time of the first step of one arm, in seconds. The later steps
+    /// get twice this time together.
     pub timeout_secs: u64,
     /// The runs that may start in one day.
     pub daily_runs: u32,

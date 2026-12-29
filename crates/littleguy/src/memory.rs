@@ -1780,8 +1780,28 @@ mod tests {
             drop(stores);
             durability.close_memory().await;
             old.push(IDS.map(|name| std::fs::read(vectors.join(name)).unwrap()));
+            // A save this small can write its nodes and its vectors in one
+            // tick of the clock. The next open then sets the index aside,
+            // and keeps one more copy. Older nodes show a save that ended.
+            std::fs::File::options()
+                .write(true)
+                .open(data.join("indexes/indexes/graph/adjacency.idx"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
         }
         assert_ne!(old[0], old[1], "the second save has more ids");
+        let copies = || -> Vec<_> {
+            std::fs::read_dir(data.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.to_string_lossy().contains(".old-index-"))
+                .collect()
+        };
+        // The clock of the files is coarse on Windows. The nodes and the
+        // vectors of a small save can get one time there, and the second
+        // open above then kept a copy of its own.
+        let earlier = copies();
         for (name, bytes) in IDS.iter().zip(&old[0]) {
             let file = vectors.join(name);
             let at = std::fs::metadata(&file).unwrap().modified().unwrap();
@@ -1805,16 +1825,17 @@ mod tests {
         assert!(indexed >= 3, "each fact has a vector");
         assert_eq!(health.vectors, indexed, "the index has each vector again");
         // The files that did not agree stay beside the memory.
-        let mut kept = std::fs::read_dir(data.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.to_string_lossy().contains(".old-index-"));
-        let copy = kept.next().expect("the old index files stay");
+        let kept: Vec<_> = copies()
+            .into_iter()
+            .filter(|path| !earlier.contains(path))
+            .collect();
+        let [copy] = kept.as_slice() else {
+            panic!("the open keeps one copy, not {kept:?}");
+        };
         for (name, bytes) in IDS.iter().zip(&old[0]) {
             let file = copy.join("vector/embedding").join(name);
             assert_eq!(&std::fs::read(file).unwrap(), bytes);
         }
-        assert!(kept.next().is_none(), "one copy is enough");
         drop(stores);
         durability.close().await;
     }

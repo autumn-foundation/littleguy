@@ -1,18 +1,22 @@
 //! The mutant gate of a pushed branch (ADR `a-test-proves-its-kills`).
 //!
 //! A push of a branch that changes a test path queues a mutant run. The
-//! runner of [`crate::mutants`] measures it. `open_pr` waits for the
-//! verdict: it refuses while the run measures and after no gain, and it
-//! states the verdict in the PR body otherwise. `project_status` shows the
+//! runner of [`crate::mutants`] measures it on the project Sprite, and a
+//! wake tells the agent the verdict. Nothing waits for it: `open_pr` opens
+//! the PR while the run measures, and says so in the body. It refuses only
+//! a branch whose run ended with no gain. `project_status` shows the
 //! verdict and the survivors, so the agent can write a test for each one.
 //!
+//! A project with no project Sprite has no run (ADR
+//! `mutants-run-in-shards`): a build on the Sprite of the agent slows the
+//! agent. The PR body says so.
+//!
 //! The gate is on only when the daemon gives the tools a [`Gate`]: the
-//! build has the feature `mutants`, `[projects.mutants] on` is true, and a
-//! runner can run the mutant tool. Without it, a push queues nothing, and
-//! `open_pr` works as before.
+//! build has the feature `mutants`, and `[projects.mutants] on` is true.
+//! Without it, a push queues nothing, and `open_pr` works as before.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use littleguy_core::Project;
@@ -23,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::Projects;
-use super::git::Git;
+use super::git::{Git, TempIndex};
 use autumn_harvest_agent::AgentError;
 
 /// What the gate needs: the store of the runs, and the bell of the runner.
@@ -44,14 +48,42 @@ impl std::fmt::Debug for Gate {
 /// What `open_pr` does on a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrGate {
-    /// Open the PR. With a run, the PR body states its verdict.
-    Open(Option<(i64, String)>),
+    /// Open the PR.
+    Open {
+        /// The run that the PR belongs to.
+        run: Option<i64>,
+        /// What the PR body says of the gate.
+        says: Option<String>,
+    },
     /// Do not open it, for this reason.
     Refuse(String),
 }
 
+impl PrGate {
+    /// Opens the PR with nothing to say.
+    const PLAIN: Self = Self::Open {
+        run: None,
+        says: None,
+    };
+
+    /// Opens the PR of `run`, whose body says `says`.
+    const fn stating(run: i64, says: String) -> Self {
+        Self::Open {
+            run: Some(run),
+            says: Some(says),
+        }
+    }
+}
+
+/// What a push and a PR say of a project with no project Sprite.
+const NO_SPRITE: &str = "not run, because the project has no Sprite of its own";
+
+/// What a push and a PR say of a side thread with a project Sprite of its own.
+#[cfg(feature = "subthreads")]
+const OWN_SPRITE: &str = "not run, because this thread works on a project Sprite of its own";
+
 /// The counts of `run` in one line.
-fn counts(run: &MutantRun) -> String {
+pub fn counts(run: &MutantRun) -> String {
     format!(
         "{} mutants counted, {} kills gained, {} kills lost, {} missed by the new tests",
         run.counted, run.gained, run.lost, run.missed
@@ -72,28 +104,19 @@ fn survivors(run: &MutantRun) -> String {
 #[must_use]
 pub fn pr_gate(run: Option<&MutantRun>, head: &str) -> PrGate {
     let Some(run) = run.filter(|run| run.head == head) else {
-        return PrGate::Open(None);
+        return PrGate::PLAIN;
     };
     match run.state {
-        RunState::Superseded => PrGate::Open(None),
-        RunState::Queued | RunState::Running => {
-            let note = if run.note.is_empty() {
-                String::new()
-            } else {
-                format!(" It {}.", run.note)
-            };
-            PrGate::Refuse(format!(
-                "the mutant gate is measuring {} at {}.{note} Wait for its verdict, then call \
-                 open_pr again. project_status shows it",
-                run.branch,
-                short(&run.head)
-            ))
-        }
+        RunState::Superseded => PrGate::PLAIN,
+        RunState::Queued | RunState::Running => PrGate::stating(
+            run.id,
+            String::from(
+                "Mutant gate: still measuring when this PR opened. The agent gets the verdict \
+                 when the run ends.",
+            ),
+        ),
         RunState::Done => match run.verdict.as_deref() {
-            Some("gain") => PrGate::Open(Some((
-                run.id,
-                format!("Mutant gate: gain. {}.", counts(run)),
-            ))),
+            Some("gain") => PrGate::stating(run.id, format!("Mutant gate: gain. {}.", counts(run))),
             Some("no_gain") => PrGate::Refuse(format!(
                 "the mutant gate found no gain: {}. The new tests must lose no kill and catch at \
                  least one mutant that the old tests miss. Write a test that catches a \
@@ -102,10 +125,7 @@ pub fn pr_gate(run: Option<&MutantRun>, head: &str) -> PrGate {
                 counts(run),
                 survivors(run)
             )),
-            _ => PrGate::Open(Some((
-                run.id,
-                format!("Mutant gate: unmeasured. {}", run.reason),
-            ))),
+            _ => PrGate::stating(run.id, format!("Mutant gate: unmeasured. {}", run.reason)),
         },
     }
 }
@@ -168,6 +188,24 @@ impl Projects {
         self.gate.as_ref().filter(|_| self.config.mutants.on)
     }
 
+    /// Why no Sprite measures the branches that this conversation pushes to
+    /// `project`, or `None` when the shared project Sprite does.
+    ///
+    /// The runner knows only the shared Sprite. A thread with a Sprite of
+    /// its own can live where no shared one exists, and its Sprite goes when
+    /// the thread ends.
+    #[cfg_attr(
+        not(feature = "subthreads"),
+        expect(clippy::unused_self, reason = "the build with side threads reads it")
+    )]
+    fn unmeasured(&self, project: &Project) -> Option<&'static str> {
+        #[cfg(feature = "subthreads")]
+        if self.owns(project) {
+            return Some(OWN_SPRITE);
+        }
+        (!project.sprite).then_some(NO_SPRITE)
+    }
+
     /// Queues a mutant run of `head` on `branch` when the range from `fork`
     /// changes a test path. `changed` holds the paths of the range. It
     /// returns what the push answer says of the gate, or `None` with no
@@ -188,6 +226,9 @@ impl Projects {
             .collect();
         if tests.is_empty() {
             return None;
+        }
+        if let Some(why) = self.unmeasured(project) {
+            return Some(json!({"state": "off", "note": why}));
         }
         let git = self.shared_git(project);
         let files = match tree_files(&git, head).await {
@@ -211,8 +252,9 @@ impl Projects {
                 Some(json!({
                     "run": id,
                     "state": "measuring",
-                    "note": "the branch changes tests, so the mutant gate measures them. open_pr \
-                             waits for its verdict. project_status shows it",
+                    "note": "the branch changes tests, so the mutant gate measures them in the \
+                             background. Do not wait for it: open the PR and go on. You wake \
+                             with the verdict when it ends",
                 }))
             }
             Err(error) => {
@@ -234,8 +276,15 @@ impl Projects {
         head: &str,
     ) -> Result<PrGate, AgentError> {
         let Some(gate) = self.live_gate() else {
-            return Ok(PrGate::Open(None));
+            return Ok(PrGate::PLAIN);
         };
+        if let Some(why) = self.unmeasured(project) {
+            let says = self
+                .range_changes_tests(project, head)
+                .await
+                .then(|| format!("Mutant gate: {why}."));
+            return Ok(PrGate::Open { run: None, says });
+        }
         let run = gate.stores.latest_mutant_run(&project.name, branch)?;
         if let Some(run) = run.as_ref().filter(|run| run.head != head)
             && self.range_changes_tests(project, head).await
@@ -384,56 +433,36 @@ impl Projects {
             .map_err(error)?;
         Ok(url)
     }
+}
 
-    /// Builds the two arms of `run` under `root`. Returns the two folders.
-    ///
-    /// # Errors
-    ///
-    /// Returns why git did not build an arm.
-    #[cfg(test)]
-    pub async fn build_arms(
-        &self,
-        project: &Project,
-        run: &MutantRun,
-        root: &Path,
-    ) -> Result<(PathBuf, PathBuf), String> {
-        let new = self.build_arm(project, run, root, Arm::New).await?;
-        let old = self.build_arm(project, run, root, Arm::Old).await?;
-        Ok((new, old))
+/// The commit of the old arm of `run`: the head, with each changed test path
+/// as the fork point has it. The checkout and its index stay as they are.
+///
+/// # Errors
+///
+/// Returns why git did not build it.
+pub(super) async fn old_commit(git: &Git, run: &MutantRun) -> Result<String, String> {
+    let index = TempIndex::new(&git.meta_dir, "lg-mutants.index");
+    let arm = git.with_index(index.path().to_path_buf());
+    arm.ok(&["read-tree", &run.head], false).await?;
+    for path in &run.tests {
+        put_back(&arm, &run.fork, path).await?;
     }
-
-    /// Builds one arm of `run` under `root`, with its own git index. The
-    /// checkout and its index stay as they are. `new` is the tree of the
-    /// head. `old` is the same tree with each changed test path as the
-    /// fork point has it. Returns the folder.
-    ///
-    /// # Errors
-    ///
-    /// Returns why git did not build the arm.
-    pub async fn build_arm(
-        &self,
-        project: &Project,
-        run: &MutantRun,
-        root: &Path,
-        arm: Arm,
-    ) -> Result<PathBuf, String> {
-        let git = self.shared_git(project);
-        // The commits of a side thread are here without a main checkout.
-        if !git.is_made() {
-            return Err(format!("{} is not checked out", project.name));
-        }
-        let dir = arm.dir(root);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("no arm folder: {e}"))?;
-        let tree = git.in_tree(dir.clone(), root.join(format!("{}.index", arm.name())));
-        tree.ok(&["read-tree", &run.head], false).await?;
-        if arm == Arm::Old {
-            for path in &run.tests {
-                put_back(&tree, &run.fork, path).await?;
-            }
-        }
-        tree.ok(&["checkout-index", "-a", "-f"], false).await?;
-        Ok(dir)
-    }
+    let tree = arm.ok(&["write-tree"], false).await?;
+    let commit = arm
+        .ok(
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &run.head,
+                "-m",
+                "The old tests",
+            ],
+            false,
+        )
+        .await?;
+    Ok(commit.trim().to_owned())
 }
 
 /// One arm of a mutant run.
@@ -453,12 +482,6 @@ impl Arm {
             Self::New => "new",
             Self::Old => "old",
         }
-    }
-
-    /// The folder of the arm under `root`.
-    #[must_use]
-    pub fn dir(self, root: &Path) -> PathBuf {
-        root.join(self.name())
     }
 }
 

@@ -29,6 +29,8 @@ pub mod secret_scan;
 pub mod sprite;
 #[cfg(all(feature = "project-sprite", feature = "jobs"))]
 pub mod sprite_jobs;
+#[cfg(feature = "mutants")]
+pub mod sprite_mutants;
 #[cfg(feature = "subthreads")]
 pub mod threads;
 #[cfg(feature = "project-sprite")]
@@ -355,9 +357,14 @@ impl Projects {
     /// The git of the checkout of `project` that this conversation writes.
     fn git(&self, project: &Project) -> Git {
         #[cfg(feature = "subthreads")]
-        if !project.sprite {
+        if !project.sprite || self.owns(project) {
             let (work_tree, meta_dir) = self.place(project);
-            return self.git_at(project, work_tree, meta_dir);
+            let git = self.git_at(project, work_tree, meta_dir);
+            #[cfg(feature = "project-sprite")]
+            if self.owns(project) {
+                return git.of_seat(self.seat());
+            }
+            return git;
         }
         self.shared_git(project)
     }
@@ -894,25 +901,16 @@ fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Clones or fetches `project`, then moves a clean checkout.
-async fn sync(
+/// Fetches the base of `project`, and the branch of `topic` when it exists.
+/// Returns the ref where a sync moves the checkout, and a note when the topic
+/// has no branch yet.
+async fn fetch_target(
     projects: &Projects,
     project: &Project,
+    git: &Git,
     topic: Option<&str>,
-    discard: bool,
-    sprite: bool,
-) -> Result<Value, AgentError> {
-    #[cfg(feature = "subthreads")]
-    let refs = projects.refs(project).await;
-    let git = projects.shared_git(project);
-    std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
-    if !git.exists() {
-        if let Some(parent) = git.meta_dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| refuse(e.to_string()))?;
-        }
-        git.ok(&["init", "-q"], false).await.map_err(refuse)?;
-    }
-    let base = remote_base(&git, project).await?;
+) -> Result<(String, Option<String>), AgentError> {
+    let base = remote_base(git, project).await?;
     let base_spec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
     git.ok(&["fetch", "-q", "--no-tags", &git.url, &base_spec], true)
         .await
@@ -939,9 +937,53 @@ async fn sync(
             }
         }
     }
+    Ok((target, note))
+}
+
+/// Clones or fetches `project`, then moves a clean checkout.
+async fn sync(
+    projects: &Projects,
+    project: &Project,
+    topic: Option<&str>,
+    discard: bool,
+    sprite: bool,
+) -> Result<Value, AgentError> {
+    #[cfg(feature = "subthreads")]
+    let refs = projects.refs(project).await;
+    let git = projects.shared_git(project);
+    std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
+    if !git.exists() {
+        if let Some(parent) = git.meta_dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| refuse(e.to_string()))?;
+        }
+        git.ok(&["init", "-q"], false).await.map_err(refuse)?;
+    }
+    let (target, note) = fetch_target(projects, project, &git, topic).await?;
     #[cfg(feature = "project-sprite")]
     if sprite {
-        let moved = sprite::sync(projects, project, &git, &target, discard).await?;
+        // The send of a thread gives the refs back while it runs. This lock
+        // keeps the git folder until the marks stand: a drop from the main
+        // chat takes it first.
+        #[cfg(feature = "subthreads")]
+        let _writes = if projects.owns(project) {
+            projects.checkout(project).await
+        } else {
+            None
+        };
+        #[cfg(feature = "subthreads")]
+        let git = if projects.owns(project) {
+            let own = projects.git(project);
+            projects
+                .link(project, &own)
+                .map_err(|e| refuse(e.to_string()))?;
+            own
+        } else {
+            git
+        };
+        #[cfg(feature = "subthreads")]
+        let moved = sprite::sync(projects, project, &git, &target, discard, refs).await?;
+        #[cfg(not(feature = "subthreads"))]
+        let moved = sprite::sync(projects, project, &git, &target, discard, None).await?;
         return Ok(moved_to(
             state(projects, project).await?,
             moved.map(|_| target),
@@ -1277,9 +1319,6 @@ async fn push_branch(
             .await
         {
             answer["mutant_gate"] = gate;
-            answer["next"] = json!(
-                "wait for the mutant gate (project_status), then open a draft PR with open_pr"
-            );
         }
     }
     Ok(answer)
@@ -1609,7 +1648,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the draft PR of `topic`, unless the mutant gate holds it.
+/// Opens the draft PR of `topic`, unless the mutant gate found no gain.
 async fn draft_pr(
     projects: &Projects,
     project: &Project,
@@ -1632,11 +1671,13 @@ async fn draft_pr(
     {
         match projects.pr_gate_of(project, &branch, head.trim()).await? {
             gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
-            gate::PrGate::Open(None) => post_pr(projects, project, &branch, title, body).await,
-            gate::PrGate::Open(Some((id, verdict))) => {
-                let body = format!("{body}\n\n{}", redact(projects, &verdict));
+            gate::PrGate::Open { run, says } => {
+                let body = says.map_or_else(
+                    || body.to_owned(),
+                    |says| format!("{body}\n\n{}", redact(projects, &says)),
+                );
                 let opened = post_pr(projects, project, &branch, title, &body).await?;
-                if let Some(url) = opened["url"].as_str() {
+                if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
                     projects.gate_opened(id, url);
                 }
                 Ok(opened)

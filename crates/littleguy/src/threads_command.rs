@@ -59,6 +59,7 @@ impl ThreadsCommand {
             Some(Self::New { name }) => Request::SubthreadOpen {
                 key: client::fresh_message_id(),
                 title: name,
+                project: None,
             },
             Some(Self::Show { thread }) => beside(Some(thread), Request::History),
             Some(Self::Send { thread, note }) => Request::Chat {

@@ -339,30 +339,6 @@ fn the_copies_of_a_directory_of_one_word_are_in_the_current_folder() {
     assert_eq!(index::beside(nested), std::path::Path::new("data"));
 }
 
-/// The clock of the machine can go back, and two moves can be in one
-/// millisecond. The name of the new copy still sorts last, so the newest
-/// copy never goes in place of an old one.
-#[test]
-fn a_new_copy_sorts_after_a_copy_of_a_later_clock() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(DIRECTORY);
-    let old = |ms: &str| {
-        dir.path()
-            .join(format!("{DIRECTORY}.old-index-{ms}"))
-            .join("vector")
-    };
-    for ms in ["8000000000001", "8000000000002"] {
-        std::fs::create_dir_all(old(ms)).unwrap();
-    }
-    std::fs::create_dir_all(vectors(&path)).unwrap();
-    std::fs::write(vectors(&path).join("save"), "new").unwrap();
-    index::set_aside(&path).unwrap();
-    let kept = old("8000000000003").join("save");
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), "new");
-    assert!(!old("8000000000001").exists(), "the oldest copy goes");
-    assert!(old("8000000000002").exists());
-}
-
 #[test]
 fn the_newest_two_copies_of_old_index_files_stay() {
     let dir = tempfile::tempdir().unwrap();
@@ -388,6 +364,23 @@ fn the_newest_two_copies_of_old_index_files_stay() {
     assert_eq!(saves, ["2", "3"]);
     assert_eq!(std::fs::read_to_string(path.join("node")).unwrap(), "kept");
     assert!(other.exists(), "the copy of another memory stays");
+}
+
+/// A prune frees the oldest name. A new copy of the same millisecond must not
+/// take it, or it is the next one to go. A clock that goes back does the same.
+#[test]
+fn a_new_copy_of_old_index_files_is_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let copy = |at: &str| dir.path().join(format!("{DIRECTORY}.old-index-{at}"));
+    for ahead in ["9000000000001", "9000000000002"] {
+        std::fs::create_dir_all(copy(ahead)).unwrap();
+    }
+    std::fs::create_dir_all(vectors(&path)).unwrap();
+    index::set_aside(&path).unwrap();
+    assert!(!copy("9000000000001").exists());
+    assert!(copy("9000000000002").exists());
+    assert!(copy("9000000000003").join("vector").is_dir());
 }
 
 #[test]

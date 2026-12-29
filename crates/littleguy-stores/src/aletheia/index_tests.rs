@@ -328,6 +328,17 @@ async fn an_open_database_keeps_its_index_files() {
     assert_eq!(copies, 0);
 }
 
+/// `lg serve --db lg.db` puts the memory at a path of one word. Its parent
+/// is the empty path, which no read of a folder accepts.
+#[test]
+fn the_copies_of_a_directory_of_one_word_are_in_the_current_folder() {
+    let word = std::path::Path::new("memory.aletheia");
+    assert_eq!(index::beside(word), std::path::Path::new("."));
+    assert!(std::fs::read_dir(index::beside(word)).is_ok());
+    let nested = std::path::Path::new("data/memory.aletheia");
+    assert_eq!(index::beside(nested), std::path::Path::new("data"));
+}
+
 /// The clock of the machine can go back, and two moves can be in one
 /// millisecond. The name of the new copy still sorts last, so the newest
 /// copy never goes in place of an old one.

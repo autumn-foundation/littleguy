@@ -242,20 +242,35 @@ fn serve(
     let mut daemon = Background { child };
     let socket = home.dir.join("data").join("littleguy").join("lg.sock");
     let deadline = Instant::now() + FAILURE_CAP;
+    // The probe runs beside the wait. The daemon binds the socket before it
+    // answers, so a probe can hang, and the cap must still end the run.
+    let mut probe: Option<Background> = None;
     loop {
         if daemon.child.try_wait()?.is_some() {
             let text = message(&std::fs::read_to_string(&out).unwrap_or_default());
             return Ok((Verdict::of_stop(&text), text));
         }
         if socket.exists() {
-            let answer = home
-                .command(root, &lg_word(lg, "pairs"))?
-                .env("HOME", &home.dir)
-                .stdin(Stdio::null())
-                .output()
-                .context("asking the daemon for its pairs")?;
-            if answer.status.success() {
-                return Ok((Verdict::Starts, String::new()));
+            let mut asked = match probe.take() {
+                Some(asked) => asked,
+                None => Background {
+                    child: home
+                        .command(root, &lg_word(lg, "pairs"))?
+                        .env("HOME", &home.dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .context("asking the daemon for its pairs")?,
+                },
+            };
+            match asked.child.try_wait()? {
+                Some(status) if status.success() => {
+                    return Ok((Verdict::Starts, String::new()));
+                }
+                // The next turn asks again.
+                Some(_) => {}
+                None => probe = Some(asked),
             }
         }
         if Instant::now() > deadline {

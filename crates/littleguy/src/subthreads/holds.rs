@@ -8,6 +8,10 @@
 //! tree of a project Sprite is one for all: the first turn that writes it
 //! holds it until that turn ends, and another turn reads who holds it. A
 //! background job there keeps it until the job ends too.
+//!
+//! A thread with a project Sprite of its own shares no work tree. Its
+//! running jobs are on record at its seat, so that no cleanup takes its
+//! checkout before they end.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,6 +21,10 @@ use tokio::sync::OwnedMutexGuard;
 
 /// A lock that one call holds at a time.
 type Turn = Arc<tokio::sync::Mutex<()>>;
+
+/// A work tree: a project, and the seat that has a Sprite of its own there.
+/// `None` is the shared work tree.
+type Tree = (String, Option<u64>);
 
 /// The conversation that holds a project, and what for.
 #[derive(Debug)]
@@ -31,7 +39,7 @@ struct Holder {
 /// Who holds each project.
 #[derive(Debug, Default)]
 pub struct Holds {
-    by: Mutex<BTreeMap<String, Holder>>,
+    by: Mutex<BTreeMap<Tree, Holder>>,
     /// The turns of the short writes: the refs of a project, or its
     /// checkout at a seat.
     turns: Mutex<BTreeMap<(String, Option<u64>), Turn>>,
@@ -45,11 +53,12 @@ impl Holds {
     ///
     /// Returns the seat that holds it.
     pub fn take(&self, project: &str, seat: u64) -> Result<(), u64> {
+        let tree = (project.to_owned(), None);
         let mut by = self.by.lock().unwrap_or_else(PoisonError::into_inner);
-        let holder = by.get(project).map(|holder| holder.seat);
+        let holder = by.get(&tree).map(|holder| holder.seat);
         let taken = takes(holder, seat);
         if taken {
-            by.entry(project.to_owned())
+            by.entry(tree)
                 .or_insert(Holder {
                     seat,
                     turn: true,
@@ -70,10 +79,31 @@ impl Holds {
     /// hold it here.
     #[cfg(all(feature = "project-sprite", feature = "jobs"))]
     pub fn job(self: &Arc<Self>, project: &str, seat: u64) -> JobHold {
+        self.job_in((project.to_owned(), None), seat)
+    }
+
+    /// Records a job of `seat` on its own Sprite of `project`, until the
+    /// answer drops. It keeps no other seat out.
+    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    pub fn own_job(self: &Arc<Self>, project: &str, seat: u64) -> JobHold {
+        self.job_in((project.to_owned(), Some(seat)), seat)
+    }
+
+    /// Whether a job of `seat` runs on its own Sprite of `project`.
+    pub fn runs_own_job(&self, project: &str, seat: u64) -> bool {
         self.by
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(project.to_owned())
+            .contains_key(&(project.to_owned(), Some(seat)))
+    }
+
+    /// Keeps `tree` for a job of `seat`, until the answer drops.
+    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    fn job_in(self: &Arc<Self>, tree: Tree, seat: u64) -> JobHold {
+        self.by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(tree.clone())
             .or_insert(Holder {
                 seat,
                 turn: false,
@@ -82,7 +112,7 @@ impl Holds {
             .jobs += 1;
         JobHold {
             holds: Arc::clone(self),
-            project: project.to_owned(),
+            tree,
         }
     }
 
@@ -128,17 +158,17 @@ impl Holds {
 #[derive(Debug)]
 pub struct JobHold {
     holds: Arc<Holds>,
-    project: String,
+    tree: Tree,
 }
 
 #[cfg(all(feature = "project-sprite", feature = "jobs"))]
 impl Drop for JobHold {
     fn drop(&mut self) {
         let mut by = self.holds.by.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(holder) = by.get_mut(&self.project) {
+        if let Some(holder) = by.get_mut(&self.tree) {
             holder.jobs = holder.jobs.saturating_sub(1);
             if holder.jobs == 0 && !holder.turn {
-                by.remove(&self.project);
+                by.remove(&self.tree);
             }
         }
     }
@@ -180,6 +210,20 @@ mod tests {
         assert_eq!(holds.take("docs", MAIN_SEAT), Err(3));
         holds.release(3);
         holds.take("docs", MAIN_SEAT).unwrap();
+    }
+
+    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[test]
+    fn a_job_on_its_own_sprite_is_on_record_and_keeps_nobody_out() {
+        let holds = Arc::new(Holds::default());
+        let job = holds.own_job("docs", 3);
+        holds.release(3);
+        assert!(holds.runs_own_job("docs", 3));
+        assert!(!holds.runs_own_job("docs", 4));
+        holds.take("docs", MAIN_SEAT).unwrap();
+        drop(job);
+        assert!(!holds.runs_own_job("docs", 3));
+        assert_eq!(holds.take("docs", 3), Err(MAIN_SEAT));
     }
 
     #[tokio::test]

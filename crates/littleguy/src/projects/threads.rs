@@ -159,7 +159,7 @@ async fn forget_marks(git: &Git, seat: u64) {
 }
 
 /// Whether the project Sprite of the thread at `seat` holds nothing to lose.
-/// `git` is the git of that thread.
+/// `git` is the git of that thread, and `working` says that a job of it runs.
 #[cfg(feature = "project-sprite")]
 async fn sprite_spent(
     config: &ProjectsConfig,
@@ -167,11 +167,12 @@ async fn sprite_spent(
     project: &str,
     seat: u64,
     git: &Git,
+    working: bool,
 ) -> bool {
     match super::zerg::Zerg::new(&config.git_url, token.to_owned()) {
         Ok(zerg) => {
             let git = git.clone().of_seat(seat);
-            super::sprite::spent(&zerg.on_own(project, seat), project, &git).await
+            super::sprite::spent(&zerg.on_own(project, seat), project, &git, working).await
         }
         Err(error) => {
             tracing::warn!(%error, "the client of zerg did not start");
@@ -186,7 +187,7 @@ async fn sprite_spent(
     clippy::unused_async,
     reason = "the build with project Sprites asks zerg"
 )]
-async fn sprite_spent(_: &ProjectsConfig, _: &str, _: &str, _: u64, _: &Git) -> bool {
+async fn sprite_spent(_: &ProjectsConfig, _: &str, _: &str, _: u64, _: &Git, _: bool) -> bool {
     false
 }
 
@@ -210,13 +211,14 @@ pub async fn tidy(
         }
         let _refs = holds.refs(&project).await;
         let _writes = holds.checkout(&project, id.seat()).await;
+        let working = holds.runs_own_job(&project, id.seat());
         let (mut work_tree, meta_dir) = place(dir, &project, id.seat());
         let own = sprite_place(dir, &project, id.seat());
         let on_sprite = own.is_dir();
         if on_sprite {
             work_tree = own;
         }
-        let safe = if empty_unsynced(&work_tree, &meta_dir) {
+        let safe = if !working && empty_unsynced(&work_tree, &meta_dir) {
             true
         } else if let Some((config, token)) = remote
             && let Some(configured) = config.project(&project)
@@ -232,7 +234,7 @@ pub async fn tidy(
                 "littleguy",
             );
             if on_sprite {
-                sprite_spent(config, token, &project, id.seat(), &git).await
+                sprite_spent(config, token, &project, id.seat(), &git, working).await
             } else {
                 spent(&git).await
             }
@@ -421,7 +423,8 @@ impl Projects {
     }
 
     /// Keeps the work tree of the project Sprite of `project` for a job of
-    /// this conversation, until the answer drops.
+    /// this conversation, until the answer drops. On a Sprite of its own,
+    /// the job keeps nobody out, and only its checkout stays.
     #[cfg(all(feature = "project-sprite", feature = "jobs"))]
     pub(super) fn hold_for_job(
         &self,
@@ -429,8 +432,13 @@ impl Projects {
     ) -> Option<crate::subthreads::holds::JobHold> {
         self.conversation
             .as_ref()
-            .filter(|_| !self.owns(project))
-            .map(|Conversation { seat, holds, .. }| holds.job(&project.name, *seat))
+            .map(|Conversation { seat, holds, .. }| {
+                if self.owns(project) {
+                    holds.own_job(&project.name, *seat)
+                } else {
+                    holds.job(&project.name, *seat)
+                }
+            })
     }
 
     /// Waits for the refs of `project`, which the conversations share. Two
@@ -506,11 +514,16 @@ impl Projects {
         }
         let dir = self.dir.get();
         let mut busy = Vec::new();
+        let mut working = Vec::new();
         let mut done = Vec::new();
         for seat in linked(&dir, &project.name) {
             if let Some(Conversation { holds, .. }) = &self.conversation {
                 writes.push(holds.checkout(&project.name, seat).await);
             }
+            let works = self
+                .conversation
+                .as_ref()
+                .is_some_and(|own| own.holds.runs_own_job(&project.name, seat));
             let (mut work_tree, meta_dir) = place(&dir, &project.name, seat);
             let own = sprite_place(&dir, &project.name, seat);
             let on_sprite = own.is_dir();
@@ -519,15 +532,25 @@ impl Projects {
             }
             let git = self.git_at(project, work_tree, meta_dir);
             let spent = if on_sprite {
-                sprite_spent(&self.config, &self.token, &project.name, seat, &git).await
+                sprite_spent(&self.config, &self.token, &project.name, seat, &git, works).await
             } else {
                 spent(&git).await
             };
             if spent {
                 done.push((seat, git));
+            } else if works {
+                working.push(format!("#{seat}"));
             } else {
                 busy.push(format!("#{seat}"));
             }
+        }
+        if !working.is_empty() {
+            return Err(refuse(format!(
+                "the checkout of {} stays: a job of the side threads {} still runs on their own \
+                 project Sprites. Try again when it ends",
+                project.name,
+                working.join(", ")
+            )));
         }
         if !busy.is_empty() {
             return Err(refuse(format!(

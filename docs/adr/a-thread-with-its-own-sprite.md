@@ -49,7 +49,9 @@ lock, because the marks belong to the thread alone.
 
 **A thread that ends keeps its git records until its Sprite is gone.** The
 tidy asks zerg. A 404, or a Sprite with no change, removes the records. Any
-other answer keeps them, so unpushed work is never forgotten. lg never asks
+other answer keeps them, so unpushed work is never forgotten. A job that runs
+there can still write a change, so while it runs only the 404 removes them.
+`project_drop` of the main chat follows the same rule. lg never asks
 zerg to destroy a Sprite.
 
 **The end of a job wakes the thread that started it.** This holds for each

@@ -147,14 +147,16 @@ async fn point_refs(git: &Git, refs: &[(&str, &str)]) -> Result<(), String> {
 
 /// Whether the project Sprite of a side thread holds nothing to lose: zerg
 /// has none, or its work tree has no change. `git` is the git of the thread.
+/// A job that is `working` there can still write one, so then only a Sprite
+/// that is gone counts.
 #[cfg(feature = "subthreads")]
-pub async fn spent(zerg: &Zerg, project: &str, git: &Git) -> bool {
+pub async fn spent(zerg: &Zerg, project: &str, git: &Git, working: bool) -> bool {
     // With no synced commit, the thread wrote nothing there.
     let Some(base) = synced(git).await else {
-        return true;
+        return !working;
     };
     match zerg.changes(project, &base).await {
-        Ok(changes) => changes.files.is_empty() && !changes.cut,
+        Ok(changes) => !working && changes.files.is_empty() && !changes.cut,
         Err(error) => error.status() == Some(404),
     }
 }

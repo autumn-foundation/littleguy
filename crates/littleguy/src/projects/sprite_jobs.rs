@@ -368,6 +368,9 @@ pub(super) async fn start_at(
         )));
     }
     projects.zerg()?;
+    // A cleanup of this checkout ends first, or it sees the job.
+    #[cfg(feature = "subthreads")]
+    let checkout = projects.checkout(&project).await;
     let remote = Remote {
         #[cfg(feature = "subthreads")]
         _work_tree: projects.hold_for_job(&project),
@@ -377,6 +380,8 @@ pub(super) async fn start_at(
         key: RunKey::new(run_key(ctx)),
         pace,
     };
+    #[cfg(feature = "subthreads")]
+    drop(checkout);
     let entry = remote.entry(&job.runtime, waker);
     let (registry, call) = (Arc::clone(jobs), CallKey::new(call_key(ctx)));
     let (told, started) = oneshot::channel();

@@ -1332,6 +1332,7 @@ async fn an_unwatched_write_needs_the_switch_of_its_project() {
 
 #[cfg(feature = "subthreads")]
 mod own_sprite {
+    use autumn_harvest_agent::AgentError;
     use littleguy_core::SubthreadId;
     use littleguy_core::subthread::MAIN_SEAT;
 
@@ -1340,9 +1341,9 @@ mod own_sprite {
     use crate::subthreads::holds::Holds;
 
     /// The project tools of one conversation, and the Sprite that it reaches.
-    struct Chat {
-        projects: Arc<Projects>,
-        fake: Fake,
+    pub(super) struct Chat {
+        pub(super) projects: Arc<Projects>,
+        pub(super) fake: Fake,
     }
 
     impl Chat {
@@ -1364,11 +1365,15 @@ mod own_sprite {
             }
         }
 
-        async fn ok(&self, name: &str, mut input: Value) -> Value {
+        pub(super) async fn call(&self, name: &str, mut input: Value) -> Result<Value, AgentError> {
             input["project"] = json!("app");
             let tools = super::super::super::tools(&self.projects);
             let tool = tools.iter().find(|tool| tool.name() == name).unwrap();
-            tool.execute(input, &ctx_of("r", "c"))
+            tool.execute(input, &ctx_of("r", "c")).await
+        }
+
+        pub(super) async fn ok(&self, name: &str, input: Value) -> Value {
+            self.call(name, input)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e}"))
         }
@@ -1379,7 +1384,7 @@ mod own_sprite {
         }
     }
 
-    async fn chats() -> (Rig, Arc<Holds>, Chat, Chat, Chat) {
+    pub(super) async fn chats() -> (Rig, Arc<Holds>, Chat, Chat, Chat) {
         let (rig, _) = sprite_rig(false).await;
         let holds = Arc::new(Holds::default());
         let main = Chat::at(&rig, &holds, MAIN_SEAT).await;
@@ -1588,6 +1593,49 @@ mod jobs {
             .unwrap();
         holds.take("app", 0).unwrap();
         end(&jobs, &id).await;
+    }
+
+    /// The job can write a change after the drop looks, and a change with no
+    /// checkout never reaches a branch.
+    #[cfg(feature = "subthreads")]
+    #[tokio::test]
+    async fn no_cleanup_takes_the_checkout_of_a_thread_whose_job_runs() {
+        use super::own_sprite::chats;
+        use crate::projects::threads;
+
+        let (rig, holds, main, third, _fourth) = chats().await;
+        for chat in [&main, &third] {
+            chat.ok("project_sync", json!({})).await;
+        }
+        let jobs = registry();
+        let job = cargo_test(&json!({}));
+        let ctx = ctx_of("r1", "c1");
+        let id = start_at(&jobs, &third.projects, job, &ctx, (PACE, None))
+            .await
+            .unwrap();
+        holds.release(3);
+        let folder = rig.dir.join(".sprite/app_3");
+        let mut config = rig.projects.config.clone();
+        config.git_url = format!("{}/git", third.fake.base);
+        let three = littleguy_core::SubthreadId::new(3).unwrap();
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(folder.is_dir(), "an archive takes no checkout of a job");
+        let refused = main.call("project_drop", json!({})).await.unwrap_err();
+        assert!(refused.to_string().contains("a job of"), "{refused}");
+        assert!(folder.is_dir());
+        third.fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
+        end(&jobs, &id).await;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(!folder.exists(), "the job is over and wrote nothing");
+        // A Sprite that is gone has nothing to lose, also with a job on record.
+        third.ok("project_sync", json!({})).await;
+        let _job = holds.own_job("app", 3);
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(folder.is_dir());
+        third.fake.state.lock().unwrap().gone = true;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(!folder.exists());
     }
 
     #[tokio::test]

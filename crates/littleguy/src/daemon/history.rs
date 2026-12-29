@@ -175,6 +175,7 @@ pub(super) fn owner_text(text: &str) -> Option<String> {
 #[cfg(any(feature = "coach", feature = "session-cases"))]
 pub(super) struct OwnerTurn {
     /// The place of its op.
+    #[cfg(feature = "session-cases")]
     pub(super) seq: i64,
     /// When it came, in Unix milliseconds.
     #[cfg(feature = "coach")]
@@ -201,6 +202,7 @@ pub(super) fn owner_turns(
         .into_iter()
         .rev()
         .map(|turn| OwnerTurn {
+            #[cfg(feature = "session-cases")]
             seq: turn.seq,
             #[cfg(feature = "coach")]
             at_ms: turn.at_ms,

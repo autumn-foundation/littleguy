@@ -2413,6 +2413,59 @@ async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
     assert!(approvals.is_empty(), "nothing waits: {approvals:?}");
 }
 
+/// The code on the host gets no variable that the config names for a
+/// secret. The key of the context gate is one, and its name can end in
+/// anything. The test reads a variable that cargo always sets.
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_code_on_the_host_gets_no_key_of_the_context_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let mut config = sandbox_config(None, 3600);
+    config.gate = Config::parse(
+        "owner = \"mark\"\n[gate]\nkey_env = \"CARGO_MANIFEST_DIR\"\nkinds = [\"recall\"]\n",
+    )
+    .unwrap()
+    .gate;
+    config.sandbox = Some(SandboxConfig {
+        backend: BackendKind::Host {
+            work_dir: Some(work.path().to_path_buf()),
+        },
+        network: true,
+        approve: littleguy_core::SandboxApprove::Dangerous,
+        files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
+        env: littleguy_core::RunEnv::default(),
+    });
+    // As `lg serve` builds it.
+    let runtime = crate::sandbox::runtime(
+        config.sandbox.as_ref().unwrap(),
+        &config.secret_vars(),
+        &crate::sandbox::ToolchainWatch::default(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    let seen = daemon
+        .handle_request(
+            UID,
+            request("g-1", "run echo ${CARGO_MANIFEST_DIR-withheld}"),
+        )
+        .await;
+    assert_eq!(reply_text(&seen), "ran: withheld");
+}
+
 /// A camel file route brings outside text: the body of a file that
 /// someone dropped in a watched folder (ADR 0054 says camel text comes
 /// from outside). ADR 0033 lets code run unasked only while the

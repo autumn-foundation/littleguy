@@ -1638,6 +1638,17 @@ mod own_sprite {
         let folder = rig.dir.join(".sprite/app_3");
         tidy().await;
         assert!(folder.is_dir(), "the Sprite holds a change");
+        // lg does not know the commit of a checkpoint that it did not make.
+        let made = third.ok("project_checkpoint", json!({})).await["checkpoint"].clone();
+        for refs in ["checkpoints", "checkpoint-heads"] {
+            let made = format!("refs/lg/seat/3/{refs}/{}", made.as_str().unwrap());
+            sh_git(&rig.dir.join(".git/app"), &["update-ref", "-d", &made]);
+        }
+        let back = json!({"checkpoint": made});
+        third.ok("project_restore", back).await;
+        assert_eq!(mark(&rig, "refs/lg/seat/3/box"), "");
+        tidy().await;
+        assert!(folder.is_dir(), "the Sprite holds files of an unknown base");
         third.fake.state.lock().unwrap().gone = true;
         tidy().await;
         assert!(!folder.exists());

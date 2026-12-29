@@ -43,6 +43,11 @@ use crate::patches::edit::{self, Change, Edit};
 /// ([`Git::mark`]).
 pub const SYNCED: &str = "box";
 
+/// The last [`SYNCED`] before a restore of a checkpoint that `lg` did not
+/// make. While it has no [`SYNCED`], the work tree holds files that `lg` does
+/// not know.
+const LOST: &str = "lost-box";
+
 /// The ref that a sync bundle holds (the wire contract of zerg).
 const SYNC_REF: &str = "refs/lg/sync";
 
@@ -151,12 +156,18 @@ async fn point_refs(git: &Git, refs: &[(&str, &str)]) -> Result<(), String> {
 /// that is gone counts.
 #[cfg(feature = "subthreads")]
 pub async fn spent(zerg: &Zerg, project: &str, git: &Git, working: bool) -> bool {
-    // With no synced commit, the thread wrote nothing there.
-    let Some(base) = synced(git).await else {
+    let synced = synced(git).await;
+    let known = synced.is_some();
+    let base = match synced {
+        Some(base) => Some(base),
+        None => commit_at(git, &git.mark(LOST)).await,
+    };
+    // With neither mark, the thread wrote nothing there.
+    let Some(base) = base else {
         return !working;
     };
     match zerg.changes(project, &base).await {
-        Ok(changes) => !working && changes.files.is_empty() && !changes.cut,
+        Ok(changes) => known && !working && changes.files.is_empty() && !changes.cut,
         Err(error) => error.status() == Some(404),
     }
 }
@@ -665,6 +676,11 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 } else {
                     // lg does not know which commit the checkpoint holds,
                     // so no tree builds until a sync.
+                    if let Some(base) = synced(&git).await {
+                        point_refs(&git, &[(&git.mark(LOST), &base)])
+                            .await
+                            .map_err(refuse)?;
+                    }
                     git.ok(&["update-ref", "-d", &git.mark(SYNCED)], false).await.ok();
                     String::from(
                         "lg did not make this checkpoint, so it does not know its commit. Call \

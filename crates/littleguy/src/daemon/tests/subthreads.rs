@@ -1249,7 +1249,16 @@ async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
     run(&["init", "-q"]);
     run(&["commit", "-q", "--allow-empty", "-m", "seed"]);
     run(&["update-ref", "refs/lg/pushed/1/fix/+", "HEAD"]);
-    let daemon = open_main(dir.path(), &config, &Arc::default());
+    let model: Arc<dyn AgentModel> = Arc::new(Gated::default());
+    let token =
+        |name: &str| (name == "ZERG_MCP_TOKEN").then(|| String::from("zmcp.mark.0123456789abcdef"));
+    let extras = Extras {
+        hosts_threads: true,
+        keys: Arc::new(crate::house_keys::HouseKeys::env_only(Arc::new(token))),
+        ..Extras::default()
+    };
+    let db = dir.path().join("lg.db");
+    let daemon = Daemon::open_with(&db, &config, model, UID, false, extras).unwrap();
     daemon.kit.projects_dir.set(projects);
     let stores = stores_of(dir.path());
     serving(dir.path(), daemon, |handle| async move {
@@ -1275,6 +1284,9 @@ async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
         assert_eq!(stores.wake_by_key("fleet:w-11").unwrap(), None);
         failed("lg/mark/other").await.unwrap().unwrap();
         assert!(stores.wake_by_key("fleet:w-13").unwrap().is_some());
+        // The same topic of another agent is not the branch of this thread.
+        failed("lg/other/fix").await.unwrap().unwrap();
+        assert!(stores.wake_by_key("fleet:w-12").unwrap().is_some());
         // An archived thread runs nothing, so the main chat hears of it.
         ask(&handle, Request::SubthreadArchive { thread: one }).await;
         let check = FailedCheck {

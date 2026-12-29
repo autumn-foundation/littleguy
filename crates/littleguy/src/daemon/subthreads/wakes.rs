@@ -116,9 +116,17 @@ impl Threads {
         let Some(config) = seed.view.config.projects.as_ref() else {
             return Ok(false);
         };
+        let agent = (seed.extras)()
+            .keys
+            .get(&config.git_token_env)
+            .and_then(|token| crate::projects::agent_of_token(&token));
+        let Some(agent) = agent else {
+            return Ok(false);
+        };
         let dir = seed.folders.checkouts.get();
         let pushed =
-            crate::projects::threads::pushed_last(&dir, config, &check.repo, &check.branch).await;
+            crate::projects::threads::pushed_last(&dir, config, &agent, &check.repo, &check.branch)
+                .await;
         let Some(pushed) = pushed else {
             return Ok(false);
         };

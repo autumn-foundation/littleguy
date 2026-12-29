@@ -284,13 +284,20 @@ pub struct Pushed {
 /// The side thread that pushed `branch` of the repository `repo` last. The
 /// git folders under `dir` hold the record. `None` when the main chat did, or
 /// nobody here.
+///
+/// The record keeps the topic only. So a branch in the namespace of another
+/// agent than `agent` has no thread here.
 pub async fn pushed_last(
     dir: &Path,
     config: &ProjectsConfig,
+    agent: &str,
     repo: &str,
     branch: &str,
 ) -> Option<Pushed> {
-    let (_, topic) = branch.strip_prefix("lg/")?.split_once('/')?;
+    let (owner, topic) = branch.strip_prefix("lg/")?.split_once('/')?;
+    if owner != agent {
+        return None;
+    }
     for project in config.projects.iter().filter(|p| p.repo == repo) {
         let (work_tree, meta_dir) = place(dir, &project.name, MAIN_SEAT);
         if !meta_dir.is_dir() {

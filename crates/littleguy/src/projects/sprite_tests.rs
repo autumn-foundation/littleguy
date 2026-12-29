@@ -1532,18 +1532,24 @@ mod own_sprite {
         }
         assert!(!branch_files(&rig, "lg/mark/four").contains("third.rs"));
         // The push of a thread is on record for its CI.
-        let pushed =
-            threads::pushed_last(&rig.dir, &rig.projects.config, "acme/app", "lg/mark/three");
+        let pushed = threads::pushed_last(
+            &rig.dir,
+            &rig.projects.config,
+            "mark",
+            "acme/app",
+            "lg/mark/three",
+        );
         let pushed = pushed.await.unwrap();
         assert_eq!((pushed.thread.get(), pushed.topic.as_str()), (3, "three"));
         for (repo, branch) in [
             ("acme/app", "lg/mark/none"),
+            ("acme/app", "lg/other/three"),
             ("acme/other", "lg/mark/three"),
             ("acme/app", "main"),
         ] {
             let config = &rig.projects.config;
             assert_eq!(
-                threads::pushed_last(&rig.dir, config, repo, branch).await,
+                threads::pushed_last(&rig.dir, config, "mark", repo, branch).await,
                 None
             );
         }

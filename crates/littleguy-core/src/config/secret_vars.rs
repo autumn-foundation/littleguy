@@ -3,9 +3,10 @@
 //! Code that runs as `lg`, such as the `host` backend of `run_code`, must
 //! not get them. The config can name any variable for a secret, so a list
 //! of fixed names and ends misses some. This list holds each name that
-//! the config itself names.
+//! the config itself names. The scan of a patch and of a branch reads it
+//! too, so no such value reaches a repository.
 
-use super::{Config, McpTransport, Replica};
+use super::{Config, GateBackend, McpTransport, Replica};
 
 impl Config {
     /// Each environment variable that the config reads as a secret or
@@ -14,7 +15,8 @@ impl Config {
     /// `[durability]`, the key of `[memory.embeddings]`, the `env` list of
     /// each stdio MCP server and the `bearer_env` of each HTTP one, the
     /// token of the remote San Mateo and the client secret of each
-    /// integration, the token of the git proxy, and the bearer of `[telemetry]`.
+    /// integration, the token of the git proxy, the bearer of `[telemetry]`,
+    /// and the key of `[gate]`.
     #[must_use]
     pub fn secret_vars(&self) -> Vec<String> {
         let mut names: Vec<&str> = Vec::new();
@@ -56,6 +58,10 @@ impl Config {
         }
         if let Some(telemetry) = &self.telemetry {
             names.extend(telemetry.bearer_env.as_deref());
+        }
+        if let Some(GateBackend::Jev { key_env, .. }) = self.gate.as_ref().map(|gate| &gate.backend)
+        {
+            names.push(key_env);
         }
         let mut vars: Vec<String> = Vec::with_capacity(names.len());
         for name in names {
@@ -105,7 +111,8 @@ mod tests {
              host = \"lg-m\"\ntoken_env = \"FLEET_T\"\n\
              [memory.embeddings]\nurl = \"https://e.example/v1\"\nmodel = \"m\"\n\
              dimensions = 8\nkey_env = \"EMBED_K\"\n\
-             [telemetry]\nendpoint = \"https://otel.example\"\nbearer_env = \"OTEL_B\"\n",
+             [telemetry]\nendpoint = \"https://otel.example\"\nbearer_env = \"OTEL_B\"\n\
+             [gate]\nkey_env = \"GATE_K\"\n",
         );
         assert_eq!(
             names,
@@ -117,7 +124,8 @@ mod tests {
                 "S3_SEC",
                 "FLEET_T",
                 "EMBED_K",
-                "OTEL_B"
+                "OTEL_B",
+                "GATE_K"
             ]
         );
         let names = vars(

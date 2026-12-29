@@ -354,6 +354,87 @@ token_env = "LG_TEST_HOOK_TOKEN"
     assert_eq!(keys.get("PATH"), None, "PATH is not a house key");
 }
 
+/// `lg keys import` seals fewer names than the config has secrets: the
+/// bucket keys and the bearer of the collector come from the environment
+/// only. No name is only on the import list, because the scan of a patch
+/// and the host backend read the whole list.
+#[test]
+fn each_name_of_an_import_is_on_the_whole_list_of_secrets() {
+    let config = littleguy_core::Config::parse(
+        r#"
+owner = "mark"
+
+[hooks]
+token_env = "HOOK"
+owner_token_env = "HOOK_OWNER"
+
+[chat_relay]
+url = "https://zerg.example/chat/v1"
+bearer_env = "RELAY"
+
+[durability.replica.s3]
+bucket = "b"
+access_key_id_env = "BUCKET_ID"
+secret_access_key_env = "BUCKET_SECRET"
+
+[durability.ownership]
+url = "https://zerg.example/fleet/ownership"
+host = "lg-m"
+token_env = "FLEET"
+
+[memory.embeddings]
+url = "https://e.example/v1"
+model = "m"
+dimensions = 8
+key_env = "EMBED"
+
+[telemetry]
+endpoint = "https://otel.example"
+bearer_env = "COLLECTOR"
+
+[gate]
+key_env = "GATE"
+
+[san_mateo]
+remote = { url = "https://zerg.example", token_env = "GRANT" }
+
+[[san_mateo.integration]]
+key = "gh"
+provider = "github"
+
+[projects]
+git_url = "https://zerg.example/git"
+git_token_env = "GIT"
+
+[[projects.project]]
+name = "app"
+integration = "gh"
+repo = "a/b"
+
+[[mcp.server]]
+id = "db"
+command = "db-mcp"
+env = ["MCP_ENV"]
+
+[[mcp.server]]
+id = "zerg"
+url = "https://zerg.example/mcp"
+bearer_env = "MCP_BEARER"
+"#,
+    )
+    .unwrap();
+    let mut whole = config.secret_vars();
+    whole.sort();
+    let sealed = config_names(&config);
+    let env_only: Vec<&str> = whole
+        .iter()
+        .filter(|name| !sealed.contains(name))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(env_only, ["BUCKET_ID", "BUCKET_SECRET", "COLLECTOR"]);
+    assert_eq!(sealed.len() + env_only.len(), whole.len(), "{sealed:?}");
+}
+
 #[test]
 fn import_seals_the_token_of_a_chatgpt_plan_relay() {
     let (_dir, db) = db();

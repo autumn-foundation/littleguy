@@ -674,14 +674,19 @@ pub(super) fn run_key(ctx: &ToolContext) -> String {
     }
 }
 
-/// The wall clock of a run in seconds: `timeout_secs`, or the wall clock
-/// of the engine limits rounded up, or the default.
-fn timeout_of(input: &Value) -> Result<u64, AgentError> {
-    let secs = littleguy_core::tool_args::whole_u64(&input["timeout_secs"]).or_else(|| {
+/// The wall clock that a run asks for, in seconds: `timeout_secs`, or the
+/// wall clock of the engine limits rounded up.
+pub(super) fn asked_secs(input: &Value) -> Option<u64> {
+    littleguy_core::tool_args::whole_u64(&input["timeout_secs"]).or_else(|| {
         littleguy_core::tool_args::whole_u64(&input["limits"]["wall_clock_ms"])
             .map(|ms| ms.div_ceil(1_000))
-    });
-    match secs {
+    })
+}
+
+/// The wall clock of a run in seconds: the one that it asks for, or the
+/// default.
+fn timeout_of(input: &Value) -> Result<u64, AgentError> {
+    match asked_secs(input) {
         None => Ok(DEFAULT_TIMEOUT_SECS),
         Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Ok(secs),
         Some(_) => Err(refuse(format!(
@@ -798,6 +803,9 @@ async fn run(
 pub struct SpriteCode {
     inner: Option<Arc<dyn Tool>>,
     projects: Arc<Projects>,
+    /// Where a long run goes.
+    #[cfg(feature = "jobs")]
+    background: Option<super::sprite_jobs::Background>,
     description: String,
 }
 
@@ -841,8 +849,42 @@ impl SpriteCode {
         Self {
             inner,
             projects,
+            #[cfg(feature = "jobs")]
+            background: None,
             description,
         }
+    }
+
+    /// The tool that runs `cargo` and each long run as a job of
+    /// `background`.
+    #[cfg(feature = "jobs")]
+    #[must_use]
+    pub fn with_jobs(mut self, background: Option<super::sprite_jobs::Background>) -> Self {
+        if background.is_some() {
+            let _ = std::fmt::Write::write_fmt(
+                &mut self.description,
+                format_args!(
+                    " With `project`, a cargo build, test or lint, and a run with a \
+                     `timeout_secs` of more than {MAX_TIMEOUT_SECS}, becomes a background job: {} \
+                     seconds at most, an hour by default. When it does not end within seconds, \
+                     the answer is its job id, and job_status shows its output.",
+                    super::sprite_jobs::MAX_SECS
+                ),
+            );
+        }
+        self.background = background;
+        self
+    }
+
+    /// The longest `timeout_secs` of a run on a project Sprite.
+    const fn most_secs(&self) -> u64 {
+        #[cfg(feature = "jobs")]
+        if self.background.is_some() {
+            return super::sprite_jobs::MAX_SECS;
+        }
+        #[cfg(not(feature = "jobs"))]
+        let _ = self;
+        MAX_TIMEOUT_SECS
     }
 
     /// Wraps the tool in an `Arc` for a harness.
@@ -882,7 +924,7 @@ impl Tool for SpriteCode {
             );
             properties.insert(
                 String::from("timeout_secs"),
-                json!({"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS,
+                json!({"type": "integer", "minimum": 1, "maximum": self.most_secs(),
                        "description": "The wall clock of a run on a project Sprite."}),
             );
         }
@@ -905,6 +947,12 @@ impl Tool for SpriteCode {
                 return inner.execute(input, ctx).await;
             };
             let project = self.projects.project(name)?;
+            #[cfg(feature = "jobs")]
+            if let Some(background) = &self.background
+                && super::sprite_jobs::takes(&input, MAX_TIMEOUT_SECS)
+            {
+                return super::sprite_jobs::run_code(background, &self.projects, &input, ctx).await;
+            }
             self.projects.sprite_route(project, ctx, true)?;
             run(&self.projects, project, &input, ctx).await
         })

@@ -711,6 +711,7 @@ impl Kit {
             if let Some(jobs) = self.jobs_of(config, waker) {
                 let places = crate::jobs::Places {
                     sandbox: config.jobs.is_some(),
+                    alerts: self.job_alerts(config),
                     #[cfg(feature = "project-sprite")]
                     projects: self.sprite_projects.clone(),
                 };
@@ -1017,6 +1018,13 @@ impl Kit {
         })))
     }
 
+    /// Whether the end of a job wakes this conversation. A wake goes to the
+    /// main chat, so a side thread gets none.
+    #[cfg(feature = "jobs")]
+    const fn job_alerts(&self, config: &Config) -> bool {
+        cfg!(feature = "followups") && config.tools.plans && !self.is_seated()
+    }
+
     /// Whether a project has a project Sprite, where a job runs with no
     /// `[jobs]` section.
     #[cfg(feature = "jobs")]
@@ -1052,12 +1060,14 @@ impl Kit {
                 return None;
             }
         }
-        if let Some(jobs) = &self.jobs {
+        if let Some(jobs) = self.jobs.clone() {
             // The registry belongs to the main chat, so its waker stays.
             if !self.is_seated() {
                 jobs.set_waker(waker);
+                #[cfg(feature = "project-sprite")]
+                self.resume_jobs(&jobs);
             }
-            return Some(Arc::clone(jobs));
+            return Some(jobs);
         }
         let running = config
             .jobs
@@ -1068,8 +1078,35 @@ impl Kit {
             waker,
             true,
         ));
+        #[cfg(feature = "project-sprite")]
+        self.resume_jobs(&jobs);
         self.jobs = Some(Arc::clone(&jobs));
         Some(jobs)
+    }
+
+    /// Keeps the jobs on project Sprites in the store, and follows the ones
+    /// that an older daemon left there. This needs no `[tools] plans`: only
+    /// the wake at the end of a job does.
+    #[cfg(all(feature = "jobs", feature = "project-sprite"))]
+    fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
+        if self.sprite_projects.is_none() {
+            return;
+        }
+        if !jobs.is_kept() {
+            match self.stores() {
+                Ok(stores) => jobs.keep_in(stores),
+                Err(error) => {
+                    tracing::warn!(%error, "a restart will lose the running jobs");
+                    return;
+                }
+            }
+        }
+        // A command that opens the daemon with no async runtime runs no job.
+        if let Some(projects) = &self.sprite_projects
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            crate::projects::sprite_jobs::resume(jobs, projects);
+        }
     }
 
     /// The saved scripts of `config`, when it has a `[scripts]` section and
@@ -1197,6 +1234,14 @@ impl Kit {
             preapproved: Arc::clone(self.untrusted.preapproved()),
             #[cfg(feature = "project-sprite")]
             projects: self.sprite_projects.clone(),
+            #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+            background: self
+                .jobs
+                .clone()
+                .map(|jobs| crate::projects::sprite_jobs::Background {
+                    jobs,
+                    alerts: self.job_alerts(config),
+                }),
             live: Arc::clone(&self.live),
         }
     }

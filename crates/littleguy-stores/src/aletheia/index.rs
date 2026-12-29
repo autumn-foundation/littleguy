@@ -9,6 +9,7 @@
 //! open, and this module fills the index only when it does not hold each
 //! vector.
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -133,17 +134,16 @@ fn move_aside(dir: &Path) -> io::Result<()> {
     let from = [files(dir), dir.join(HISTORY_FILE)];
     let mut prefix = dir.file_name().unwrap_or_default().to_os_string();
     prefix.push(OLD_INDEX);
-    // Two copies of one millisecond get two names.
-    let mut at = now_ms();
-    let kept = loop {
-        let mut name = prefix.clone();
-        name.push(format!("{at:013}"));
-        let kept = dir.with_file_name(name);
-        if !kept.exists() {
-            break kept;
-        }
-        at += 1;
-    };
+    // The new copy sorts after each other one, so the prune keeps it. Two
+    // copies can share a millisecond, and a clock can go back.
+    let newest = copies(dir, &prefix)?
+        .iter()
+        .filter_map(|copy| stamp(copy, &prefix))
+        .max();
+    let at = newest.map_or_else(now_ms, |newest| now_ms().max(newest.saturating_add(1)));
+    let mut name = prefix.clone();
+    name.push(format!("{at:013}"));
+    let kept = dir.with_file_name(name);
     std::fs::create_dir_all(&kept)?;
     for path in from {
         match std::fs::rename(&path, kept.join(path.file_name().unwrap_or_default())) {
@@ -159,11 +159,10 @@ fn move_aside(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes the copies beside `dir` whose names start with `prefix`, except
-/// the newest [`KEPT`].
-fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
+/// The copies beside `dir`, whose names start with `prefix`.
+fn copies(dir: &Path, prefix: &OsStr) -> io::Result<Vec<PathBuf>> {
     let Some(parent) = dir.parent() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut copies = Vec::new();
     for entry in std::fs::read_dir(parent)? {
@@ -176,6 +175,19 @@ fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
             copies.push(entry.path());
         }
     }
+    Ok(copies)
+}
+
+/// The milliseconds in the name of `copy`, after `prefix`.
+fn stamp(copy: &Path, prefix: &OsStr) -> Option<i64> {
+    let name = copy.file_name()?.to_str()?;
+    name.strip_prefix(prefix.to_str()?)?.parse().ok()
+}
+
+/// Removes the copies beside `dir` whose names start with `prefix`, except
+/// the newest [`KEPT`].
+fn prune(dir: &Path, prefix: &OsStr) -> io::Result<()> {
+    let mut copies = copies(dir, prefix)?;
     copies.sort();
     let old = copies.len().saturating_sub(KEPT);
     for copy in &copies[..old] {

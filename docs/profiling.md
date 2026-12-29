@@ -48,6 +48,7 @@ cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its 
 cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side thread
 cargo xtask profile daemon --answer 1000           # and answers that stream
 cargo xtask profile daemon --messages 300 --restart # only the next start
+cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -88,6 +89,13 @@ API that it speaks: `claude`, the default, `openai` or `plan`. The summary print
 the cost of the read of one piece. A client that reads slower than the
 server writes takes some pieces together, so compare that line and not the
 total.
+
+With `--durable` the owner has `[durability]`, with a folder as its replica,
+as each agent of zerg has one in a bucket. The build adds the `durability`
+feature. The memory ships every 30 seconds, also when nothing changed, so
+add `--idle`. The summary prints the cost of one ship of the memory: the
+backup, then the hash and the upload. The first ship comes at a random time
+in the first 30 seconds, so compare the cost of one ship, not the total.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of

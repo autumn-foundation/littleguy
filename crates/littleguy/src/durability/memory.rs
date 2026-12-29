@@ -4,13 +4,16 @@
 //! The memory directory is a database of `AletheiaDbEngine`, the engine of
 //! the AletheiaDB plugin: `<root>/memory/<owner>.aletheia/`. Its `data/`
 //! is the AletheiaDB data directory. The fleet core ships a generation of
-//! its last backup every `rpo_secs` and at close. A missing directory comes
+//! its last backup every `rpo_secs` and at close. A memory that did not
+//! change takes no new backup ([`MemoryEngine`]). A missing directory comes
 //! back from its newest generation before it opens.
 //!
 //! The fleet ships on the destination of the tenant. [`MemoryKeys`] puts
 //! each generation under `<tenant key>/memory`, so the replica of the
 //! memory sits beside the tenant and its runtime. The fleet installs the
 //! slot ownership of the tenant fleet, so one claim covers both.
+
+mod engine;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +29,8 @@ use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::replication::{DestinationError, ReplicaDestination};
 use autumn_web::time::{ClockSource, SystemClock};
 use littleguy_core::{DurabilityConfig, OwnerName};
+
+use engine::MemoryEngine;
 
 use super::{ENGINE_TENANTS, FINAL_FLUSH, LAG_ALERT, replication_settings, root_of};
 
@@ -81,12 +86,12 @@ pub fn forget_backup(dir: &Path) -> Result<()> {
 
 /// The open memory fleet of the owner.
 pub(super) struct MemoryFleet {
-    fleet: DatabaseFleet<AletheiaDbEngine>,
+    fleet: DatabaseFleet<MemoryEngine>,
     replication: Arc<FleetReplication>,
     shipper: Option<std::thread::JoinHandle<()>>,
     key: FleetDbKey,
     /// The open memory. It is `None` while it is closed.
-    open: Option<FleetDatabase<AletheiaDbEngine>>,
+    open: Option<FleetDatabase<MemoryEngine>>,
 }
 
 impl MemoryFleet {
@@ -105,7 +110,8 @@ impl MemoryFleet {
         // Only littleguy fills this folder, so no other user reads it.
         crate::paths::private_folder(&root)?;
         crate::paths::close_folder(&root)?;
-        let engine = AletheiaDbEngine::new(template).ship_every(ship_every(config));
+        let engine =
+            MemoryEngine::new(AletheiaDbEngine::new(template).ship_every(ship_every(config)));
         let fleet = DatabaseFleet::with_engine(&fleet_config(&root)?, engine).map_err(|error| {
             anyhow!(
                 "the memory folder {} does not open: {error}",
@@ -185,7 +191,7 @@ impl MemoryFleet {
     /// the tenant fleet, so it must cast its release vote once the renew
     /// loop stops (autumn-web #3826). Without the vote, the slots lapse
     /// instead of being released.
-    pub(super) async fn close(mut self, left: Duration) -> DatabaseFleet<AletheiaDbEngine> {
+    pub(super) async fn close(mut self, left: Duration) -> DatabaseFleet<MemoryEngine> {
         self.replication.set_shutdown_deadline_in(left);
         drop(self.open.take());
         self.fleet.close_all().await;

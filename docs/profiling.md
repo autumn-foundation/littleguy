@@ -48,6 +48,7 @@ cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its 
 cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side thread
 cargo xtask profile daemon --answer 1000           # and answers that stream
 cargo xtask profile daemon --messages 300 --restart # only the next start
+cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -88,6 +89,13 @@ API that it speaks: `claude`, the default, `openai` or `plan`. The summary print
 the cost of the read of one piece. A client that reads slower than the
 server writes takes some pieces together, so compare that line and not the
 total.
+
+With `--durable` the owner has `[durability]`, with a folder as its replica,
+as each agent of zerg has one in a bucket. The build adds the `durability`
+feature. The memory ships every 30 seconds, also when nothing changed, so
+add `--idle`. The summary prints the cost of one ship of the memory: the
+backup, then the hash and the upload. The first ship comes at a random time
+in the first 30 seconds, so compare the cost of one ship, not the total.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -308,3 +316,25 @@ Over 10 messages to the main chat and 40 to the thread, `fsync` falls from
 to 54,293. A new daemon also lost the transcript that the engine keeps in
 memory. So the first model step of each message failed and ran again with
 the whole transcript. The failure comes before the call of the model.
+
+### The replica of a durable owner
+
+The run of 2026-12-29 read a daemon with `[durability]`, which no pass
+before had measured. Each agent of zerg is one. The memory ships as a whole
+backup every 30 seconds. The engine took that backup first, and dropped it
+when the memory had not changed. A ship now reads the position of the log
+first, and gives the kept backup again (ADR
+`an-idle-memory-takes-no-backup`). The numbers are one idle minute of the
+whole daemon, two ships, between `callgrind_control -z` and `-d`.
+
+| Path | Before | After |
+|---|---|---|
+| One idle minute, 45 messages | 32,623,002 | 16,258,654 (-50%) |
+| One idle minute, 200 messages | 75,203,750 | 21,240,080 (-72%) |
+| One idle minute, 600 messages | 180,092,724 | 34,113,940 (-81%) |
+
+What is left of a ship is a copy of the backup and its SHA-256, which the
+host runs with SHA-NI. While messages come, the ship of the runtime log is
+the largest cost: 75% of the instructions of a run of 45 messages. The gzip
+of its segments takes 44%, and their SHA-256 takes 29%. Both are in
+autumn-web.

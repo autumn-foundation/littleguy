@@ -354,3 +354,57 @@ async fn the_memory_and_the_tenant_ship_on_after_a_lapsed_lease() {
     drop(tenant);
     durable.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_memory_ships_its_kept_backup_and_takes_no_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let volume = dir.path().join("volume");
+    // The loop ships at a random time in the first interval. A long one
+    // leaves each ship to this test.
+    let config = DurabilityConfig {
+        rpo_secs: 86_400,
+        ..config(&volume, &dir.path().join("replica"), false)
+    };
+    let durable = Durability::open(&config, &volume.join("lg.db"), &mark(), None)
+        .await
+        .unwrap();
+    let stores = open_store(&durable).await;
+    let path = durable.memory_path().unwrap();
+    let memory = durable.memory.lock().await;
+    let (fleet, key) = memory
+        .as_ref()
+        .map(|memory| (memory.fleet.clone(), memory.key.clone()))
+        .unwrap();
+    drop(memory);
+    remember(&stores, "Mark drinks tea").await;
+    assert!(fleet.ship_now(&key).await.unwrap().generation.is_some());
+
+    // The engine writes each new backup here first, so a folder in its
+    // place fails each new backup.
+    let block = path.join(format!(
+        "{}.tmp",
+        autumn_plugin_aletheiadb::fleet::SNAPSHOT_FILE
+    ));
+    std::fs::create_dir(&block).unwrap();
+    let idle = fleet.ship_now(&key).await.unwrap();
+    assert_eq!((idle.generation, idle.shipped), (None, 0));
+    assert_eq!(idle.reused, 3, "the fleet saw each file of the backup");
+
+    // A write brings a new backup.
+    remember(&stores, "Mark walks at noon").await;
+    assert!(fleet.ship_now(&key).await.is_err());
+    std::fs::remove_dir(&block).unwrap();
+    assert!(fleet.ship_now(&key).await.unwrap().generation.is_some());
+
+    // So does a backup that is gone, and one whose position is gone.
+    std::fs::remove_file(path.join(autumn_plugin_aletheiadb::fleet::SNAPSHOT_FILE)).unwrap();
+    assert!(fleet.ship_now(&key).await.unwrap().generation.is_some());
+    forget_backup(&path).unwrap();
+    assert!(fleet.ship_now(&key).await.is_ok());
+    assert!(
+        path.join(autumn_plugin_aletheiadb::fleet::SNAPSHOT_LSN_FILE)
+            .is_file()
+    );
+    drop(stores);
+    durable.close().await;
+}

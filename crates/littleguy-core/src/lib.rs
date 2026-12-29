@@ -49,6 +49,7 @@ pub mod lost_workspace;
 pub mod mcp_meta;
 pub mod memory_copies;
 pub mod memory_room;
+pub mod memory_ship;
 pub mod metaskill;
 pub mod metaskill_gate;
 pub mod mutant_gate;

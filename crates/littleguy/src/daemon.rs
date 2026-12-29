@@ -7320,6 +7320,32 @@ mod tests {
             panic!("a recall says why the memory is off");
         };
         assert!(message.contains("a temporal rule was violated"));
+        // Each change of the memory says the cause, not "off".
+        let keep = Request::MemoryKeep {
+            id: 1,
+            digest: String::from("d"),
+        };
+        let end = Request::MemoryEnd {
+            block: String::from("memory"),
+            text: String::from("tea"),
+        };
+        let merge = Request::MemoryMerge {
+            a: String::from("tea"),
+            b: String::from("chai"),
+        };
+        for (name, change) in [
+            ("keep", keep),
+            ("drop", Request::MemoryDrop { id: 1 }),
+            ("restore", Request::MemoryRestore { id: 1 }),
+            ("end", end),
+            ("merge", merge),
+        ] {
+            let Response::Error { message } = daemon.handle_request(UID, change).await else {
+                panic!("{name} says why the memory is off");
+            };
+            assert!(message.contains("a temporal rule was violated"), "{name}");
+            assert!(!message.contains("[memory]"), "{name}");
+        }
         // No write went to memory.db in place of the store.
         let fallback = crate::memory::path_for(&dir.path().join("lg.db"));
         if fallback.exists() {

@@ -29,6 +29,7 @@ mod roadmap;
 mod runner;
 mod sql;
 mod store_seam;
+mod unused;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -131,6 +132,10 @@ enum Command {
     /// sources, and each crate locked at more than one version. A change
     /// to the graph states it before and after.
     Deps,
+    /// Check that shipped code uses each entry of `[dependencies]`, by the
+    /// lint of the compiler. An entry that only a test uses belongs in
+    /// `[dev-dependencies]`. `cargo xtask brain` checks `littleguy-brain`.
+    UnusedDeps,
     /// Build the test binaries once and run each of them N times, in order
     /// or shuffled, and report each test that failed with its rate and the
     /// place of each panic. It never retries. CI does not run it.
@@ -244,6 +249,7 @@ fn brain() -> Result<()> {
         "-D",
         "warnings",
     ])?;
+    unused::check(&repo_root(), unused::Scope::Only(BRAIN))?;
     cargo(&["test", "-p", BRAIN, "--locked"])
 }
 
@@ -556,6 +562,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Deps => deps::print(&repo_root()),
+        Command::UnusedDeps => unused::check(&repo_root(), unused::Scope::Without(BRAIN)),
         Command::Drift => drift::check(&repo_root()),
         Command::Labels => labels::check(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
@@ -574,6 +581,7 @@ fn run(command: &Command) -> Result<()> {
             store_seam::check(&repo_root())?;
             chains::check(&repo_root())?;
             clippy()?;
+            unused::check(&repo_root(), unused::Scope::Without(BRAIN))?;
             test()
         }
     }

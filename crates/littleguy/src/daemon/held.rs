@@ -98,7 +98,7 @@ impl Daemon {
     #[cfg(feature = "held-memory")]
     pub(super) async fn held_request(&mut self, request: Request) -> Result<Response> {
         let Some(stores) = self.memory_stores()? else {
-            return Ok(Response::Error { message: off() });
+            return Ok(self.no_memory(off()));
         };
         let record = stores.record();
         let decided = match request {
@@ -116,6 +116,28 @@ impl Daemon {
             Ok(()) => listing(&self.kit.config, Some(&record)),
             Err(message) => Ok(Response::Error { message }),
         }
+    }
+
+    /// The answer to a change of the memory while [`Self::memory_stores`]
+    /// gives none: why the memory did not open, or `off` when the config
+    /// turns it off (ADR `a-memory-that-does-not-open`).
+    #[cfg(any(feature = "held-memory", feature = "entity-graph"))]
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only the store of the aletheia build fails to open"
+        )
+    )]
+    pub(super) fn no_memory(&self, off: String) -> Response {
+        #[cfg(feature = "aletheia")]
+        if self.kit.config.memory.enabled
+            && let Some(why) = &self.kit.memory_down
+        {
+            return crate::memory_health::down_answer(why);
+        }
+        Response::Error { message: off }
     }
 
     /// The memory stores of the assistant, when the memory is on and open.

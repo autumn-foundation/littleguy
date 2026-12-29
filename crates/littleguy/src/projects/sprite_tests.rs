@@ -263,17 +263,7 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     }
     if route == "sync" {
         #[cfg(feature = "subthreads")]
-        {
-            let watch = state.lock().unwrap().watch.clone();
-            if let Some((holds, seat)) = watch {
-                let turn = holds.checkout("app", seat);
-                let held = tokio::time::timeout(Duration::from_millis(20), turn)
-                    .await
-                    .is_err();
-                let word = format!("checkout held={held}");
-                state.lock().unwrap().seen.push(word);
-            }
-        }
+        look_at_checkout(state, "sync").await;
         let (status, value) = sync(state, query["commit"], query["discard"] == "true", &body);
         return json_answer(&mut socket, status, &value).await;
     }
@@ -282,6 +272,10 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     };
     let name = op["op"].as_str().unwrap_or_default().to_owned();
     state.lock().unwrap().seen.push(name.clone());
+    #[cfg(feature = "subthreads")]
+    if matches!(name.as_str(), "checkpoint" | "restore") {
+        look_at_checkout(state, &name).await;
+    }
     if name == "run" {
         #[cfg(feature = "subthreads")]
         {
@@ -309,6 +303,20 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     }
     let (status, value) = ops(state, &name, &op);
     json_answer(&mut socket, status, &value).await;
+}
+
+/// Notes whether the checkout that a test watches is held during `call`.
+#[cfg(feature = "subthreads")]
+async fn look_at_checkout(state: &Arc<Mutex<State>>, call: &str) {
+    let watch = state.lock().unwrap().watch.clone();
+    if let Some((holds, seat)) = watch {
+        let turn = holds.checkout("app", seat);
+        let held = tokio::time::timeout(Duration::from_millis(20), turn)
+            .await
+            .is_err();
+        let word = format!("{call} held={held}");
+        state.lock().unwrap().seen.push(word);
+    }
 }
 
 fn sync(state: &Arc<Mutex<State>>, commit: &str, discard: bool, bundle: &[u8]) -> (u16, Value) {
@@ -1462,15 +1470,17 @@ mod own_sprite {
     /// A drop from the main chat removes the git folder that the threads
     /// share. It takes the checkout of each thread first.
     #[tokio::test]
-    async fn a_thread_holds_its_checkout_while_its_sync_runs() {
+    async fn a_thread_holds_its_checkout_while_a_call_moves_its_marks() {
         let (_rig, holds, _main, third, _fourth) = chats().await;
         third.fake.state.lock().unwrap().watch = Some((Arc::clone(&holds), 3));
         third.ok("project_sync", json!({})).await;
+        let made = third.ok("project_checkpoint", json!({})).await;
+        let back = json!({"checkpoint": made["checkpoint"]});
+        third.ok("project_restore", back).await;
         let seen = third.fake.seen();
-        assert!(
-            seen.contains(&String::from("checkout held=true")),
-            "{seen:?}"
-        );
+        for call in ["sync", "checkpoint", "restore"] {
+            assert!(seen.contains(&format!("{call} held=true")), "{seen:?}");
+        }
         // The lock goes back with the answer.
         let turn = holds.checkout("app", 3);
         assert!(

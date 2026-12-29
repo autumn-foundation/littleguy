@@ -527,6 +527,9 @@ fn project_checkpoint(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = named(&projects, &input)?;
                 projects.sprite_route(project, &ctx, true)?;
+                // No cleanup takes the checkout before its marks are right.
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let comment = input["comment"].as_str().unwrap_or_default();
                 if comment.len() > MAX_COMMENT {
                     return Err(refuse(format!(
@@ -633,6 +636,9 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = named(&projects, &input)?;
                 projects.sprite_route(project, &ctx, true)?;
+                // No cleanup takes the checkout before its marks are right.
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let id = text(&input, "checkpoint")?;
                 let restored = projects
                     .zerg()?

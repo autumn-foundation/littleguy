@@ -31,7 +31,7 @@ use autumn_harvest_agent::{
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::window_cap::{cut, places};
+use crate::window_cap::{cut, history_end, places};
 
 /// The most anchors that the wrapper keeps, one per Tier 0. A few agents
 /// with different system prompts can share a model.
@@ -90,28 +90,13 @@ fn key(messages: &[ChatMessage]) -> Digest {
     digest([frozen])
 }
 
-/// The index of the last assistant message with no tool call: the answer
-/// that ended the last finished op. The current op starts after it.
-fn boundary(messages: &[ChatMessage]) -> Option<usize> {
-    messages.iter().rposition(|message| {
-        message.role == ChatRole::Assistant
-            && !message
-                .content
-                .iter()
-                .any(|part| matches!(part, ContentPart::ToolCall { .. }))
-    })
-}
-
 /// Each place where a cut may land, with the digest of its message.
 ///
 /// A place is a user message of text alone before the last answer, so a
 /// cut never lands inside the current op. No call may wait for its result
 /// at a place, so no result loses its call.
 fn candidates(messages: &[ChatMessage]) -> Vec<(usize, Digest)> {
-    let Some(end) = boundary(messages) else {
-        return Vec::new();
-    };
-    places(&messages[..end])
+    places(&messages[..history_end(messages)])
         .into_iter()
         .filter_map(|at| texts(&messages[at]).map(|texts| (at, digest(texts))))
         .collect()
@@ -145,7 +130,7 @@ fn plan(messages: &[ChatMessage], half: usize, stored: Option<Digest>) -> Plan {
         };
     };
     // The history ends with the last answer, which the places come before.
-    let end = boundary(messages).map_or(0, |end| end + 1);
+    let end = history_end(messages);
     let kept = |at: usize| {
         messages[at..end]
             .iter()

@@ -32,6 +32,8 @@ use littleguy_core::catalog::EXECUTE_TOOL;
 use littleguy_core::op_plan::{self, MAX_PLAN_BYTES, Plan, UPDATE_PLAN_TOOL};
 use serde_json::{Value, json};
 
+use crate::window_cap::history_end;
+
 /// The prefix of most project tool names (ADR `coding-in-a-project`).
 const PROJECT_TOOL_PREFIX: &str = "project_";
 
@@ -225,18 +227,9 @@ impl Spend {
 }
 
 /// The index of the message that opens the current op: the first user
-/// message after the last answer with no tool call.
+/// message after the end of the history.
 fn opening(messages: &[ChatMessage]) -> Option<usize> {
-    let start = messages
-        .iter()
-        .rposition(|message| {
-            message.role == ChatRole::Assistant
-                && !message
-                    .content
-                    .iter()
-                    .any(|part| matches!(part, ContentPart::ToolCall { .. }))
-        })
-        .map_or(0, |answer| answer + 1);
+    let start = history_end(messages);
     messages
         .iter()
         .enumerate()

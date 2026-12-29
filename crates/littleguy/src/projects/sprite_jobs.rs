@@ -92,7 +92,16 @@ pub(super) fn runs_cargo(code: &str) -> bool {
 /// Whether the shell command `command` is a `cargo` command that may take
 /// minutes.
 fn slow_cargo(command: &str) -> bool {
+    // The quote of an environment value such as `"-D warnings"`, until it ends.
+    let mut open: Option<char> = None;
     let mut words = command.split_whitespace().skip_while(|word| {
+        if let Some(quote) = open {
+            open = open.filter(|_| !word.ends_with(quote));
+            return true;
+        }
+        let value = word.split_once('=').map_or("", |(_, value)| value);
+        open = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+        open = open.filter(|quote| value.len() == 1 || !value.ends_with(*quote));
         PREFIXES.contains(word)
             || word.starts_with('-')
             || word.starts_with(|c: char| c.is_ascii_digit())

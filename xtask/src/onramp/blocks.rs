@@ -134,7 +134,7 @@ fn words(message: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether `message` tells the reader to write a setting, such as
-/// "use `backend = \"process\"`" or "add a [san_mateo] section". A setting
+/// "use `backend = \"process\"`" or "add a `[hooks]` section". A setting
 /// that it only quotes does not count.
 fn names_setting(message: &str) -> bool {
     let lower = message.to_lowercase();

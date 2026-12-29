@@ -328,6 +328,30 @@ async fn an_open_database_keeps_its_index_files() {
     assert_eq!(copies, 0);
 }
 
+/// The clock of the machine can go back, and two moves can be in one
+/// millisecond. The name of the new copy still sorts last, so the newest
+/// copy never goes in place of an old one.
+#[test]
+fn a_new_copy_sorts_after_a_copy_of_a_later_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let old = |ms: &str| {
+        dir.path()
+            .join(format!("{DIRECTORY}.old-index-{ms}"))
+            .join("vector")
+    };
+    for ms in ["8000000000001", "8000000000002"] {
+        std::fs::create_dir_all(old(ms)).unwrap();
+    }
+    std::fs::create_dir_all(vectors(&path)).unwrap();
+    std::fs::write(vectors(&path).join("save"), "new").unwrap();
+    index::set_aside(&path).unwrap();
+    let kept = old("8000000000003").join("save");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "new");
+    assert!(!old("8000000000001").exists(), "the oldest copy goes");
+    assert!(old("8000000000002").exists());
+}
+
 #[test]
 fn the_newest_two_copies_of_old_index_files_stay() {
     let dir = tempfile::tempdir().unwrap();

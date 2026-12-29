@@ -133,8 +133,13 @@ fn move_aside(dir: &Path) -> io::Result<()> {
     let from = [files(dir), dir.join(HISTORY_FILE)];
     let mut prefix = dir.file_name().unwrap_or_default().to_os_string();
     prefix.push(OLD_INDEX);
-    // Two copies of one millisecond get two names.
-    let mut at = now_ms();
+    // The new name sorts after each copy, also when the clock went back or
+    // two moves are in one millisecond. The prune keeps the last names.
+    let newest = copies(dir, &prefix)?
+        .iter()
+        .filter_map(|copy| copy.file_name()?.to_str()?.rsplit('-').next()?.parse().ok())
+        .max();
+    let mut at = newest.map_or_else(now_ms, |newest: i64| now_ms().max(newest.saturating_add(1)));
     let kept = loop {
         let mut name = prefix.clone();
         name.push(format!("{at:013}"));
@@ -159,11 +164,10 @@ fn move_aside(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes the copies beside `dir` whose names start with `prefix`, except
-/// the newest [`KEPT`].
-fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
+/// The copies beside `dir` whose names start with `prefix`, oldest first.
+fn copies(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<Vec<PathBuf>> {
     let Some(parent) = dir.parent() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut copies = Vec::new();
     for entry in std::fs::read_dir(parent)? {
@@ -177,6 +181,13 @@ fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
         }
     }
     copies.sort();
+    Ok(copies)
+}
+
+/// Removes the copies beside `dir` whose names start with `prefix`, except
+/// the newest [`KEPT`].
+fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
+    let copies = copies(dir, prefix)?;
     let old = copies.len().saturating_sub(KEPT);
     for copy in &copies[..old] {
         std::fs::remove_dir_all(copy)?;

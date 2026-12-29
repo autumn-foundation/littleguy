@@ -105,3 +105,47 @@ branch again.
   take disk space on the project Sprite.
 - The runner no longer waits for the first copy of the runtime file,
   because it does not use the disk of the agent.
+
+## Amendment: a build leaves memory for the Sprite
+
+2026-12-29. The first run on a real project Sprite gave no verdict. It
+measured `autumn-harvest`, and its first build failed three times. Twice the
+Sprite slowed down, answered nothing and restarted, so zerg called the job
+lost. Once the Sprite of the agent paused, so zerg ended the job as
+unwatched.
+
+The build of the tests of `autumn-harvest` was measured on a cloud machine:
+
+| Build | Most memory |
+|---|---|
+| Two compilers | over 11 GB; the kernel of a 16 GB machine killed one |
+| One compiler, no incremental state | 7.3 GB, for the `integration` test |
+| The same, with 16 codegen units | 7.4 GB |
+
+By default a Sprite has 8 GB. The logs hold no memory number of the project Sprite, so the memory is the
+probable cause of the restarts, not a proven one. The new lines in the log
+of a step will prove or refute it.
+
+- **A step ends its build before the memory runs out.** The script reads
+  the free memory each second, and kills the build when less than an eighth
+  is left. A restart would also end the jobs of the agent. It waits ten
+  minutes at most for a quarter to be free, because a build of the agent
+  can hold the rest.
+- **The next step takes less.** After a step that ran out of memory, or
+  that a restart ended, each later step of the run builds with one compiler
+  and no incremental state, and runs one test at a time. The crates that
+  are built stay. The first such step does not count as a failure. When one
+  compiler is still too much three times, the run ends and says so.
+- **A step that nobody polled is not a failure.** It says nothing of the
+  branch, so the step runs again. After five in a row the next one ends the
+  run, so a run always ends.
+- **The log says how low the memory went.** Each new low is a line in the
+  log of the job, and the reason of a lost step shows it.
+
+So a Sprite of 8 GB cannot measure `autumn-harvest`: with one compiler, less
+than an eighth stays free. Its run now ends with that reason, and leaves the
+Sprite running. A verdict there needs a Sprite with more memory, or test
+crates that are smaller.
+
+The first steps keep two compilers, because a small project builds in half
+the time and the check of the memory now guards the Sprite.

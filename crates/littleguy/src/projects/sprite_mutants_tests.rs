@@ -13,7 +13,7 @@ use littleguy_core::mutant_gate::Outcome;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::MutantRun;
 
-use super::{ArmStep, Pace, Shards as _, SpriteShards, StepError};
+use super::{ArmStep, JobSeen, Pace, Shards as _, SpriteShards, StepError};
 use crate::mutants::{Pass, Settings, pass};
 use crate::projects::gate::Arm;
 use crate::projects::gate::tests::{gated_with, push};
@@ -46,10 +46,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 echo "$CARGO_TARGET_DIR $CARGO_NET_OFFLINE" >>"$out/../seen"
+echo "$CARGO_BUILD_JOBS $RUST_TEST_THREADS ${CARGO_INCREMENTAL:-}" >>"$out/../width"
 mkdir -p "$out/mutants.out/log"
 if grep -q MUTATED src/calc.rs; then echo "the tree is not clean"; exit 1; fi
 if grep -q broken src/calc/tests.rs; then
   echo "test broken ... FAILED" >"$out/mutants.out/log/baseline.log"
+  if grep -q oom src/calc/tests.rs; then echo "(signal: 9, SIGKILL: kill)" >>"$out/mutants.out/log/baseline.log"; fi
   echo '{"outcomes":[{"scenario":"Baseline","summary":"Failure"}]}' >"$out/mutants.out/outcomes.json"
   exit 4
 fi
@@ -114,7 +116,20 @@ fn shards(rig: &Rig) -> SpriteShards {
             most: Duration::from_millis(200),
             give_up: Duration::from_secs(2),
         },
+        meminfo: super::MEMINFO,
     }
+}
+
+/// Writes the memory file `path` with `free` of 8,000 MB free.
+fn memory(path: &str, free: u64) {
+    let text = format!(
+        "MemTotal: {} kB\nMemFree: 1 kB\nMemAvailable: {} kB\n",
+        8_000 * 1024,
+        free * 1024
+    );
+    // A rename, so the script never reads half a file.
+    std::fs::write(format!("{path}.new"), text).unwrap();
+    std::fs::rename(format!("{path}.new"), path).unwrap();
 }
 
 /// The folder of the mutant runs on the fake Sprite.
@@ -171,6 +186,7 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
         tree,
         names: &ready.names,
         limit_secs,
+        frugal: false,
     };
     let late = steps
         .arm(&run, "k:1", step(Arm::New, &run.head, 1), &alive)
@@ -219,6 +235,7 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
         tree: &run.head,
         names: &ready.names,
         limit_secs: 600,
+        frugal: false,
     };
     let stopped = steps.arm(&run, "k:1", step, &alive).await;
     assert_eq!(stopped, Err(StepError::Superseded));
@@ -229,6 +246,79 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the tool still runs");
+}
+
+/// A build that takes the memory of the Sprite makes it restart, so the
+/// script ends the build first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_that_takes_the_memory_is_ended_first() {
+    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
+    let file = fake.tree().parent().unwrap().join("meminfo");
+    let meminfo: &'static str = file.to_string_lossy().into_owned().leak();
+    memory(meminfo, 6_000);
+    let steps = SpriteShards {
+        meminfo,
+        ..shards(&rig)
+    };
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    let step = ArmStep {
+        arm: Arm::New,
+        tree: &run.head,
+        names: &ready.names,
+        limit_secs: 600,
+        frugal: true,
+    };
+    let width = folder(&fake).join("width");
+    let shrink = async {
+        while !width.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        memory(meminfo, 900);
+    };
+    let (ended, ()) = tokio::join!(steps.arm(&run, "k:1", step, &|| true), shrink);
+    let Err(StepError::Memory(why)) = ended else {
+        panic!("{ended:?}");
+    };
+    assert!(why.contains("memory: 6000 of 8000 MB free"), "{why}");
+    assert!(why.contains("900 of 8000 MB were free"), "{why}");
+    assert_eq!(std::fs::read_to_string(width).unwrap(), "1 1 0\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compiler_that_the_kernel_ended_is_no_failed_test() {
+    let (rig, _stores, run, _fake) = branch("// broken oom\n", false).await;
+    let steps = shards(&rig);
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    let step = ArmStep {
+        arm: Arm::New,
+        tree: &run.head,
+        names: &ready.names,
+        limit_secs: 60,
+        frugal: false,
+    };
+    let ended = steps.arm(&run, "k:1", step, &|| true).await;
+    assert!(matches!(ended, Err(StepError::Memory(_))), "{ended:?}");
+}
+
+#[test]
+fn a_job_that_ended_says_whose_fault_it_was() {
+    let ended = |why: &str| {
+        super::ended(JobSeen {
+            state: String::from("ended"),
+            exit: Some(1),
+            why: Some(why.to_owned()),
+            log: String::new(),
+            size: 0,
+            tail: String::from("memory: 90 of 8000 MB free"),
+        })
+    };
+    assert!(ended("exited").is_ok());
+    let Err(StepError::Memory(why)) = ended("lost") else {
+        panic!("a lost job is a restart of the Sprite");
+    };
+    assert!(why.contains("90 of 8000 MB"), "{why}");
+    assert!(matches!(ended("unwatched"), Err(StepError::Unwatched(_))));
+    assert!(matches!(ended("timeout"), Err(StepError::Failed(_))));
 }
 
 #[tokio::test]

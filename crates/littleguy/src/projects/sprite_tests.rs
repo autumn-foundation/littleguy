@@ -1971,6 +1971,10 @@ mod jobs {
             "cargo fmt --check && cargo xtask ci",
             "~/.cargo/bin/cargo --config a=b bench | tail -5",
             "cargo \\\n  test",
+            "RUSTFLAGS=\"-D warnings\" cargo clippy",
+            "RUSTFLAGS='-C opt-level=0 -D warnings' A=\"b\" cargo test",
+            "CARGO_TARGET_DIR=\"$PWD\"/target cargo test",
+            "A=\"a \\\" b\" B='c\\' cargo test",
         ] {
             assert!(runs_cargo(slow), "{slow}");
         }
@@ -1983,6 +1987,8 @@ mod jobs {
             "grep -rn 'cargo test' docs",
             "cat Cargo.toml",
             "echo cargo test",
+            "RUSTFLAGS=\"-D warnings\" cargo tree",
+            "MSG=\"run cargo test\" ./notify",
         ] {
             assert!(!runs_cargo(quick), "{quick}");
         }

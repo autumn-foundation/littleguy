@@ -92,8 +92,23 @@ pub(super) fn runs_cargo(code: &str) -> bool {
 /// Whether the shell command `command` is a `cargo` command that may take
 /// minutes.
 fn slow_cargo(command: &str) -> bool {
+    // The open quote of an environment value such as `"-D warnings"`.
+    let mut open: Option<char> = None;
     let mut words = command.split_whitespace().skip_while(|word| {
-        PREFIXES.contains(word)
+        let inside = open.is_some();
+        let mut chars = word.chars();
+        while let Some(c) = chars.next() {
+            match open {
+                // A backslash takes the next character with it, but not
+                // between single quotes.
+                None | Some('"') if c == '\\' => drop(chars.next()),
+                Some(quote) if c == quote => open = None,
+                None if matches!(c, '"' | '\'') => open = Some(c),
+                _ => {}
+            }
+        }
+        inside
+            || PREFIXES.contains(word)
             || word.starts_with('-')
             || word.starts_with(|c: char| c.is_ascii_digit())
             || (word.contains('=') && !word.starts_with('='))

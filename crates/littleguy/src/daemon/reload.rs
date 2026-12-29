@@ -714,6 +714,7 @@ impl Kit {
                     alerts: self.job_alerts(config),
                     #[cfg(feature = "project-sprite")]
                     projects: self.sprite_projects.clone(),
+                    waker: self.thread_bell(),
                 };
                 tools = tools.with(crate::jobs::tools(&jobs, &places));
             }
@@ -908,7 +909,11 @@ impl Kit {
         // Each conversation has a checkout of its own.
         #[cfg(feature = "subthreads")]
         let projects = projects
-            .map(|projects| projects.with_seat(self.seat_number(), Arc::clone(&self.holds)));
+            .map(|projects| projects.with_seat(self.seat_number(), Arc::clone(&self.holds)))
+            .map(|projects| {
+                let own = self.seat.as_ref().and_then(|seat| seat.project.clone());
+                projects.with_own_sprite(own)
+            });
         // `no_change_needed` keeps its verdicts in the store (ADR
         // `no-change-is-a-pass`). Without the store, the tool is not offered.
         let projects = projects.map(|projects| match self.stores() {
@@ -1051,11 +1056,28 @@ impl Kit {
         })))
     }
 
-    /// Whether the end of a job wakes this conversation. A wake goes to the
-    /// main chat, so a side thread gets none.
+    /// The bell of the jobs of this side thread. The main chat uses the
+    /// one of the registry.
+    #[cfg(all(feature = "jobs", feature = "subthreads"))]
+    fn thread_bell(&self) -> Option<Arc<dyn crate::jobs::Waker>> {
+        self.seat.as_ref().map(|seat| Arc::clone(&seat.job_waker))
+    }
+
+    /// A build without side threads has the main chat only.
+    #[cfg(all(feature = "jobs", not(feature = "subthreads")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with side threads reads the seat"
+    )]
+    fn thread_bell(&self) -> Option<Arc<dyn crate::jobs::Waker>> {
+        None
+    }
+
+    /// Whether the end of a job wakes this conversation. A side thread has a
+    /// bell of its own, and the main chat hears through a booked wake.
     #[cfg(feature = "jobs")]
     const fn job_alerts(&self, config: &Config) -> bool {
-        cfg!(feature = "followups") && config.tools.plans && !self.is_seated()
+        self.is_seated() || (cfg!(feature = "followups") && config.tools.plans)
     }
 
     /// Whether a project has a project Sprite, where a job runs with no
@@ -1122,7 +1144,8 @@ impl Kit {
     /// the wake at the end of a job does.
     #[cfg(all(feature = "jobs", feature = "project-sprite"))]
     fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
-        if self.sprite_projects.is_none() {
+        // The main chat keeps and follows the jobs of each side thread.
+        if self.sprite_projects.is_none() || self.is_seated() {
             return;
         }
         if !jobs.is_kept() {
@@ -1138,8 +1161,47 @@ impl Kit {
         if let Some(projects) = &self.sprite_projects
             && tokio::runtime::Handle::try_current().is_ok()
         {
-            crate::projects::sprite_jobs::resume(jobs, projects);
+            crate::projects::sprite_jobs::resume(jobs, projects, |seat| self.starter_of(seat));
         }
+    }
+
+    /// The conversation at `seat`, which started a job before a restart.
+    #[cfg(all(feature = "jobs", feature = "project-sprite", feature = "subthreads"))]
+    fn starter_of(&self, seat: u64) -> crate::projects::sprite_jobs::Starter {
+        let thread = u32::try_from(seat)
+            .ok()
+            .and_then(|seat| littleguy_core::SubthreadId::new(seat).ok());
+        let (Some(id), Some(stores)) = (thread, &self.stores) else {
+            return crate::projects::sprite_jobs::Starter::default();
+        };
+        let thread = stores.subthread(id).unwrap_or_else(|error| {
+            tracing::warn!(%error, %id, "the side thread of a job was not read");
+            None
+        });
+        // The bell of a thread queues a message there, so it needs no
+        // follow-ups.
+        let waker = self.thread_host.clone().map(|host| {
+            let bell = super::subthreads::JobBell::new(host, stores, id);
+            Arc::new(bell) as Arc<dyn crate::jobs::Waker>
+        });
+        crate::projects::sprite_jobs::Starter {
+            own: thread.and_then(|thread| thread.project),
+            waker,
+        }
+    }
+
+    /// A build without side threads has the main chat only.
+    #[cfg(all(
+        feature = "jobs",
+        feature = "project-sprite",
+        not(feature = "subthreads")
+    ))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with side threads reads the seat"
+    )]
+    fn starter_of(&self, _seat: u64) -> crate::projects::sprite_jobs::Starter {
+        crate::projects::sprite_jobs::Starter::default()
     }
 
     /// The saved scripts of `config`, when it has a `[scripts]` section and
@@ -1274,6 +1336,7 @@ impl Kit {
                 .map(|jobs| crate::projects::sprite_jobs::Background {
                     jobs,
                     alerts: self.job_alerts(config),
+                    waker: self.thread_bell(),
                 }),
             live: Arc::clone(&self.live),
         }

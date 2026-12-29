@@ -96,6 +96,19 @@ pub const fn takes(holder: Option<u64>, seat: u64) -> bool {
     // mirror-end takes
 }
 
+/// The seat whose work tree the thread at `seat` writes in a project.
+/// `sprite` says that the project has a project Sprite, and `own` that the
+/// thread has one of its own there (ADR `a-thread-with-its-own-sprite`).
+///
+/// The shared work tree of a project Sprite counts as the one of the main
+/// chat.
+#[must_use]
+pub const fn tree_seat(seat: u64, sprite: bool, own: bool) -> u64 {
+    // mirror-begin tree_seat
+    if sprite && !own { 0 } else { seat }
+    // mirror-end tree_seat
+}
+
 /// Whether the thread at `seat` may push a topic that the thread at `last`
 /// pushed before it. `follows` says that its checkout holds the commits of
 /// the branch, so the push loses none.

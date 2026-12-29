@@ -79,6 +79,10 @@ pub struct Zerg {
     client: reqwest::Client,
     base: String,
     token: String,
+    /// The project where the side thread of this client has a project Sprite
+    /// of its own, and the number of the thread.
+    #[cfg(feature = "subthreads")]
+    own: Option<(String, u64)>,
 }
 
 impl std::fmt::Debug for Zerg {
@@ -386,6 +390,8 @@ impl Zerg {
             client,
             base: base_of(git_url),
             token,
+            #[cfg(feature = "subthreads")]
+            own: None,
         })
     }
 
@@ -402,9 +408,38 @@ impl Zerg {
         Ok(zerg)
     }
 
-    /// The URL of `route` for `project`.
-    fn url(&self, project: &str, route: &str) -> String {
-        format!("{}/projects/{project}/{route}", self.base)
+    /// The client of the side thread at `seat`, which has a project Sprite of
+    /// its own for `project`. A call on another project reaches the shared
+    /// one, as before.
+    #[cfg(feature = "subthreads")]
+    #[must_use]
+    pub fn on_own(&self, project: &str, seat: u64) -> Self {
+        Self {
+            own: Some((project.to_owned(), seat)),
+            ..self.clone()
+        }
+    }
+
+    /// The URL of `route` for `project`, with the query `query`. It names the
+    /// thread, when the thread has a project Sprite of its own there.
+    fn url(&self, project: &str, route: &str, query: &str) -> String {
+        let url = format!("{}/projects/{project}/{route}", self.base);
+        #[cfg(feature = "subthreads")]
+        if let Some((own, seat)) = &self.own
+            && own == project
+        {
+            let rest = if query.is_empty() {
+                String::new()
+            } else {
+                format!("&{query}")
+            };
+            return format!("{url}?thread={seat}{rest}");
+        }
+        if query.is_empty() {
+            url
+        } else {
+            format!("{url}?{query}")
+        }
     }
 
     /// Sends `request` and returns its answer, or the refusal of zerg.
@@ -435,7 +470,7 @@ impl Zerg {
         let answer = self
             .send(
                 self.client
-                    .post(self.url(project, "ops"))
+                    .post(self.url(project, "ops", ""))
                     .timeout(OP_TIMEOUT)
                     .json(&body),
             )
@@ -514,7 +549,7 @@ impl Zerg {
         let mut answer = self
             .send(
                 self.client
-                    .post(self.url(project, "ops"))
+                    .post(self.url(project, "ops", ""))
                     .timeout(Duration::from_secs(call.timeout_secs) + RUN_GRACE)
                     .json(&body),
             )
@@ -598,9 +633,10 @@ impl Zerg {
         let file = tokio::fs::File::open(bundle)
             .await
             .map_err(|e| ZergError::Client(format!("the bundle did not open: {e}")))?;
-        let url = format!(
-            "{}?commit={commit}&discard={discard}",
-            self.url(project, "sync")
+        let url = self.url(
+            project,
+            "sync",
+            &format!("commit={commit}&discard={discard}"),
         );
         let answer = self
             .send(

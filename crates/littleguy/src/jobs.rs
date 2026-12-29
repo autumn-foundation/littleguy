@@ -71,11 +71,12 @@ pub const TAIL_CHARS: usize = 16 * 1024;
 /// The ended jobs that the registry keeps. The oldest one goes first.
 pub const KEPT_ENDED: usize = 32;
 
-/// Books and cancels the wake that tells the assistant that a job ended.
+/// Books and cancels the wake that tells a conversation that a job ended.
 pub trait Waker: Send + Sync + fmt::Debug {
-    /// Books a wake for the call `key`, about `about`. Returns its id, or
-    /// `None` when no wake was booked.
-    fn book(&self, key: &str, about: &str) -> Option<i64>;
+    /// Books a wake for the call `key`, whose job `job` ended as `about`
+    /// says. Returns its id, or `None` when no wake was booked. `about` can
+    /// hold text from outside.
+    fn book(&self, key: &str, job: &JobId, about: &str) -> Option<i64>;
 
     /// Cancels the wake `wake`.
     fn cancel(&self, wake: i64);
@@ -189,8 +190,10 @@ pub struct Entry {
     pub runtime: String,
     /// The project of a job on a project Sprite.
     pub project: Option<String>,
-    /// The side thread that started it. The wake goes to the main chat, so
-    /// it names the thread.
+    /// Who hears of its end. `None` is the waker of the registry, which
+    /// wakes the main chat.
+    pub waker: Option<Arc<dyn Waker>>,
+    /// The side thread that started it. A wake of the main chat names it.
     pub thread: Option<u64>,
 }
 
@@ -391,6 +394,7 @@ impl Jobs {
         key: &str,
         job: StartJob,
         workspace: &[SandboxFile],
+        waker: Option<Arc<dyn Waker>>,
     ) -> Result<JobId, AgentError> {
         let Some(runtime) = self.runtime.clone() else {
             return Err(refuse(
@@ -426,6 +430,7 @@ impl Jobs {
         let entry = Entry {
             runtime: request.runtime.clone(),
             project: None,
+            waker,
             thread: None,
         };
         let mut options = RunOptions::default();
@@ -605,6 +610,7 @@ impl Jobs {
         prune(&mut registry);
         drop(registry);
         let jobs = Arc::clone(self);
+        let waker = entry.waker;
         let (task_id, task_key) = (id.clone(), key.to_owned());
         let work = work(Work {
             #[cfg(feature = "project-sprite")]
@@ -613,7 +619,8 @@ impl Jobs {
             #[cfg(feature = "project-sprite")]
             live: live_sender,
         });
-        tokio::spawn(async move { jobs.run((task_id, task_key, end_note), work, sender).await });
+        let names = (task_id, task_key, end_note);
+        tokio::spawn(async move { jobs.run(names, waker, work, sender).await });
         tracing::info!(job = %id, "a job started");
         Ok(id)
     }
@@ -622,6 +629,7 @@ impl Jobs {
     async fn run(
         &self,
         (id, key, note): (JobId, String, String),
+        waker: Option<Arc<dyn Waker>>,
         work: impl Future<Output = Option<Ended>> + Send,
         sender: watch::Sender<Option<Ended>>,
     ) {
@@ -649,7 +657,7 @@ impl Jobs {
             ended.outcome
         );
         sender.send_replace(Some(ended));
-        self.tell(&id, &key, &about);
+        self.tell(&id, &key, waker, &about);
         // The wake is booked first. So a stop between the two tells twice at
         // the most, and the key of the wake stops that.
         #[cfg(feature = "project-sprite")]
@@ -658,20 +666,22 @@ impl Jobs {
 
     /// Books the wake at the end of the job `id`, unless a status or a wait
     /// showed the end.
-    fn tell(&self, id: &JobId, key: &str, about: &str) {
+    fn tell(&self, id: &JobId, key: &str, bell: Option<Arc<dyn Waker>>, about: &str) {
         let seen = lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen);
         if seen {
             return;
         }
-        let Some(waker) = self.waker() else {
+        let bell = bell.or_else(|| self.waker());
+        let Some(bell) = bell else {
             return;
         };
-        let wake = waker
+        let wake = bell
             .book(
                 &format!("{}{key}", littleguy_stores::kept_jobs::END_KEY),
+                id,
                 about,
             )
-            .map(|id| Booked { id, by: waker });
+            .map(|id| Booked { id, by: bell });
         let mut registry = lock(&self.registry);
         match (registry.jobs.get_mut(id), wake) {
             // A status that showed the end while the wake was booked
@@ -941,7 +951,7 @@ pub struct StoredWaker {
 
 #[cfg(feature = "followups")]
 impl Waker for StoredWaker {
-    fn book(&self, key: &str, about: &str) -> Option<i64> {
+    fn book(&self, key: &str, _: &JobId, about: &str) -> Option<i64> {
         let now = now_ms();
         let at = now.saturating_add(littleguy_stores::wakes::MIN_AHEAD_MS + 1000);
         match self.stores.add_wake(key, at, about, now) {
@@ -980,12 +990,14 @@ fn job_id(input: &Value) -> Result<String, AgentError> {
 pub struct Places {
     /// Whether the config has a `[jobs]` section.
     pub sandbox: bool,
-    /// Whether a wake tells this conversation that a job ended. A side
-    /// thread gets none: the wake goes to the main chat.
+    /// Whether a wake tells this conversation that a job ended.
     pub alerts: bool,
     /// The projects, when one has a project Sprite.
     #[cfg(feature = "project-sprite")]
     pub projects: Option<Arc<crate::projects::Projects>>,
+    /// Who hears of the end of each job started here. `None` is the main
+    /// chat.
+    pub waker: Option<Arc<dyn Waker>>,
 }
 
 /// The tools of `jobs`, which start in `places`.
@@ -1063,6 +1075,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
     let alerts = places.alerts;
     #[cfg(feature = "project-sprite")]
     let projects = places.projects.clone();
+    let waker = places.waker.clone();
     let sandbox = places.sandbox && jobs.has_sandbox();
     let place = if sandbox {
         sandbox_text(jobs)
@@ -1092,6 +1105,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
             let jobs = Arc::clone(&start);
             #[cfg(feature = "project-sprite")]
             let projects = projects.clone();
+            let waker = waker.clone();
             async move {
                 let job: StartJob = serde_json::from_value(input)
                     .map_err(|error| refuse(format!("the job is not valid: {error}")))?;
@@ -1099,7 +1113,8 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
                     #[cfg(feature = "project-sprite")]
                     let started = match &projects {
                         Some(projects) => {
-                            crate::projects::sprite_jobs::start(&jobs, projects, job, &ctx).await
+                            crate::projects::sprite_jobs::start(&jobs, projects, job, &ctx, waker)
+                                .await
                         }
                         None => Err(refuse(NO_PROJECT_SPRITE)),
                     };
@@ -1107,7 +1122,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
                     let started = Err(refuse(NO_PROJECT_SPRITE));
                     started?
                 } else if sandbox {
-                    jobs.start(&call_key(&ctx), job, &workspace_files(&ctx))?
+                    jobs.start(&call_key(&ctx), job, &workspace_files(&ctx), waker)?
                 } else {
                     return Err(refuse(
                         "name `project`: without [jobs], a job runs only on a project Sprite",

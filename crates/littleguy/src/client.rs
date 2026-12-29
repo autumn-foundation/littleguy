@@ -2241,6 +2241,7 @@ mod tests {
             title: Some(String::from("Docs")),
             phase: crate::protocol::SubthreadPhase::Working,
             opener: super::SubthreadOpener::Owner,
+            project: None,
             created_ms: 0,
             active_ms: 0,
             step: None,

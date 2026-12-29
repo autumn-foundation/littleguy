@@ -56,9 +56,9 @@ const PREPARE_SECS: u64 = 3_600;
 /// `lg` left behind ends by then.
 const LOCK_SECS: u64 = 900;
 
-/// What a step gets past its limit: the lock, the checkout and the end of
-/// the tool.
-const STEP_GRACE: u64 = LOCK_SECS + 300;
+/// What a step gets past its limit: the lock, the wait for memory, the
+/// checkout and the end of the tool.
+const STEP_GRACE: u64 = LOCK_SECS + 600 + 300;
 
 /// The end of a script that did not get the lock.
 const LOCKED: i32 = 93;
@@ -69,6 +69,12 @@ const UNPREPARED: i32 = 92;
 
 /// The end of a script whose tool ran out of time.
 const LATE: i32 = 91;
+
+/// The end of a script whose build took the memory of the Sprite.
+const NO_MEMORY: i32 = 94;
+
+/// Where the kernel says how much memory is free.
+const MEMINFO: &str = "/proc/meminfo";
 
 /// The refs of the two trees in the bundle.
 const NEW_REF: &str = "refs/lg/mutants/new";
@@ -148,15 +154,47 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 /// ignored, so the script first puts it back. The tool has a session of its
 /// own, so the end of the job does not kill it before it did that. A tool
 /// that still runs after two minutes is killed with its whole session.
+///
+/// A build can take all the memory of the Sprite. The Sprite then answers
+/// nothing and restarts, which also ends the jobs of the agent. So the
+/// script reads the free memory each second, and kills the tool when less
+/// than an eighth is left. It starts no build while less than a quarter is
+/// free, for ten minutes at most: a build of the agent can hold the rest.
+/// Each new low goes to the log at once, so a job that a restart ended still
+/// shows it. A read starts no program, because a start can hang when no
+/// memory is free.
 const ARM: &str = r#"take
+total=0 free=0 low=0
+memory() {
+  local key kb _
+  while read -r key kb _; do
+    case $key in
+      MemTotal:) total=$((kb / 1024)) ;;
+      MemAvailable:) free=$((kb / 1024)); break ;;
+    esac
+  done 2>/dev/null <"$meminfo"
+  if [ "$low" -eq 0 ] || [ "$free" -le $((low - total / 16)) ]; then
+    low=$free
+    echo "memory: $free of $total MB free"
+  fi
+}
 [ -e "$home/ready" ] || { echo "the mutant folder is not prepared" >&2; exit 92; }
 put "$arm" "$tree" || { echo "the tree of the arm did not check out" >&2; exit 92; }
 out="$home/out-$arm"
 rm -rf -- "$out" && mkdir -p -- "$out" || exit 1
 printf '%s' "$config" | base64 -d >"$out/run.toml" || exit 1
-export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2
+export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$home/target-$arm"
+export CARGO_BUILD_JOBS="$jobs" RUST_TEST_THREADS="$threads"
+[ "$jobs" -gt 1 ] || export CARGO_INCREMENTAL=0
 cd -- "$home/$arm" || exit 1
+waited=0
+memory
+while [ "$free" -lt $((total / 4)) ] && [ "$waited" -lt 600 ]; do
+  sleep 5
+  waited=$((waited + 5))
+  memory
+done
 (
   trap - INT
   exec setsid cargo mutants --in-place --no-shuffle --baseline run --config "$out/run.toml" --output "$out"
@@ -165,7 +203,15 @@ tool=$!
 late=
 end=$((SECONDS + limit))
 trap 'late=stopped; end=$SECONDS; kill -INT "$tool" 2>/dev/null' TERM INT HUP
+full=
 while kill -0 "$tool" 2>/dev/null; do
+  memory
+  if [ "$free" -lt $((total / 8)) ]; then
+    full="$free of $total MB were free"
+    pkill -KILL -s "$tool" 2>/dev/null
+    kill -KILL "$tool" 2>/dev/null
+    break
+  fi
   if [ -z "$late" ] && [ "$SECONDS" -ge "$end" ]; then
     late=late
     kill -INT "$tool" 2>/dev/null
@@ -180,6 +226,13 @@ wait "$tool"
 code=$?
 tail -n 12 -- "$out/run.log"
 if [ "$code" -eq 4 ]; then tail -n 30 -- "$out/mutants.out/log/baseline.log" 2>/dev/null; fi
+if [ -z "$full" ] && [ "$code" -eq 4 ] && grep -qF "signal: 9, SIGKILL" "$out/mutants.out/log/baseline.log" 2>/dev/null; then
+  full="the kernel ended a compiler"
+fi
+if [ -n "$full" ]; then
+  echo "the build took the memory of the project Sprite: $full"
+  exit 94
+fi
 [ -z "$late" ] || exit 91
 exit "$code"
 "#;
@@ -232,6 +285,8 @@ pub struct SpriteShards {
     pub projects: Arc<Projects>,
     /// The pace of the polls.
     pub pace: Pace,
+    /// The file that says how much memory is free.
+    pub meminfo: &'static str,
 }
 
 impl SpriteShards {
@@ -409,10 +464,14 @@ impl SpriteShards {
         let project = self.project(run)?;
         let config = STANDARD.encode(mutant_plan::tool_config(&run.files, Some(step.names)));
         let code = format!(
-            "lock_secs={LOCK_SECS} arm={} tree={} limit={} config={config}\n{HEAD}{ARM}",
+            "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} \
+             meminfo={} config={config}\n{HEAD}{ARM}",
             step.arm.name(),
             commit(step.tree)?,
             step.limit_secs,
+            if step.frugal { 1 } else { 2 },
+            if step.frugal { 1 } else { 4 },
+            self.meminfo,
         );
         let seen = self
             .job(
@@ -427,6 +486,7 @@ impl SpriteShards {
         let cut = match seen.exit {
             Some(LATE) => true,
             Some(UNPREPARED) => return Err(StepError::Unprepared),
+            Some(NO_MEMORY) => return Err(StepError::Memory(tail)),
             Some(LOCKED) => return Err(StepError::Failed(tail)),
             Some(code) if wrote_outcomes(code) => false,
             Some(code) => {
@@ -492,10 +552,14 @@ pub fn steps(projects: Arc<Projects>) -> Steps {
     Arc::new(SpriteShards {
         projects,
         pace: PACE,
+        meminfo: MEMINFO,
     })
 }
 
 /// `seen`, a job that ended, or why it says nothing of the branch.
+///
+/// A job is lost when its Sprite restarted. A build that took all the memory
+/// is the known cause, so it counts as one.
 fn ended(seen: JobSeen) -> Result<JobSeen, StepError> {
     match seen.why.as_deref() {
         Some("exited") => Ok(seen),
@@ -508,7 +572,11 @@ fn ended(seen: JobSeen) -> Result<JobSeen, StepError> {
             if !tail.is_empty() {
                 let _ = write!(text, ": {tail}");
             }
-            Err(StepError::Failed(text))
+            Err(match why {
+                Some("lost") => StepError::Memory(text),
+                Some("unwatched") => StepError::Unwatched(text),
+                _ => StepError::Failed(text),
+            })
         }
     }
 }
@@ -536,10 +604,11 @@ async fn bundle_of(git: &Git, run: &MutantRun) -> Result<(String, TempIndex), St
     // The guard removes the file, as it removes an index.
     let file = TempIndex::new(&git.meta_dir, "lg-mutants.bundle");
     let path = file.path().to_string_lossy().into_owned();
-    let less = format!("^{SYNCED}");
+    let synced = git.mark(SYNCED);
+    let less = format!("^{synced}");
     let mut args = vec!["bundle", "create", "-q", &path, NEW_REF, OLD_REF];
     if git
-        .ok(&["rev-parse", "--verify", "-q", SYNCED], false)
+        .ok(&["rev-parse", "--verify", "-q", &synced], false)
         .await
         .is_ok()
     {

@@ -32,6 +32,8 @@ struct Fake {
     /// Each step: its key and what it is.
     calls: Mutex<Vec<(String, String)>>,
     limits: Mutex<Vec<u64>>,
+    /// Whether each arm step ran one compiler.
+    frugal: Mutex<Vec<bool>>,
 }
 
 impl std::fmt::Debug for Fake {
@@ -51,6 +53,7 @@ impl Fake {
             prepares: Mutex::default(),
             calls: Mutex::default(),
             limits: Mutex::default(),
+            frugal: Mutex::default(),
         })
     }
 
@@ -106,6 +109,7 @@ impl Shards for Fake {
         let kind = format!("{} {}", step.arm.name(), step.names.len());
         self.calls.lock().unwrap().push((key.to_owned(), kind));
         self.limits.lock().unwrap().push(step.limit_secs);
+        self.frugal.lock().unwrap().push(step.frugal);
         let answer = (self.act)(step.arm, step.names);
         let answer = if alive() {
             answer
@@ -336,6 +340,62 @@ async fn one_flaky_failure_does_not_end_a_run() {
     }))
     .await;
     assert_eq!(run.verdict.as_deref(), Some("gain"));
+}
+
+/// Steps that fail with `error` for the first `bad` arms, then gain.
+fn fails_first(bad: u32, error: StepError) -> Arc<Fake> {
+    let done = AtomicU32::new(0);
+    Fake::new(names(2), move |arm, names| {
+        if done.fetch_add(1, Ordering::SeqCst) < bad {
+            return Err(error.clone());
+        }
+        Ok(gains(arm, names))
+    })
+}
+
+#[tokio::test]
+async fn a_step_that_took_the_memory_goes_on_with_one_compiler() {
+    // The first one does not count, so three more tries end the run.
+    let full = || StepError::Memory(String::from("90 of 8000 MB were free"));
+    let steps = fails_first(3, full());
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    let frugal = steps.frugal.lock().unwrap().clone();
+    assert_eq!(frugal, [false, true, true, true, true]);
+    let steps = fails_first(u32::MAX, full());
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+    assert!(run.reason.contains("needs more memory"), "{}", run.reason);
+    assert_eq!(steps.frugal.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_step_that_nobody_polled_is_no_failure() {
+    let paused = || StepError::Unwatched(String::from("unwatched"));
+    let steps = fails_first(5, paused());
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    // Each try is a step of its own, since a key starts once.
+    let mut keys = steps.keys();
+    keys.dedup();
+    assert_eq!(keys.len(), 8);
+    // A run that nobody can watch still ends.
+    let run = end_of(&fails_first(u32::MAX, paused())).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+}
+
+#[test]
+fn the_progress_of_an_older_version_still_reads() {
+    let mut old = serde_json::to_value(super::Progress {
+        step: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("frugal").unwrap();
+    fields.remove("unwatched").unwrap();
+    let read: super::Progress = serde_json::from_value(old).unwrap();
+    assert_eq!(read.step, 4);
 }
 
 #[tokio::test]

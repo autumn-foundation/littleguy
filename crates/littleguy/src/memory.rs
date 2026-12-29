@@ -1780,6 +1780,15 @@ mod tests {
             drop(stores);
             durability.close_memory().await;
             old.push(IDS.map(|name| std::fs::read(vectors.join(name)).unwrap()));
+            // A save this small can write its nodes and its vectors in one
+            // tick of the clock. The next open then sets the index aside,
+            // and keeps one more copy. Older nodes show a save that ended.
+            std::fs::File::options()
+                .write(true)
+                .open(data.join("indexes/indexes/graph/adjacency.idx"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
         }
         assert_ne!(old[0], old[1], "the second save has more ids");
         let copies = || -> Vec<_> {

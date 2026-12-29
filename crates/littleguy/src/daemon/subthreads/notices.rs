@@ -299,6 +299,7 @@ mod tests {
             title: title.map(str::to_owned),
             opener: Opener::Owner,
             phase: Phase::Waiting,
+            project: None,
             created_ms: 0,
             active_ms: 0,
         }

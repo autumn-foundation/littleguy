@@ -104,6 +104,7 @@ use self::rebuild::Read;
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
 pub use self::research::{Grade, Learned, Unchecked};
 use self::step::{At, MoveStep, named, stopped};
+use crate::held_lock::HeldLock;
 use crate::memory_undo::{self, Rule};
 pub use littleguy_core::recall_window::Window;
 
@@ -219,7 +220,7 @@ pub struct AletheiaStores {
     /// The lock file of the directory. It is held while the store is open.
     /// The open keeps a second handle, so a failed start does not let go
     /// of the lock while a move of the directory runs.
-    _lock: Option<Arc<std::fs::File>>,
+    _lock: Option<Arc<HeldLock>>,
 }
 
 impl std::fmt::Debug for AletheiaStores {
@@ -433,8 +434,7 @@ impl AletheiaStores {
             .truncate(false)
             .write(true)
             .open(&lock_path)?;
-        lock.try_lock()
-            .map_err(|_| OpenError::Locked(lock_path.clone()))?;
+        let lock = HeldLock::try_alone(lock).map_err(|_| OpenError::Locked(lock_path.clone()))?;
         let lock = Arc::new(lock);
         // A killed daemon can leave the folders of its copies.
         #[cfg(feature = "explore-copy")]
@@ -473,7 +473,7 @@ impl AletheiaStores {
     async fn start(
         path: String,
         embedder: Arc<dyn Embedder>,
-        lock: Option<Arc<std::fs::File>>,
+        lock: Option<Arc<HeldLock>>,
         history: usize,
     ) -> Result<Self, OpenError> {
         let on_disk = path != IN_MEMORY;
@@ -654,7 +654,7 @@ impl AletheiaStores {
         db: AletheiaDb,
         dir: Option<PathBuf>,
         embedder: Arc<dyn Embedder>,
-        lock: Option<Arc<std::fs::File>>,
+        lock: Option<Arc<HeldLock>>,
         history: usize,
         open_millis: u64,
     ) -> Result<Self, OpenError> {

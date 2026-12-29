@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use littleguy_core::DiskConfig;
 use littleguy_core::build_sweep::{Pick, pick, short_of};
+use littleguy_stores::held_lock::HeldLock;
 use tokio::sync::Notify;
 
 use super::{DiskHealth, Folder, FolderKind, Removed, SweepReport, SweepRules, SweepScope};
@@ -389,7 +390,7 @@ fn remove_cache(
     let lock = match cargo_home {
         Some(home) => match try_lock(&home.join(".package-cache")) {
             Lock::Held => return Ok(false),
-            Lock::Taken(file) => Some(file),
+            Lock::Taken(held) => Some(held),
             Lock::None => None,
         },
         None => None,
@@ -406,8 +407,8 @@ fn remove_cache(
 enum Lock {
     /// Another process holds the lock.
     Held,
-    /// The sweep holds the lock until the file drops.
-    Taken(File),
+    /// The sweep holds the lock until this drops.
+    Taken(HeldLock),
     /// There is no lock file to take.
     None,
 }
@@ -416,8 +417,8 @@ fn try_lock(path: &Path) -> Lock {
     let Ok(file) = File::options().read(true).write(true).open(path) else {
         return Lock::None;
     };
-    match file.try_lock() {
-        Ok(()) => Lock::Taken(file),
+    match HeldLock::try_alone(file) {
+        Ok(held) => Lock::Taken(held),
         Err(TryLockError::WouldBlock) => Lock::Held,
         Err(TryLockError::Error(_)) => Lock::None,
     }
@@ -431,7 +432,7 @@ fn is_cargo_lock(name: &str) -> bool {
 /// The cargo locks under the build at `path`, each taken, or `None` when a
 /// build holds one. Cargo keeps one lock in each profile folder, at most
 /// three levels down: `target/<triple>/debug/.cargo-lock`.
-fn take_locks(path: &Path) -> Option<Vec<File>> {
+fn take_locks(path: &Path) -> Option<Vec<HeldLock>> {
     let mut taken = Vec::new();
     let mut stack = vec![(path.to_path_buf(), 0_usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -447,7 +448,7 @@ fn take_locks(path: &Path) -> Option<Vec<File>> {
             if kind.is_file() && is_cargo_lock(&name) {
                 match try_lock(&entry.path()) {
                     Lock::Held => return None,
-                    Lock::Taken(file) => taken.push(file),
+                    Lock::Taken(held) => taken.push(held),
                     Lock::None => {}
                 }
             } else if kind.is_dir()

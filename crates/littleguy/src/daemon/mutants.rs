@@ -16,10 +16,7 @@ const LISTED_RUNS: u32 = 100;
 /// lacks it.
 fn off_reason() -> String {
     if crate::features::has("mutants") {
-        String::from(
-            "the mutant gate needs [projects] with [projects.mutants] on, and a [sandbox] on the \
-             host backend",
-        )
+        String::from("the mutant gate needs [projects] with [projects.mutants] on")
     } else {
         crate::features::missing("the mutant gate", "mutants")
     }
@@ -79,13 +76,6 @@ pub(super) fn listing(
 
 #[cfg(feature = "mutants")]
 impl Daemon {
-    /// Holds the mutant runner until `copied` is true: the first copy of
-    /// the runtime file shipped.
-    #[cfg(feature = "durability")]
-    pub fn hold_mutants(&self, copied: tokio::sync::watch::Receiver<bool>) {
-        self.kit.mutants.hold(copied);
-    }
-
     /// Starts the mutant runner beside the loop. A daemon whose memory
     /// store does not open starts none.
     pub(super) fn start_mutants(&mut self) -> Option<tokio::task::JoinHandle<()>> {

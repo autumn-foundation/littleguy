@@ -120,7 +120,9 @@ fn a_range_changes_tests_only_with_a_test_path() {
 #[test]
 fn a_sample_under_the_bound_keeps_every_name() {
     let names = vec!["b".to_owned(), "a".to_owned()];
-    assert_eq!(sample("abc", names, 5), vec!["a", "b"]);
+    let mut picked = sample("abc", names, 5);
+    picked.sort();
+    assert_eq!(picked, vec!["a", "b"]);
 }
 
 #[test]
@@ -133,23 +135,6 @@ fn a_sample_over_the_bound_is_fixed_by_the_head() {
     assert_eq!(one, again);
     assert_ne!(one, other);
     assert!(one.iter().all(|name| names.contains(name)));
-}
-
-const LIST: &str = r#"[
-  {"name": "src/calc.rs:1:37: replace add -> i32 with 0", "file": "src/calc.rs"},
-  {"name": "src/calc.rs:2:32: replace > with == in big", "file": "src/calc.rs"}
-]"#;
-
-#[test]
-fn a_listing_gives_the_names() {
-    assert_eq!(
-        parse_list(LIST).unwrap(),
-        vec![
-            "src/calc.rs:1:37: replace add -> i32 with 0",
-            "src/calc.rs:2:32: replace > with == in big"
-        ]
-    );
-    assert!(parse_list("not json").is_err());
 }
 
 fn outcomes(baseline: &str, rows: &[(&str, &str)]) -> String {
@@ -270,6 +255,14 @@ fn survivors_stop_at_the_bound() {
 
 proptest! {
     #[test]
+    fn a_smaller_sample_starts_a_larger_one(n in 0usize..60, max in 1usize..40) {
+        let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
+        let whole = sample("h", names.clone(), n);
+        let part = sample("h", names, max);
+        prop_assert_eq!(&whole[..part.len()], &part[..]);
+    }
+
+    #[test]
     fn a_sample_never_passes_the_bound(n in 0usize..80, max in 1usize..40, head in "[a-f0-9]{8}") {
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
         let picked = sample(&head, names, max);
@@ -352,9 +345,8 @@ fn only_files_in_a_folder_go_to_the_tool() {
 #[test]
 fn a_name_that_is_empty_or_too_long_is_left_out() {
     let long = "x".repeat(MAX_NAME_CHARS + 1);
-    let list = serde_json::json!([{"name": ""}, {"name": long}, {"name": "ok"}]).to_string();
-    assert_eq!(parse_list(&list).unwrap(), vec!["ok"]);
-    assert!(parse_list("{}").is_err());
+    let names = vec![String::new(), long, String::from("ok")];
+    assert_eq!(sample("h", names, 5), vec!["ok"]);
     assert!(parse_outcomes("{}").is_err());
 }
 

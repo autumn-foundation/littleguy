@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-12-28.
+Accepted, 2026-12-28. Superseded the same day by
+[ADR: Mutants run in shards](mutants-run-in-shards.md): the gate no longer
+uses the disk of the agent, so its runner waits for no copy.
 
 ## Context
 

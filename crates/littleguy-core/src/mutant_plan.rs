@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -16,7 +17,7 @@ use crate::mutant_gate::{self, Judgement, Outcome};
 /// The most survivors that a verdict lists.
 pub const MAX_SURVIVORS: usize = 20;
 
-/// The most characters of a mutant name. The parsers drop a longer name.
+/// The most characters of a mutant name. A run leaves out a longer name.
 pub const MAX_NAME_CHARS: usize = 500;
 
 /// Whether `path` is a test path of the `rust` toolchain: `**/tests/**`,
@@ -127,25 +128,21 @@ fn sample_key(head: &str, name: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// At most `max` of `names`, with no copy, sorted by name.
+/// At most `max` of `names`, with no copy, in the order of their shards.
 ///
-/// Over the bound, the names sort by the SHA-256 of `head` and the name,
-/// and the first `max` stay. So the same head always gives the same sample.
+/// The names sort by the SHA-256 of `head` and the name, and the first `max`
+/// stay. So the same head always gives the same sample. The order also
+/// spreads the files over the shards, so a run that ends early still
+/// measured a fair part.
 #[must_use]
 pub fn sample(head: &str, names: Vec<String>, max: usize) -> Vec<String> {
-    let unique: BTreeSet<String> = names.into_iter().collect();
-    let mut picked: Vec<String> = if unique.len() <= max {
-        unique.into_iter().collect()
-    } else {
-        let mut keyed: Vec<([u8; 32], String)> = unique
-            .into_iter()
-            .map(|name| (sample_key(head, &name), name))
-            .collect();
-        keyed.sort();
-        keyed.into_iter().take(max).map(|(_, name)| name).collect()
-    };
-    picked.sort();
-    picked
+    let unique: BTreeSet<String> = names.into_iter().filter(|name| fits(name)).collect();
+    let mut keyed: Vec<([u8; 32], String)> = unique
+        .into_iter()
+        .map(|name| (sample_key(head, &name), name))
+        .collect();
+    keyed.sort();
+    keyed.into_iter().take(max).map(|(_, name)| name).collect()
 }
 
 /// An output of `cargo mutants` that does not read.
@@ -156,24 +153,6 @@ pub struct ReadError(String);
 /// Whether `name` is a name that a run keeps.
 fn fits(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= MAX_NAME_CHARS
-}
-
-/// The mutant names of `cargo mutants --list --json`.
-///
-/// # Errors
-///
-/// Returns an error when `text` is not a JSON list.
-pub fn parse_list(text: &str) -> Result<Vec<String>, ReadError> {
-    let doc: Value = serde_json::from_str(text).map_err(|e| ReadError(e.to_string()))?;
-    let items = doc
-        .as_array()
-        .ok_or_else(|| ReadError(String::from("the list is not an array")))?;
-    Ok(items
-        .iter()
-        .filter_map(|item| item["name"].as_str())
-        .filter(|name| fits(name))
-        .map(str::to_owned)
-        .collect())
 }
 
 /// Whether `path` matches only itself as a glob of the mutant tool. A run
@@ -219,7 +198,7 @@ pub fn tool_config(files: &[String], names: Option<&[String]>) -> String {
 }
 
 /// What one arm did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmReport {
     /// Whether the tests passed on the code with no mutant.
     pub baseline_ok: bool,

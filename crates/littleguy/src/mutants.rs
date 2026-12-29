@@ -1,27 +1,24 @@
-//! The runner of the mutant gate (ADR `a-test-proves-its-kills`).
+//! The runner of the mutant gate (ADRs `a-test-proves-its-kills` and
+//! `mutants-run-in-shards`).
 //!
 //! A task beside the daemon loop takes the oldest mutant run that waits,
 //! under the daily cap of `[projects.mutants]`. For each run it:
 //!
-//! 1. builds two arms from the checkout: `new` at the head, and `old` with
-//!    each changed test path as the fork point has it;
+//! 1. prepares two arms on the project Sprite: `new` at the head, and `old`
+//!    with each changed test path as the fork point has it;
 //! 2. lists the mutants of the changed code in `new`, and takes a fixed
 //!    sample of `max_mutants`;
-//! 3. runs the same mutants in each arm;
-//! 4. pairs the outcomes by name, and records the verdict of
-//!    `littleguy_core::mutant_gate`.
+//! 3. runs the sample in shards of [`SHARD`] mutants, each one in both arms;
+//! 4. pairs the outcomes by name, records the verdict of
+//!    `littleguy_core::mutant_gate`, and wakes the agent with it.
 //!
-//! The run calls no model. A run that the daemon stops mid-way runs again
-//! from the start at the next start. A new head of the branch supersedes
-//! the run, and the runner drops its result.
-//!
-//! [`CargoMutants`] runs `cargo mutants` on the `host` backend, in the arm
-//! folder. The other backends of the engine cannot bind a folder
-//! read-write yet, so the daemon starts no runner for them, and a push
-//! queues no run.
+//! No build runs on the Sprite of the agent, and no turn waits for a run. The
+//! run calls no model. It saves its [`Progress`] after each step, so a
+//! restart of the daemon goes on from the step that ran. A new head of the
+//! branch supersedes the run, and the runner stops its step.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -30,6 +27,7 @@ use littleguy_core::mutant_gate::Verdict;
 use littleguy_core::mutant_plan::{self, ArmReport};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::{MutantEnding, MutantRun, RunState, Start};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
 use crate::projects::Projects;
@@ -38,60 +36,116 @@ use crate::projects::gate::Arm;
 /// How often the task looks for a run that waits, when no push rings it.
 pub const POLL: Duration = Duration::from_secs(60);
 
-/// The folder of the arms, under the folder of the checkouts.
-pub const ARMS_DIR: &str = ".mutants";
+/// The folder where an older `lg` built the arms, on the Sprite of the
+/// agent. The runner removes what is left of it.
+const OLD_ARMS_DIR: &str = ".mutants";
 
-/// One call of the mutant tool on one arm.
+/// The version of `cargo-mutants` that a step installs when the project
+/// Sprite has none. The setup script of zerg pins the same one.
+pub const TOOL_VERSION: &str = "27.1.0";
+
+/// The mutants of one shard.
+pub const SHARD: usize = 8;
+
+/// The failures of a step in a row that end a run.
+const MAX_FAILURES: u32 = 3;
+
+/// The failures of the tests with no mutant that end a run. A second try
+/// tells a flaky test from a broken one.
+const MAX_BASELINE_FAILURES: u32 = 2;
+
+/// The longest step, in seconds. zerg ends a job after four hours, and a
+/// step may wait for the lock of its folder first.
+const MAX_STEP_SECS: u64 = 12_000;
+
+/// The shortest step, in seconds, near the end of the time of a run.
+const MIN_STEP_SECS: u64 = 600;
+
+/// What the prepare step found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArmCall {
-    /// The tree of the arm. The tool runs in it.
-    pub dir: PathBuf,
-    /// A folder for the output of the tool, outside the tree.
-    pub out: PathBuf,
-    /// The build folder of the arm. Each arm has its own: cargo keys a
-    /// path package by its place in the workspace, so a shared folder
-    /// would run the test binary of the other arm.
-    pub target: PathBuf,
-    /// The source files to mutate.
-    pub files: Vec<String>,
-    /// The wall clock of the call.
-    pub timeout: Duration,
+pub struct Prepared {
+    /// Each mutant of the changed code.
+    pub names: Vec<String>,
+    /// The commit of the old arm.
+    pub old: String,
 }
 
-/// The mutant tool of a toolchain.
-pub trait MutantTool: Send + Sync {
-    /// Downloads what the build of `call` needs, since the arms build
-    /// offline. A failure is no end: the host may hold it all already.
-    fn fetch<'a>(&'a self, _call: &'a ArmCall) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
+/// One shard in one arm.
+#[derive(Debug, Clone, Copy)]
+pub struct ArmStep<'a> {
+    /// The arm.
+    pub arm: Arm,
+    /// The commit whose tree the arm holds.
+    pub tree: &'a str,
+    /// The mutants of the shard.
+    pub names: &'a [String],
+    /// How long the tool may run, in seconds.
+    pub limit_secs: u64,
+}
 
-    /// The names of the mutants of `call.files`.
-    fn list<'a>(&'a self, call: &'a ArmCall) -> BoxFuture<'a, Result<Vec<String>, String>>;
+/// Why a step gave no report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepError {
+    /// The step failed. Another try may pass.
+    Failed(String),
+    /// The tests fail with no mutant, or the arm does not build.
+    Baseline(String),
+    /// The project Sprite holds no prepared folder any more.
+    Unprepared,
+    /// zerg does not answer for now. The run waits and goes on later.
+    Away(String),
+    /// zerg or git refuses the run for good.
+    Refused(String),
+    /// A new head superseded the run.
+    Superseded,
+}
 
-    /// Runs the mutants named `names`, and reads what the tests did. A
-    /// report that the clock [`cut`](ArmReport::cut) holds the mutants that
-    /// ran in time.
-    fn run<'a>(
+/// Where the steps of a run happen. `key` names a step: a second call with
+/// the key of a step that started finds that step. `alive` says whether the
+/// run still counts.
+pub trait Shards: Send + Sync + std::fmt::Debug {
+    /// Builds both arms and lists the mutants.
+    fn prepare<'a>(
         &'a self,
-        call: &'a ArmCall,
-        names: &'a [String],
-    ) -> BoxFuture<'a, Result<ArmReport, String>>;
+        run: &'a MutantRun,
+        key: &'a str,
+        alive: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Prepared, StepError>>;
+
+    /// Runs one shard in one arm. A report that the clock
+    /// [`cut`](ArmReport::cut) holds the mutants that ran in time.
+    fn arm<'a>(
+        &'a self,
+        run: &'a MutantRun,
+        key: &'a str,
+        step: ArmStep<'a>,
+        alive: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<ArmReport, StepError>>;
 }
+
+/// Tells the agent that a run ended: the key of the news and its text.
+pub type Alert = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// The steps of the runs.
+pub type Steps = Arc<dyn Shards>;
 
 /// What the runner needs. The daemon sends new settings at each reload.
 #[derive(Clone)]
 pub struct Settings {
     /// The project tools, with `[projects]` and its gate.
     pub projects: Arc<Projects>,
-    /// The mutant tool.
-    pub tool: Arc<dyn MutantTool>,
+    /// Where the steps run.
+    pub steps: Steps,
+    /// Wakes the agent with a verdict. `None` in a config with no wakes:
+    /// the agent then reads `project_status`.
+    pub alert: Option<Alert>,
 }
 
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
             .field("projects", &self.projects)
+            .field("steps", &self.steps)
             .finish_non_exhaustive()
     }
 }
@@ -123,8 +177,6 @@ pub struct Link {
     tx: watch::Sender<Option<Settings>>,
     rx: Option<watch::Receiver<Option<Settings>>>,
     wake: Arc<Notify>,
-    /// Turns true once the first copy of the runtime file shipped.
-    copied: OnceLock<watch::Receiver<bool>>,
 }
 
 impl Default for Link {
@@ -134,7 +186,6 @@ impl Default for Link {
             tx,
             rx: Some(rx),
             wake: Arc::new(Notify::new()),
-            copied: OnceLock::new(),
         }
     }
 }
@@ -175,13 +226,6 @@ impl Link {
         self.tx.send_replace(settings);
     }
 
-    /// Holds the first run until `copied` is true. A first call wins. The
-    /// daemon calls it before [`Self::start`].
-    #[cfg(feature = "durability")]
-    pub fn hold(&self, copied: watch::Receiver<bool>) {
-        let _ = self.copied.set(copied);
-    }
-
     /// Starts the runner once. A second call starts none.
     pub fn start(&mut self, stores: Arc<SqliteStores>) -> Option<tokio::task::JoinHandle<()>> {
         let rx = self.rx.take()?;
@@ -189,47 +233,30 @@ impl Link {
             stores,
             rx,
             Arc::clone(&self.wake),
-            self.copied.get().cloned(),
         )))
     }
 }
 
-/// The longest wait for the first copy of the runtime file. A replica that
-/// is down never gets the copy, and the gate must still run.
-const COPY_WAIT: Duration = Duration::from_mins(30);
-
-/// Waits until `copied` is true, its sender goes, or [`COPY_WAIT`] ends.
-///
-/// Each start of `lg serve` copies the whole runtime file to the replica. A
-/// build at the same time fights for the same disk, and then each write of
-/// the agent waits for minutes (ADR `mutants-wait-for-the-first-copy`).
-async fn first_copy(copied: Option<watch::Receiver<bool>>) {
-    let Some(mut copied) = copied else {
-        return;
-    };
-    let waited = tokio::time::timeout(COPY_WAIT, copied.wait_for(|done| *done)).await;
-    if waited.is_err() {
-        tracing::warn!("the runtime file has no first copy yet; the mutant gate runs anyway");
-    }
-}
-
 /// Runs the gate beside the loop for as long as the daemon runs. A pass
-/// that fails only logs, and the next one tries again. The first run waits
-/// for `copied`, the first copy of the runtime file.
+/// that fails only logs, and the next one tries again.
 pub async fn run_forever(
     stores: Arc<SqliteStores>,
     mut settings: watch::Receiver<Option<Settings>>,
     wake: Arc<Notify>,
-    copied: Option<watch::Receiver<bool>>,
 ) {
-    // A run that the last daemon left mid-way runs again.
+    // A run that the last daemon left mid-way goes on.
     if let Err(error) = stores.requeue_running_mutant_runs() {
         tracing::warn!(%error, "the mutant runs that ran were not put back");
     }
-    first_copy(copied).await;
+    let mut swept = false;
     loop {
         let current = settings.borrow_and_update().clone();
+        if let Some(current) = current.as_ref().filter(|_| !swept) {
+            swept = true;
+            remove_old_arms(current.projects.dir.get().join(OLD_ARMS_DIR)).await;
+        }
         let outcome = match &current {
+            // zerg ends a step that nobody polls, so this Sprite stays awake.
             Some(current) => crate::sprite_task::while_busy(pass(&stores, current, now_ms())).await,
             None => Ok(Pass::Idle),
         };
@@ -257,6 +284,21 @@ pub async fn run_forever(
     }
 }
 
+/// Removes the folder `root` of an older `lg`. It can hold gigabytes in many
+/// files, so the blocking pool does it.
+async fn remove_old_arms(root: PathBuf) {
+    let removed = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&root) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(%error, dir = %root.display(), "the old mutant arms stay on the disk");
+        }
+        _ => {}
+    })
+    .await;
+    if let Err(error) = removed {
+        tracing::warn!(%error, "the removal of the old mutant arms did not end");
+    }
+}
+
 fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
@@ -265,7 +307,8 @@ fn now_ms() -> i64 {
 ///
 /// # Errors
 ///
-/// Returns an error when the store fails.
+/// Returns an error when the store fails, or zerg does not answer. The run
+/// then waits, and a later pass goes on with it.
 pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Result<Pass> {
     let gate = settings.projects.config.mutants;
     if !gate.on {
@@ -279,18 +322,8 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
         Start::Gone => return Ok(Pass::Ended),
         Start::Started => {}
     }
-    let root = settings
-        .projects
-        .dir
-        .get()
-        .join(ARMS_DIR)
-        .join(run.id.to_string());
-    // One run measures at a time. So the arms of a run that a crash
-    // stopped can go, and a run that a restart put back starts clean.
-    remove_arms(settings.projects.dir.get().join(ARMS_DIR)).await;
-    let measured = measure(stores, settings, &run, &root).await;
-    remove_arms(root).await;
-    let ending = match measured {
+    tracing::info!(run = run.id, project = %run.project, branch = %run.branch, "a mutant run starts");
+    let ending = match measure(stores, settings, &run).await? {
         Measured::Ended(ending) => ending,
         Measured::Superseded => return Ok(Pass::Superseded),
     };
@@ -306,28 +339,42 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
     };
     if ending.verdict == Verdict::Unmeasured.label() {
         tracing::warn!(run = run.id, reason = %ending.reason, "a mutant run is unmeasured");
-    }
-    if stores.finish_mutant_run(run.id, &ending, now_ms().max(now))? {
-        Ok(Pass::Ended)
     } else {
-        Ok(Pass::Superseded)
+        tracing::info!(run = run.id, verdict = %ending.verdict, counted = ending.counted, "a mutant run ended");
     }
+    if !stores.finish_mutant_run(run.id, &ending, now_ms().max(now))? {
+        return Ok(Pass::Superseded);
+    }
+    if let Some(alert) = &settings.alert {
+        alert(&format!("mutants:{}", run.id), &news(&run, &ending));
+    }
+    Ok(Pass::Ended)
 }
 
-/// Removes the arm folder `root`. The build folders of the arms hold
-/// gigabytes in many files, so the blocking pool does it, and the daemon
-/// keeps its worker threads.
-async fn remove_arms(root: PathBuf) {
-    let removed = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&root) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            tracing::warn!(%error, dir = %root.display(), "the arms of a mutant run stay on the disk");
+/// What the agent hears of `run`. It holds no text of the repository: a
+/// mutant name comes from the code of the branch, and `project_status` shows
+/// it as outside text.
+fn news(run: &MutantRun, ending: &MutantEnding) -> String {
+    let next = match Verdict::from_label(&ending.verdict) {
+        Some(Verdict::Gain) => "The new tests catch faults that the old ones miss.",
+        Some(Verdict::NoGain) => {
+            "The new tests lost a kill, or caught no fault that the old ones miss. Read the \
+             survivors with project_status, write a test that catches one, and push the branch \
+             again."
         }
-        _ => {}
-    })
-    .await;
-    if let Err(error) = removed {
-        tracing::warn!(%error, "the removal of the arms did not end");
-    }
+        _ => "It gives no verdict. project_status says why.",
+    };
+    format!(
+        "The mutant gate of {} in {} ended: {}. {} mutants counted, {} kills gained, {} lost, {} \
+         missed. {next}",
+        run.branch,
+        run.project,
+        ending.verdict,
+        ending.counted,
+        ending.gained,
+        ending.lost,
+        ending.missed
+    )
 }
 
 /// What a measure came to.
@@ -363,18 +410,124 @@ fn still_runs(stores: &SqliteStores, id: i64) -> bool {
     }
 }
 
-/// The end of a run of `picked` mutants whose two baselines passed.
-fn ending(old: &ArmReport, new: &ArmReport, picked: usize) -> Measured {
-    let compared = mutant_plan::compare(old, new);
+/// Where a run is. The store keeps it as JSON after each step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Progress {
+    /// The number of the step that runs. It is in the key of the step, so
+    /// a restart finds the job of the step.
+    step: u64,
+    /// When the step began, or `None` between two steps.
+    began_ms: Option<i64>,
+    /// Whether the project Sprite holds the arms.
+    prepared: bool,
+    /// The commit of the old arm.
+    old: String,
+    /// The mutants of the sample.
+    picked: usize,
+    /// The mutants with no outcome yet, in the order of the shards.
+    left: Vec<String>,
+    /// The outcomes of the new arm in the shard that the old arm runs now.
+    pending: Option<ArmReport>,
+    /// The outcomes of the new arm in the shards that ended.
+    new: ArmReport,
+    /// The outcomes of the old arm in the shards that ended.
+    old_report: ArmReport,
+    /// The failures in a row.
+    failures: u32,
+    /// The failures of the tests with no mutant, in a row.
+    baseline_failures: u32,
+    /// The seconds of the steps, less the first one of each arm.
+    spent_secs: u64,
+}
+
+impl Progress {
+    /// What the status says of the run.
+    fn note(&self) -> String {
+        if self.picked == 0 {
+            return String::from("prepares the project Sprite");
+        }
+        format!(
+            "measured {} of {} mutants",
+            self.picked.saturating_sub(self.left.len()),
+            self.picked
+        )
+    }
+
+    /// Whether the arm that runs next has no step behind it. That step
+    /// builds everything, so it gets the whole time and counts for none.
+    const fn is_first(&self) -> bool {
+        if self.pending.is_none() {
+            !self.new.baseline_ok
+        } else {
+            !self.old_report.baseline_ok
+        }
+    }
+
+    /// Ends the step that began, at `now`.
+    fn end_step(&mut self, first: bool, now: i64) {
+        let took = self
+            .began_ms
+            .take()
+            .map_or(0, |began| now.saturating_sub(began).max(0));
+        if !first {
+            self.spent_secs = self
+                .spent_secs
+                .saturating_add(u64::try_from(took / 1_000).unwrap_or(0));
+        }
+        self.step += 1;
+    }
+
+    /// Takes the report of the new arm on `shard`. `first` says that the step
+    /// built the arm.
+    fn take_new(&mut self, shard: &[String], report: ArmReport, first: bool) {
+        let none_ran = report.mutants.is_empty();
+        // A mutant that did not run in time stays for a later shard. When
+        // none ran though the arm was built, one takes too long for any
+        // shard.
+        self.left.retain(|name| {
+            if report.cut && (first || !none_ran) {
+                !report.mutants.contains_key(name)
+            } else {
+                !shard.contains(name)
+            }
+        });
+        self.new.baseline_ok = true;
+        // The old arm must not run with no name: the tool reads that as
+        // every mutant.
+        self.pending = (!none_ran).then_some(report);
+    }
+
+    /// Takes the report of the old arm on the shard that waits.
+    fn take_old(&mut self, report: ArmReport) {
+        if let Some(new) = self.pending.take() {
+            self.new.mutants.extend(new.mutants);
+        }
+        self.old_report.baseline_ok = true;
+        self.old_report.mutants.extend(report.mutants);
+    }
+}
+
+/// The end of a run with the outcomes of `progress`. `stopped` says why the
+/// run ended before its last shard.
+fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
+    let compared = mutant_plan::compare(&progress.old_report, &progress.new);
     let judged = compared.judgement;
     // A mutant that did not run could show the gain, so a cut run rejects
     // no branch for the lack of one. A lost kill still does. The counts and
     // the survivors stay, so the agent can act on them.
-    let cut = (new.cut || old.cut) && judged.lost == 0 && judged.gained == 0;
+    // A mutant ran when both arms have its outcome.
+    let ran = progress
+        .new
+        .mutants
+        .keys()
+        .filter(|name| progress.old_report.mutants.contains_key(*name))
+        .count();
+    let cut = ran < progress.picked && judged.lost == 0 && judged.gained == 0;
     let (verdict, reason) = if cut {
+        let why = stopped.unwrap_or("the time ran out");
         let reason = format!(
-            "the time ran out after {} of {} mutants, and none of them shows a gain",
-            judged.counted, picked
+            "{ran} of {} mutants ran, and none of them shows a gain: {why}",
+            progress.picked
         );
         (Verdict::Unmeasured, reason)
     } else {
@@ -391,178 +544,280 @@ fn ending(old: &ArmReport, new: &ArmReport, picked: usize) -> Measured {
     })
 }
 
-/// Builds the arms of `run` under `root`, runs both, and judges them.
-async fn measure(
-    stores: &SqliteStores,
-    settings: &Settings,
-    run: &MutantRun,
-    root: &Path,
-) -> Measured {
-    let projects = &settings.projects;
-    let Some(project) = projects.config.project(&run.project).cloned() else {
-        return unmeasured(format!("{} is not a project any more", run.project));
-    };
-    if mutant_plan::examinable(&run.files).is_empty() {
-        return unmeasured("the branch changes no source file that a mutant can reach");
+/// The time of the steps of a run.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    /// The longest first step of an arm.
+    arm_secs: u64,
+}
+
+impl Clock {
+    /// What both arms may take after their first steps.
+    const fn budget(self) -> u64 {
+        self.arm_secs.saturating_mul(2)
     }
-    let new = match projects.build_arm(&project, run, root, Arm::New).await {
-        Ok(dir) => dir,
-        Err(why) => return unmeasured(format!("the new arm was not built: {why}")),
+
+    /// The limit of the next step.
+    fn limit(self, first: bool, spent: u64) -> u64 {
+        let limit = if first {
+            self.arm_secs
+        } else {
+            self.arm_secs
+                .min(self.budget().saturating_sub(spent).max(MIN_STEP_SECS))
+        };
+        limit.min(MAX_STEP_SECS)
+    }
+}
+
+/// What the next step is.
+enum Next {
+    Prepare,
+    New(Vec<String>),
+    Old(Vec<String>),
+    Done,
+}
+
+/// The step that follows `progress`.
+fn next_step(progress: &Progress, clock: Clock) -> Next {
+    if !progress.prepared {
+        return Next::Prepare;
+    }
+    if let Some(pending) = &progress.pending {
+        return Next::Old(pending.mutants.keys().cloned().collect());
+    }
+    if progress.left.is_empty() || progress.spent_secs >= clock.budget() {
+        return Next::Done;
+    }
+    Next::New(progress.left.iter().take(SHARD).cloned().collect())
+}
+
+/// What one step did.
+enum Did {
+    Prepared(Prepared),
+    New(Vec<String>, ArmReport),
+    Old(ArmReport),
+}
+
+/// Why `run` cannot be measured at all, when it cannot.
+fn unfit(settings: &Settings, run: &MutantRun) -> Option<String> {
+    let Some(project) = settings.projects.config.project(&run.project) else {
+        return Some(format!("{} is not a project any more", run.project));
     };
-    let old = Arm::Old.dir(root);
-    let timeout = Duration::from_secs(projects.config.mutants.timeout_secs);
-    let call = |dir: PathBuf, name: &str| ArmCall {
-        dir,
-        out: root.join(format!("out-{name}")),
-        target: root.join(format!("target-{name}")),
-        files: run.files.clone(),
-        timeout,
+    if !project.sprite {
+        return Some(String::from("the project has no Sprite of its own"));
+    }
+    mutant_plan::examinable(&run.files)
+        .is_empty()
+        .then(|| String::from("the branch changes no source file that a mutant can reach"))
+}
+
+/// The step that goes on now.
+#[derive(Debug, Clone, Copy)]
+struct Begun {
+    /// Whether it builds its arm.
+    first: bool,
+    /// How long its tool may run, in seconds.
+    limit_secs: u64,
+}
+
+impl Progress {
+    /// Takes what a step `did`. `Some` is the end of the run. A prepare of
+    /// the head `head` picks `max` mutants at most.
+    fn take(&mut self, did: Did, begun: Begun, head: &str, max: usize) -> Option<Measured> {
+        self.end_step(begun.first, now_ms());
+        self.failures = 0;
+        match did {
+            Did::Prepared(found) => {
+                self.prepared = true;
+                self.old = found.old;
+                // A second prepare keeps the shards that ended.
+                if self.picked == 0 {
+                    self.left = mutant_plan::sample(head, found.names, max);
+                    self.picked = self.left.len();
+                }
+                return (self.picked == 0)
+                    .then(|| unmeasured("the mutant tool found no mutant in the changed code"));
+            }
+            Did::New(_, report) | Did::Old(report) if begun.first && !report.baseline_ok => {
+                return Some(unmeasured(format!(
+                    "the build and the tests with no mutant ran past {} s",
+                    begun.limit_secs
+                )));
+            }
+            Did::New(shard, report) => self.take_new(&shard, report, begun.first),
+            Did::Old(report) => self.take_old(report),
+        }
+        self.baseline_failures = 0;
+        None
+    }
+
+    /// Takes the failure of a step that may run again. `Err` is the end of
+    /// the run, and `Ok` says what failed.
+    fn fail(&mut self, error: StepError, begun: Begun) -> Result<String, Measured> {
+        self.end_step(begun.first, now_ms());
+        self.failures += 1;
+        let why = match error {
+            StepError::Baseline(tail) => {
+                self.baseline_failures += 1;
+                let whose = if self.pending.is_none() {
+                    "the tests of the branch fail with no mutant, or the branch does not build"
+                } else {
+                    "the tests of the base fail on the branch with no mutant, so the gate cannot \
+                     compare the two suites"
+                };
+                let why = format!("{whose}: {tail}");
+                if self.baseline_failures >= MAX_BASELINE_FAILURES {
+                    return Err(unmeasured(why));
+                }
+                why
+            }
+            StepError::Unprepared => {
+                self.prepared = false;
+                String::from("the project Sprite lost the mutant folder")
+            }
+            StepError::Failed(why) | StepError::Away(why) => why,
+            StepError::Refused(why) => return Err(stopped(self, &why)),
+            StepError::Superseded => return Err(Measured::Superseded),
+        };
+        if self.failures >= MAX_FAILURES {
+            return Err(stopped(self, &why));
+        }
+        Ok(why)
+    }
+}
+
+/// Runs the steps of `run` from its saved progress, and judges it.
+async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) -> Result<Measured> {
+    if let Some(why) = unfit(settings, run) {
+        return Ok(unmeasured(why));
+    }
+    let config = &settings.projects.config.mutants;
+    let clock = Clock {
+        arm_secs: config.timeout_secs,
     };
-    let new_call = call(new, "new");
-    let old_call = call(old, "old");
-    for dir in [&new_call.out, &old_call.out] {
-        if let Err(error) = std::fs::create_dir_all(dir) {
-            return unmeasured(format!("no output folder: {error}"));
+    let max = usize::try_from(config.max_mutants).unwrap_or(usize::MAX);
+    let mut progress = saved(stores, run.id)?;
+    let alive = || still_runs(stores, run.id);
+    let save = |progress: &Progress, advanced: bool| -> Result<bool> {
+        let text = serde_json::to_string(progress)?;
+        Ok(stores.save_mutant_progress(run.id, &text, &progress.note(), advanced)?)
+    };
+    loop {
+        let next = next_step(&progress, clock);
+        if matches!(next, Next::Done) {
+            return Ok(ending(&progress, None));
+        }
+        // A prepare builds new commits, so each try is a step of its own.
+        if matches!(next, Next::Prepare) && progress.began_ms.is_some() {
+            progress.end_step(true, now_ms());
+        }
+        progress.began_ms.get_or_insert_with(now_ms);
+        if !save(&progress, false)? {
+            return Ok(Measured::Superseded);
+        }
+        let first = matches!(next, Next::Prepare) || progress.is_first();
+        let begun = Begun {
+            first,
+            limit_secs: clock.limit(first, progress.spent_secs),
+        };
+        let key = step_key(run, progress.step);
+        let did = take_step(
+            settings,
+            run,
+            &progress,
+            next,
+            &key,
+            begun.limit_secs,
+            &alive,
+        )
+        .await;
+        let advanced = did.is_ok();
+        match did {
+            Ok(did) => {
+                if let Some(end) = progress.take(did, begun, &run.head, max) {
+                    return Ok(end);
+                }
+                tracing::info!(run = run.id, progress = %progress.note(), "a mutant step ended");
+            }
+            // The step may still run. The next pass finds it by its key.
+            Err(StepError::Away(why)) => {
+                anyhow::bail!("{}", settings.projects.redact_text(&why));
+            }
+            Err(error) => match progress.fail(error, begun) {
+                Ok(why) => {
+                    let why = settings.projects.redact_text(&why);
+                    tracing::warn!(run = run.id, %why, "a mutant step failed");
+                }
+                Err(end) => return Ok(end),
+            },
+        }
+        if !save(&progress, advanced)? {
+            return Ok(Measured::Superseded);
         }
     }
-    let names = match settings.tool.list(&new_call).await {
-        Ok(names) => names,
-        Err(why) => return unmeasured(why),
-    };
-    if let Err(why) = settings.tool.fetch(&new_call).await {
-        let why = projects.redact_text(&why);
-        tracing::warn!(run = run.id, %why, "the crates of a mutant run were not fetched");
-    }
-    let max = usize::try_from(projects.config.mutants.max_mutants).unwrap_or(usize::MAX);
-    let names = mutant_plan::sample(&run.head, names, max);
-    if names.is_empty() {
-        return unmeasured("the mutant tool found no mutant in the changed code");
-    }
-    let new_report = match settings.tool.run(&new_call, &names).await {
-        Ok(report) => report,
-        Err(why) => return unmeasured(why),
-    };
-    if !still_runs(stores, run.id) {
-        return Measured::Superseded;
-    }
-    if !new_report.baseline_ok {
-        return unmeasured(
-            "the tests of the branch fail with no mutant, or the branch does not build",
-        );
-    }
-    // An empty list of names means every mutant to the tool, so the old arm
-    // must not run with one.
-    if new_report.cut && new_report.mutants.is_empty() {
-        return unmeasured(format!(
-            "the time ran out after 0 of {} mutants",
-            names.len()
-        ));
-    }
-    // The old arm is built only now. Code of the new arm that runs in its
-    // run then finds no old arm to change.
-    if let Err(why) = projects.build_arm(&project, run, root, Arm::Old).await {
-        return unmeasured(format!("the old arm was not built: {why}"));
-    }
-    // A mutant that the new arm did not reach compares with nothing.
-    let paired: Vec<String> = if new_report.cut {
-        new_report.mutants.keys().cloned().collect()
+}
+
+/// The end of a run that cannot go on, for `why`. The shards that ended
+/// still count.
+fn stopped(progress: &Progress, why: &str) -> Measured {
+    if progress.new.mutants.is_empty() {
+        unmeasured(why)
     } else {
-        names.clone()
-    };
-    let old_report = match settings.tool.run(&old_call, &paired).await {
-        Ok(report) => report,
-        Err(why) => return unmeasured(why),
-    };
-    if !still_runs(stores, run.id) {
-        return Measured::Superseded;
+        ending(progress, Some(why))
     }
-    if !old_report.baseline_ok {
-        return unmeasured(
-            "the tests of the base fail on the branch with no mutant, so the gate cannot compare \
-             the two suites",
-        );
-    }
-    ending(&old_report, &new_report, names.len())
 }
 
-/// `cargo mutants` on the `host` backend.
-///
-/// Each call runs in the arm folder as a process of the user of `lg`, with
-/// the network of the host. It gets no secret variable of `lg`, and cargo
-/// does not fetch. Each arm has its own build folder. A config file of the
-/// daemon names the files and the mutants, so the tool does not read the
-/// config of the repository. `--in-place` mutates the arm itself.
-#[derive(Debug, Clone)]
-pub struct CargoMutants {
-    /// `[sandbox]`, for its toolchains and its environment.
-    pub sandbox: littleguy_core::SandboxConfig,
-    /// The names of the variables that hold secrets.
-    pub secrets: Vec<String>,
+/// The saved progress of the run `id`. Text that does not read starts again.
+fn saved(stores: &SqliteStores, id: i64) -> Result<Progress> {
+    let Some(text) = stores.mutant_progress(id)? else {
+        return Ok(Progress::default());
+    };
+    Ok(serde_json::from_str(&text).unwrap_or_else(|error| {
+        tracing::warn!(%error, run = id, "the progress of a mutant run does not read");
+        Progress::default()
+    }))
 }
 
-/// The status of the script when the host has no `cargo mutants`.
-const NO_TOOL: i32 = 90;
-
-/// The script of a call: `$1` is the config file, `$2` the output folder,
-/// `$3` `list`, `fetch` or `run`, and `$4` the seconds that a run may take.
-///
-/// `cargo mutants` starts each build in a process group of its own. So a
-/// kill of the group of this script would leave the build running. The
-/// script stops the tool with a SIGINT instead: the tool then ends its
-/// build, and the outcomes so far are whole.
-///
-/// The build shares its host with the daemon. On Linux the kernel ends a
-/// process of this script first when the memory runs out, not the daemon.
-const SCRIPT: &str = r#"set -u
-{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null
-if [ "$3" = fetch ]; then
-  exec cargo fetch --locked >"$2/fetch.log" 2>&1
-fi
-cargo mutants --version >/dev/null 2>&1 || exit 90
-if [ "$3" = list ]; then
-  exec cargo mutants --list --json --config "$1" >"$2/list.json" 2>"$2/list.log"
-fi
-cargo mutants --in-place --no-shuffle --baseline run --config "$1" --output "$2" \
-  >"$2/run.log" 2>&1 &
-tool=$!
-{ sleep "$4"; : >"$2/late"; kill -INT "$tool"; } >/dev/null 2>&1 &
-wait "$tool"
-code=$?
-if [ -e "$2/late" ]; then exit 91; fi
-exit "$code"
-"#;
-
-/// The compilers that an arm runs at once. Each one can hold gigabytes, and
-/// cargo would start one per core of the Sprite.
-const BUILD_JOBS: &str = "2";
-
-/// The status of the script when the time of a run is over.
-const LATE: i32 = 91;
-
-/// The seconds that the tool may run inside the wall clock `timeout`. The
-/// rest is for its end, before the backend kills the script.
-fn soft_limit(timeout: Duration) -> u64 {
-    let secs = timeout.as_secs();
-    secs.saturating_sub((secs / 10).clamp(1, 60)).max(1)
+/// The key of the step `step` of `run`. It holds the head, so a run of an
+/// older copy of the store never finds the step of another branch.
+fn step_key(run: &MutantRun, step: u64) -> String {
+    let head = run.head.get(..12).unwrap_or(&run.head);
+    format!("mutants:{}:{}:{head}:{step}", run.id, run.queued_ms)
 }
 
-/// The reason of an arm that ran out of time with nothing to compare.
-fn too_late(timeout: Duration) -> String {
-    format!(
-        "the mutant tool ran past {} s in one arm",
-        timeout.as_secs()
-    )
+/// Does the step `next`.
+async fn take_step(
+    settings: &Settings,
+    run: &MutantRun,
+    progress: &Progress,
+    next: Next,
+    key: &str,
+    limit_secs: u64,
+    alive: &(dyn Fn() -> bool + Sync),
+) -> Result<Did, StepError> {
+    let (arm, tree, names) = match next {
+        Next::New(names) => (Arm::New, &run.head, names),
+        Next::Old(names) => (Arm::Old, &progress.old, names),
+        Next::Prepare | Next::Done => {
+            return settings
+                .steps
+                .prepare(run, key, alive)
+                .await
+                .map(Did::Prepared);
+        }
+    };
+    let step = ArmStep {
+        arm,
+        tree,
+        names: &names,
+        limit_secs,
+    };
+    let report = settings.steps.arm(run, key, step, alive).await?;
+    Ok(match arm {
+        Arm::New => Did::New(names, report),
+        Arm::Old => Did::Old(report),
+    })
 }
-
-/// Whether a run of `cargo mutants` that ended with `code` wrote its
-/// outcome file. 0: all caught. 2: some missed. 3: some timed out. 4: the
-/// baseline failed.
-const fn wrote_outcomes(code: i32) -> bool {
-    matches!(code, 0 | 2..=4)
-}
-
-/// The most bytes of a log that a reason reads, from its end.
-const TAIL_BYTES: u64 = 64 << 10;
 
 /// The most characters of a reason.
 pub const MAX_REASON_CHARS: usize = 2_000;
@@ -572,157 +827,6 @@ fn short_reason(text: &str) -> String {
     match text.char_indices().nth(MAX_REASON_CHARS) {
         Some((at, _)) => format!("{} [cut]", &text[..at]),
         None => text.to_owned(),
-    }
-}
-
-/// The last lines of the file at `path`, for a reason. It reads at most
-/// the last [`TAIL_BYTES`] of the file.
-fn tail_of(path: &Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let size = file.metadata().map_or(0, |meta| meta.len());
-    if file
-        .seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES)))
-        .is_err()
-    {
-        return String::new();
-    }
-    let mut bytes = Vec::new();
-    if file.take(TAIL_BYTES).read_to_end(&mut bytes).is_err() {
-        return String::new();
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    short_reason(&lines[lines.len().saturating_sub(8)..].join("\n"))
-}
-
-/// The most bytes of an output file of the tool that the daemon reads.
-const MAX_OUTPUT_BYTES: u64 = 16 << 20;
-
-/// The text of the output file at `path`, when it is small enough.
-fn read_output(path: &Path) -> Result<String, String> {
-    let size = std::fs::metadata(path)
-        .map_err(|e| format!("the mutant tool wrote no {}: {e}", path.display()))?
-        .len();
-    if size > MAX_OUTPUT_BYTES {
-        return Err(format!(
-            "the mutant tool wrote {size} bytes to {}, past the bound",
-            path.display()
-        ));
-    }
-    std::fs::read_to_string(path).map_err(|e| format!("{} does not read: {e}", path.display()))
-}
-
-impl CargoMutants {
-    /// Runs the script in `call.dir` with the config text `config`.
-    async fn script(&self, call: &ArmCall, config: &str, mode: &str) -> Result<i32, String> {
-        use autumn_harvest::sandbox::{RunStatus, SandboxRequest};
-        let file = call.out.join(format!("{mode}.toml"));
-        std::fs::write(&file, config).map_err(|e| format!("no tool config: {e}"))?;
-        let runtime = crate::sandbox::arm_runtime(
-            &self.sandbox,
-            &self.secrets,
-            call.dir.clone(),
-            call.timeout,
-        )
-        .map_err(|e| format!("the arm does not run: {e:#}"))?;
-        let path_of = |path: &Path| path.to_string_lossy().into_owned();
-        let request = SandboxRequest::new("bash", SCRIPT)
-            .with_arg(path_of(&file))
-            .with_arg(path_of(&call.out))
-            .with_arg(mode)
-            .with_arg(soft_limit(call.timeout).to_string())
-            .with_env("CARGO_NET_OFFLINE", (mode != "fetch").to_string())
-            .with_env("CARGO_TERM_COLOR", "never")
-            // Nobody debugs an arm. Debug info only costs a Sprite memory
-            // and disk.
-            .with_env("CARGO_BUILD_JOBS", BUILD_JOBS)
-            .with_env("CARGO_PROFILE_DEV_DEBUG", "0")
-            .with_env("CARGO_PROFILE_TEST_DEBUG", "0")
-            .with_env("CARGO_TARGET_DIR", path_of(&call.target));
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let outcome = runtime
-            .run(&request, &cancel)
-            .await
-            .map_err(|e| format!("the mutant tool did not run: {e}"))?;
-        let code = match outcome.status {
-            RunStatus::Exited { code } => code,
-            RunStatus::TimedOut => return Err(too_late(call.timeout)),
-            RunStatus::Signaled { signal } => {
-                return Err(format!("the mutant tool ended on signal {signal}"));
-            }
-        };
-        if code == NO_TOOL {
-            return Err(String::from("the host has no cargo-mutants"));
-        }
-        Ok(code)
-    }
-}
-
-impl MutantTool for CargoMutants {
-    /// `cargo fetch` with the lockfile of the arm. It downloads, and builds
-    /// nothing. A sandbox with no network gets none here.
-    fn fetch<'a>(&'a self, call: &'a ArmCall) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            if !self.sandbox.network {
-                return Ok(());
-            }
-            match self.script(call, "", "fetch").await? {
-                0 => Ok(()),
-                code => Err(format!(
-                    "cargo fetch ended with {code}: {}",
-                    tail_of(&call.out.join("fetch.log"))
-                )),
-            }
-        })
-    }
-
-    fn list<'a>(&'a self, call: &'a ArmCall) -> BoxFuture<'a, Result<Vec<String>, String>> {
-        Box::pin(async move {
-            let config = mutant_plan::tool_config(&call.files, None);
-            let code = self.script(call, &config, "list").await?;
-            if code != 0 {
-                return Err(format!(
-                    "cargo mutants --list ended with {code}: {}",
-                    tail_of(&call.out.join("list.log"))
-                ));
-            }
-            let text = read_output(&call.out.join("list.json"))?;
-            mutant_plan::parse_list(&text).map_err(|e| e.to_string())
-        })
-    }
-
-    fn run<'a>(
-        &'a self,
-        call: &'a ArmCall,
-        names: &'a [String],
-    ) -> BoxFuture<'a, Result<ArmReport, String>> {
-        Box::pin(async move {
-            let config = mutant_plan::tool_config(&call.files, Some(names));
-            let code = self.script(call, &config, "run").await?;
-            if code == LATE {
-                // The time can end before the tool writes an outcome.
-                return read_output(&call.out.join("mutants.out/outcomes.json"))
-                    .ok()
-                    .and_then(|text| mutant_plan::parse_outcomes(&text).ok())
-                    .filter(|report| report.baseline_ok)
-                    .map(|report| ArmReport {
-                        cut: true,
-                        ..report
-                    })
-                    .ok_or_else(|| too_late(call.timeout));
-            }
-            if !wrote_outcomes(code) {
-                return Err(format!(
-                    "cargo mutants ended with {code}: {}",
-                    tail_of(&call.out.join("run.log"))
-                ));
-            }
-            let text = read_output(&call.out.join("mutants.out/outcomes.json"))?;
-            mutant_plan::parse_gate_outcomes(&text).map_err(|e| e.to_string())
-        })
     }
 }
 

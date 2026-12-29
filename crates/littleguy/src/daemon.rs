@@ -1547,6 +1547,14 @@ fn open_runtime(
         }
     }
     crate::paths::private_database(&runtime)?;
+    // The open of the engine reads each finished task without this index
+    // (ADR `a-start-reads-no-finished-task`).
+    match littleguy_stores::runtime_start::index_running_tasks(&runtime) {
+        Ok(true) => tracing::info!("the runtime file has an index of its running tasks now"),
+        Ok(false) => {}
+        // The engine opens the file without the index too, only slower.
+        Err(error) => tracing::warn!(%error, "the running tasks got no index"),
+    }
     // A durable runtime ships, so its replicator is its one checkpointer
     // (ADR 0053).
     let rt = if replicated {
@@ -8827,6 +8835,27 @@ mod tests {
             Arc::new(OfflineModel::new()),
         );
         assert_eq!(plain.routing.allowed(&channel).count(), 0);
+    }
+
+    /// The second start finds the task table, so it adds the index.
+    #[test]
+    fn a_start_indexes_the_running_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let indexed = || {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name = 'lg_harvest_tasks_running'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        drop(open_runtime(&db, None).unwrap());
+        assert_eq!(indexed(), 0);
+        drop(open_runtime(&db, None).unwrap());
+        assert_eq!(indexed(), 1);
     }
 
     fn open_with(db: &Path, config: &Config) -> Daemon {

@@ -10,7 +10,7 @@
 //! background job there keeps it until the job ends too.
 //!
 //! A thread with a project Sprite of its own shares no work tree. Its
-//! running jobs are on record at its seat, so that no cleanup takes its
+//! running commands and jobs are on record at its seat, so that no cleanup takes its
 //! checkout before they end.
 
 use std::collections::BTreeMap;
@@ -77,19 +77,19 @@ impl Holds {
     /// Keeps `project` for a job of `seat`, until the answer drops. The turn
     /// that starts the job holds the project first, so no other seat can
     /// hold it here.
-    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[cfg(feature = "project-sprite")]
     pub fn job(self: &Arc<Self>, project: &str, seat: u64) -> JobHold {
         self.job_in((project.to_owned(), None), seat)
     }
 
-    /// Records a job of `seat` on its own Sprite of `project`, until the
+    /// Records a command or a job of `seat` on its own Sprite of `project`, until the
     /// answer drops. It keeps no other seat out.
-    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[cfg(feature = "project-sprite")]
     pub fn own_job(self: &Arc<Self>, project: &str, seat: u64) -> JobHold {
         self.job_in((project.to_owned(), Some(seat)), seat)
     }
 
-    /// Whether a job of `seat` runs on its own Sprite of `project`.
+    /// Whether a command or a job of `seat` runs on its own Sprite of `project`.
     pub fn runs_own_job(&self, project: &str, seat: u64) -> bool {
         self.by
             .lock()
@@ -98,7 +98,7 @@ impl Holds {
     }
 
     /// Keeps `tree` for a job of `seat`, until the answer drops.
-    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[cfg(feature = "project-sprite")]
     fn job_in(self: &Arc<Self>, tree: Tree, seat: u64) -> JobHold {
         self.by
             .lock()
@@ -154,14 +154,14 @@ impl Holds {
 }
 
 /// The hold of one job on its project.
-#[cfg(all(feature = "project-sprite", feature = "jobs"))]
+#[cfg(feature = "project-sprite")]
 #[derive(Debug)]
 pub struct JobHold {
     holds: Arc<Holds>,
     tree: Tree,
 }
 
-#[cfg(all(feature = "project-sprite", feature = "jobs"))]
+#[cfg(feature = "project-sprite")]
 impl Drop for JobHold {
     fn drop(&mut self) {
         let mut by = self.holds.by.lock().unwrap_or_else(PoisonError::into_inner);
@@ -193,7 +193,7 @@ mod tests {
         assert_eq!(holds.take("docs", 3), Err(MAIN_SEAT));
     }
 
-    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[cfg(feature = "project-sprite")]
     #[test]
     fn a_job_keeps_the_work_tree_after_its_turn() {
         let holds = Arc::new(Holds::default());
@@ -212,7 +212,7 @@ mod tests {
         holds.take("docs", MAIN_SEAT).unwrap();
     }
 
-    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[cfg(feature = "project-sprite")]
     #[test]
     fn a_job_on_its_own_sprite_is_on_record_and_keeps_nobody_out() {
         let holds = Arc::new(Holds::default());

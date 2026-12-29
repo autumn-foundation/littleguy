@@ -980,6 +980,8 @@ impl Tool for SpriteCode {
                 return super::sprite_jobs::run_code(background, &self.projects, &input, ctx).await;
             }
             self.projects.sprite_route(project, ctx, true)?;
+            #[cfg(feature = "subthreads")]
+            let _work_tree = self.projects.pin(project).await;
             run(&self.projects, project, &input, ctx).await
         })
     }

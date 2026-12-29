@@ -425,7 +425,7 @@ impl Projects {
     /// Keeps the work tree of the project Sprite of `project` for a job of
     /// this conversation, until the answer drops. On a Sprite of its own,
     /// the job keeps nobody out, and only its checkout stays.
-    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    #[cfg(feature = "project-sprite")]
     pub(super) fn hold_for_job(
         &self,
         project: &Project,
@@ -439,6 +439,14 @@ impl Projects {
                     holds.job(&project.name, *seat)
                 }
             })
+    }
+
+    /// [`Self::hold_for_job`] for a command or a job that starts now. A
+    /// cleanup of the checkout ends first, or it sees the hold.
+    #[cfg(feature = "project-sprite")]
+    pub(super) async fn pin(&self, project: &Project) -> Option<crate::subthreads::holds::JobHold> {
+        let _writes = self.checkout(project).await;
+        self.hold_for_job(project)
     }
 
     /// Waits for the refs of `project`, which the conversations share. Two
@@ -546,7 +554,7 @@ impl Projects {
         }
         if !working.is_empty() {
             return Err(refuse(format!(
-                "the checkout of {} stays: a job of the side threads {} still runs on their own \
+                "the checkout of {} stays: a command or a job of the side threads {} still runs on their own \
                  project Sprites. Try again when it ends",
                 project.name,
                 working.join(", ")

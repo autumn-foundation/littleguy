@@ -283,6 +283,15 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     let name = op["op"].as_str().unwrap_or_default().to_owned();
     state.lock().unwrap().seen.push(name.clone());
     if name == "run" {
+        #[cfg(feature = "subthreads")]
+        {
+            let watch = state.lock().unwrap().watch.clone();
+            if let Some((holds, seat)) = watch {
+                let pinned = holds.runs_own_job("app", seat);
+                let word = format!("run pinned={pinned}");
+                state.lock().unwrap().seen.push(word);
+            }
+        }
         let (status, kind, bytes) = run(state, &op);
         return answer(&mut socket, status, kind, &bytes).await;
     }
@@ -1469,6 +1478,19 @@ mod own_sprite {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_on_the_sprite_of_a_thread_pins_its_checkout() {
+        let (_rig, holds, _main, third, _fourth) = chats().await;
+        third.ok("project_sync", json!({})).await;
+        third.fake.state.lock().unwrap().watch = Some((Arc::clone(&holds), 3));
+        let code = SpriteCode::new(None, Arc::clone(&third.projects));
+        let input = json!({"project": "app", "runtime": "bash", "code": "true"});
+        code.execute(input, &ctx_of("r", "c")).await.unwrap();
+        let seen = third.fake.seen();
+        assert!(seen.contains(&String::from("run pinned=true")), "{seen:?}");
+        assert!(!holds.runs_own_job("app", 3), "the pin ends with the run");
     }
 
     #[tokio::test]

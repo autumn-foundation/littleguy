@@ -9,8 +9,9 @@
 //! 2. lists the mutants of the changed code in `new`, and takes a fixed
 //!    sample of `max_mutants`;
 //! 3. runs the sample in shards of [`SHARD`] mutants, each one in both arms;
-//! 4. pairs the outcomes by name, records the verdict of
-//!    `littleguy_core::mutant_gate`, and wakes the agent with it.
+//! 4. pairs the outcomes by name, and records the verdict of
+//!    `littleguy_core::mutant_gate`. Only a run with no gain wakes the
+//!    agent, because only that one needs a new test.
 //!
 //! No build runs on the Sprite of the agent, and no turn waits for a run. The
 //! run calls no model. It saves its [`Progress`] after each step, so a
@@ -136,7 +137,7 @@ pub trait Shards: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Result<ArmReport, StepError>>;
 }
 
-/// Tells the agent that a run ended: the key of the news and its text.
+/// Tells the agent that a run found no gain: the key of the news and its text.
 pub type Alert = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// The steps of the runs.
@@ -149,8 +150,8 @@ pub struct Settings {
     pub projects: Arc<Projects>,
     /// Where the steps run.
     pub steps: Steps,
-    /// Wakes the agent with a verdict. `None` in a config with no wakes:
-    /// the agent then reads `project_status`.
+    /// Wakes the agent when a run found no gain. `None` in a config with no
+    /// wakes: the agent then reads `project_status`.
     pub alert: Option<Alert>,
 }
 
@@ -358,35 +359,26 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
     if !stores.finish_mutant_run(run.id, &ending, now_ms().max(now))? {
         return Ok(Pass::Superseded);
     }
-    if let Some(alert) = &settings.alert {
+    // A gain and an unmeasured run ask nothing of the agent, so they cost no
+    // turn of the model.
+    if ending.verdict == Verdict::NoGain.label()
+        && let Some(alert) = &settings.alert
+    {
         alert(&format!("mutants:{}", run.id), &news(&run, &ending));
     }
     Ok(Pass::Ended)
 }
 
-/// What the agent hears of `run`. It holds no text of the repository: a
+/// What the agent hears of `run`, which found no gain. It holds no text of the repository: a
 /// mutant name comes from the code of the branch, and `project_status` shows
 /// it as outside text.
 fn news(run: &MutantRun, ending: &MutantEnding) -> String {
-    let next = match Verdict::from_label(&ending.verdict) {
-        Some(Verdict::Gain) => "The new tests catch faults that the old ones miss.",
-        Some(Verdict::NoGain) => {
-            "The new tests lost a kill, or caught no fault that the old ones miss. Read the \
-             survivors with project_status, write a test that catches one, and push the branch \
-             again."
-        }
-        _ => "It gives no verdict. project_status says why.",
-    };
     format!(
-        "The mutant gate of {} in {} ended: {}. {} mutants counted, {} kills gained, {} lost, {} \
-         missed. {next}",
-        run.branch,
-        run.project,
-        ending.verdict,
-        ending.counted,
-        ending.gained,
-        ending.lost,
-        ending.missed
+        "The mutant gate of {} in {} found no gain: {} mutants counted, {} kills gained, {} lost, \
+         {} missed. The new tests lost a kill, or caught no fault that the old ones miss. Read \
+         the survivors with project_status, write a test that catches one, and push the branch \
+         again.",
+        run.branch, run.project, ending.counted, ending.gained, ending.lost, ending.missed
     )
 }
 

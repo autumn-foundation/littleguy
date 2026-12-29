@@ -42,8 +42,10 @@ const MAX_BUNDLE: u64 = 64 << 20;
 /// most, and an answer keeps 256 KiB.
 const PAGE: usize = 500;
 
-/// The most mutants of a list. The sample reads all of them.
-const MAX_LISTED: usize = 50_000;
+/// The most mutants of a list. The sample reads all of them. A cut list
+/// gives a sample of its first files only, so the bound is far over the
+/// largest crate that was measured, which has 46,000.
+const MAX_LISTED: usize = 200_000;
 
 /// The wall clock of a short call, in seconds.
 const CALL_SECS: u64 = 240;

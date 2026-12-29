@@ -180,11 +180,12 @@ async fn end_of(steps: &Arc<Fake>) -> MutantRun {
     stores.mutant_run(id).unwrap().unwrap()
 }
 
-#[tokio::test]
-async fn a_run_measures_each_mutant_in_shards_and_wakes_the_agent() {
-    let (rig, stores, id, _zerg) = queued().await;
-    let steps = Fake::new(names(20), ok(gains));
-    let told = Arc::new(Mutex::new(Vec::new()));
+/// The wakes that a run books: the key and the text of each.
+type Told = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The settings of [`setup`], which also keep each wake.
+fn listening(rig: &Rig, steps: &Arc<Fake>) -> (Settings, Told) {
+    let told = Told::default();
     let heard = Arc::clone(&told);
     let settings = Settings {
         alert: Some(Arc::new(move |key: &str, text: &str| {
@@ -193,8 +194,43 @@ async fn a_run_measures_each_mutant_in_shards_and_wakes_the_agent() {
                 .unwrap()
                 .push((key.to_owned(), text.to_owned()));
         })),
-        ..setup(&rig, &steps)
+        ..setup(rig, steps)
     };
+    (settings, told)
+}
+
+#[tokio::test]
+async fn a_run_with_no_gain_wakes_the_agent() {
+    let (rig, stores, id, _zerg) = queued().await;
+    let steps = Fake::new(names(9), ok(misses));
+    let (settings, told) = listening(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0, format!("mutants:{id}"));
+    assert!(told[0].1.contains("found no gain: 9 mutants"), "{told:?}");
+    // No name of the repository goes in the wake.
+    assert!(!told[0].1.contains("replace"), "{told:?}");
+}
+
+#[tokio::test]
+async fn a_run_with_no_verdict_wakes_nobody() {
+    let (rig, stores, id, _zerg) = queued().await;
+    let steps = Fake::new(names(3), |_, _| {
+        Err(StepError::Refused(String::from("zerg refuses")))
+    });
+    let (settings, told) = listening(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+    assert!(told.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_run_measures_each_mutant_in_shards_and_a_gain_wakes_nobody() {
+    let (rig, stores, id, _zerg) = queued().await;
+    let steps = Fake::new(names(20), ok(gains));
+    let (settings, told) = listening(&rig, &steps);
     assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
     assert_eq!(
         steps.kinds(),
@@ -209,12 +245,7 @@ async fn a_run_measures_each_mutant_in_shards_and_wakes_the_agent() {
     let run = stores.mutant_run(id).unwrap().unwrap();
     assert_eq!(run.verdict.as_deref(), Some("gain"));
     assert_eq!((run.counted, run.gained, run.lost), (20, 20, 0));
-    let told = told.lock().unwrap().clone();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].0, format!("mutants:{id}"));
-    assert!(told[0].1.contains("ended: gain. 20 mutants"), "{told:?}");
-    // No name of the repository goes in the wake.
-    assert!(!told[0].1.contains("replace"), "{told:?}");
+    assert!(told.lock().unwrap().is_empty());
     assert_eq!(pass(&stores, &settings, 2_000).await.unwrap(), Pass::Idle);
 }
 

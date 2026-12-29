@@ -2,10 +2,11 @@
 //!
 //! A push of a branch that changes a test path queues a mutant run. The
 //! runner of [`crate::mutants`] measures it on the project Sprite, and a
-//! wake tells the agent the verdict. Nothing waits for it: `open_pr` opens
-//! the PR while the run measures, and says so in the body. It refuses only
-//! a branch whose run ended with no gain. `project_status` shows the
-//! verdict and the survivors, so the agent can write a test for each one.
+//! wake tells the agent of a run with no gain. Nothing waits for it:
+//! `open_pr` opens the PR while the run measures, and says so in the body.
+//! It refuses only a branch whose run ended with no gain. `project_status`
+//! shows the verdict and the survivors, so the agent can write a test for
+//! each one.
 //!
 //! A project with no project Sprite has no run (ADR
 //! `mutants-run-in-shards`): a build on the Sprite of the agent slows the
@@ -111,8 +112,8 @@ pub fn pr_gate(run: Option<&MutantRun>, head: &str) -> PrGate {
         RunState::Queued | RunState::Running => PrGate::stating(
             run.id,
             String::from(
-                "Mutant gate: still measuring when this PR opened. The agent gets the verdict \
-                 when the run ends.",
+                "Mutant gate: still measuring when this PR opened. The mutant log of the agent \
+                 holds the verdict when the run ends.",
             ),
         ),
         RunState::Done => match run.verdict.as_deref() {
@@ -254,7 +255,7 @@ impl Projects {
                     "state": "measuring",
                     "note": "the branch changes tests, so the mutant gate measures them in the \
                              background. Do not wait for it: open the PR and go on. You wake \
-                             with the verdict when it ends",
+                             only when the tests show no gain",
                 }))
             }
             Err(error) => {

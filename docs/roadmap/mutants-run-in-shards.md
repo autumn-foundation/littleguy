@@ -5,5 +5,5 @@ status: done
 Mutants run in shards: the mutant gate of a branch runs on the project
 Sprite, as background jobs of 8 mutants each. A restart goes on from the
 shard that ran, `open_pr` never waits for the gate, and a wake tells the
-agent the verdict. A project with no Sprite of its own runs no gate
+agent of a run with no gain. A project with no Sprite of its own runs no gate
 ([ADR: mutants run in shards](../adr/mutants-run-in-shards.md))

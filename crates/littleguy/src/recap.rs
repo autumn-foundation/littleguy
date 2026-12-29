@@ -33,6 +33,8 @@ use autumn_harvest_agent::{
     ContentPart, TokenUsage,
 };
 
+use crate::window_cap::history_end;
+
 /// The sentence that ends the description of `save_progress`.
 pub const SAVE_HINT: &str = " Also save each approach that failed, and why, so that you do \
 not try it again.";
@@ -67,26 +69,11 @@ fn failed(content: &str) -> bool {
         .is_ok_and(|value| value.get("error").is_some())
 }
 
-/// The index of the first message of the current op: the message after
-/// the last answer with no tool call. An op ends with such an answer.
-fn op_start(messages: &[ChatMessage]) -> usize {
-    messages
-        .iter()
-        .rposition(|message| {
-            message.role == ChatRole::Assistant
-                && !message
-                    .content
-                    .iter()
-                    .any(|part| matches!(part, ContentPart::ToolCall { .. }))
-        })
-        .map_or(0, |end| end + 1)
-}
-
 /// The failed calls of the current op in `messages`, by tool, in the order
 /// of their first failure.
 #[must_use]
 pub fn failures(messages: &[ChatMessage]) -> Vec<Failed> {
-    let op = &messages[op_start(messages)..];
+    let op = &messages[history_end(messages)..];
     let pairs = crate::tool_pairs::Pairs::of(op);
     let mut out: Vec<Failed> = Vec::new();
     for (index, message) in op.iter().enumerate() {

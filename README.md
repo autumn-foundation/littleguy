@@ -134,19 +134,20 @@ No other feature is left out.
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it
-uses. The default set is `discord`, `slack`, `claude`, `openai`, `web`,
-`mcp`, `sandbox` and `refine`. `camel`, `camel-san-mateo`, `oauth`, `google` and `api` are
-opt-in, and `full` turns on every one:
+uses. The Default column of [`docs/features.md`](docs/features.md) says
+which ones a plain build has. `full` turns on every one, and the release
+binary builds it:
 
 ```sh
+cargo install --path crates/littleguy                       # the default set
 cargo install --path crates/littleguy --features full
 cargo install --path crates/littleguy --no-default-features --features discord,claude
 ```
 
 A config section of a feature that the build leaves out stops `lg serve`
 at start, and the error gives the command that builds it in.
-[`docs/features.md`](docs/features.md) lists each feature and the crates
-it adds. CI renders that table from the manifests, so it cannot drift.
+The same page lists the crates that each feature adds. CI renders that
+table from the manifests, so it cannot drift.
 [ADR 0012](docs/adr/0012-feature-flags.md) explains the design.
 
 ## Discord
@@ -1722,7 +1723,7 @@ input. [ADR 0009](docs/adr/0009-mcp-and-flow-rules.md) explains the design.
 
 ## OAuth connections
 
-Feature `oauth`, off by default.
+Feature `oauth`, on by default.
 
 littleguy embeds [San Mateo](https://github.com/autumn-foundation/san-mateo)
 to keep OAuth tokens for later tools, such as mail and calendar. San Mateo
@@ -1846,7 +1847,7 @@ or on the [remote](#any-api). They never go to Google.
 
 ## Any API
 
-Feature `api`, off by default. It turns `oauth` on.
+Feature `api`, on by default. It turns `oauth` on.
 
 With `[api]`, the assistant calls the API of any connected San Mateo
 integration. It learns the API itself, and it keeps what it learns in a
@@ -1936,6 +1937,8 @@ the model reads which account to connect.
 
 ## Patches that littleguy proposes
 
+Feature `patches`, on by default.
+
 With `[patches]`, littleguy proposes changes to its own repository, and you
 open each one as a draft PR. It works on a tick too. Nothing is pushed
 until you open a patch, and nothing merges unless you merge it.
@@ -2011,6 +2014,8 @@ patch integration. [ADR 0042](docs/adr/0042-littleguy-proposes-patches.md)
 explains the design.
 
 ## Projects
+
+Feature `projects`, off by default.
 
 With `[projects]`, littleguy codes in a checkout of a repository on its
 own disk. It needs zerg: the daemon clones and pushes through the git
@@ -2234,8 +2239,9 @@ that outlasts the idle window can be cut until M5.5 holds a Sprite task.
 
 ## Durability
 
-A host can lose its volume. With the `durability` feature and a
-`[durability]` section, the memory, the episode log, the approvals, the
+Feature `durability`, off by default.
+
+A host can lose its volume. With a `[durability]` section, the memory, the episode log, the approvals, the
 refine overlays and the OAuth connections live in a tenant database,
 `<owner>.db`. The runtime of the owner moves to `<owner>.harvest.db`
 beside it. Both ship their WAL to a replica, and come back on a new disk:
@@ -2463,8 +2469,9 @@ the window of the model: three bytes for each token. At start, lg reads
 the window from the model list of OpenRouter, for provider `openrouter`,
 or from its own table. With `--base-url`, lg asks that server for the list
 first, and OpenRouter when that server has none. It keeps the list in the data folder for a day.
-`max_request_bytes` wins over it. `config_summary` shows the cap, the
-window and where the window came from. A model that neither knows gets one
+The list and OpenAI count the answer of a GPT-5 model in its window, so
+lg takes 272k of its 400k tokens. `max_request_bytes` wins over it.
+`config_summary` shows the cap, the window and where the window came from. A model that neither knows gets one
 million tokens, so the engine cap of 2 MiB applies. Set
 `max_request_bytes` for a model with a smaller window.
 

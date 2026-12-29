@@ -82,7 +82,7 @@ win32job = "2.1"
 default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources", "subthreads", "thread-notices", "thread-steps", "session-cases", "skill-improve"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
-# the editor through `editor_read` and `editor_edit` (ADR
+# the editor through `editor_read` and `editor_edit`, and `[editor]` (ADR
 # `the-assistant-in-an-editor`).
 acp = ["dep:littleguy-acp", "patches"]
 # `session/load` of `lg acp`: a thread of the editor reopens after a
@@ -96,8 +96,8 @@ acp-load = ["acp", "history", "littleguy-acp/load"]
 # removes the oldest builds when the disk runs low. It never removes a build
 # that cargo holds (ADR `old-builds-leave-the-disk`).
 disk = ["dep:fs4"]
-# `update_plan`: an op keeps one plan, shown at the tail of each request,
-# and a context reset keeps it (ADR `the-harness-fits-the-model`).
+# `[plan]` and `update_plan`: an op keeps one plan, shown at the tail of
+# each request, and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "project-sprite", "durability"]
@@ -183,14 +183,15 @@ memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # evals of the lesson drafts of zerg run beside those of the skill drafts
 # (ADR `lessons-prove-their-gain`).
 skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
-# Test cases for a skill from past messages of the owner. Code keeps one
+# Test cases for a skill from past messages of the owner, as many as
+# `[skills.evals] session_cases` says. Code keeps one
 # only when its checks agree with what the owner said of the reply (ADR
 # `skill-cases-come-from-real-work`). `trajectory` reads the past ops,
 # `history-find` finds the messages, and `sealed-keys` lists the secrets
 # that no case may hold. `gate` records which message loaded which skill,
 # also with no gate in the config.
 session-cases = ["skills", "gate", "trajectory", "history-find", "sealed-keys", "littleguy-stores/session-cases"]
-# `lg skills improve`: a run that improves a kept skill. It edits one
+# `lg skills improve` and `[skills.improve]`: a run that improves a kept skill. It edits one
 # section for one cause of a failure, and keeps the edit only when it wins
 # on cases from the messages of the owner that no step read. The result is
 # a draft (ADR `a-kept-skill-improves`). It uses the loop of

@@ -73,6 +73,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use littleguy_stores::SqliteStores;
+use littleguy_stores::held_lock::HeldLock;
 use littleguy_stores::wal_steps::WalSteps;
 #[cfg(feature = "aletheia")]
 pub use memory::{DATA_DIR, MEMORY_DIR, forget_backup, memory_exists, memory_path};
@@ -1462,7 +1463,7 @@ pub fn runtime_of(path: &Path) -> PathBuf {
 /// without durability cannot open the home at the same time.
 #[derive(Debug)]
 pub struct HomeLock {
-    _file: std::fs::File,
+    _lock: HeldLock,
 }
 
 /// Takes the home of the owner whose database path is `old`, and moves its
@@ -1573,7 +1574,7 @@ fn lock_home(db: &Path) -> Result<HomeLock> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    file.try_lock().map_err(|error| match error {
+    let lock = HeldLock::try_alone(file).map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => {
             anyhow!("another daemon holds the home lock {}", path.display())
         }
@@ -1581,7 +1582,7 @@ fn lock_home(db: &Path) -> Result<HomeLock> {
             anyhow!("locking {} failed: {error}", path.display())
         }
     })?;
-    Ok(HomeLock { _file: file })
+    Ok(HomeLock { _lock: lock })
 }
 
 /// The file name of `path`.

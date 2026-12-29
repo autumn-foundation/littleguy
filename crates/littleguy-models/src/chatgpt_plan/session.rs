@@ -177,6 +177,17 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// The lock of the session folder. The drop unlocks the file: a close alone
+/// does not, while a child between its fork and its exec has a copy of it.
+struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // The close that follows ends the lock too, once no copy is open.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Session {
     /// Find the local session under the OS user's configuration directory.
     ///
@@ -212,7 +223,7 @@ impl Session {
             .ok_or_else(|| auth("run lg chatgpt-login before selecting the ChatGPT plan model"))
     }
 
-    fn lock(&self) -> Result<File, AgentError> {
+    fn lock(&self) -> Result<SessionLock, AgentError> {
         let mut folder = fs::DirBuilder::new();
         folder.recursive(true);
         #[cfg(unix)]
@@ -232,7 +243,7 @@ impl Session {
         lock.try_lock().map_err(|_| {
             config("another Littleguy process is signing in or refreshing the ChatGPT session")
         })?;
-        Ok(lock)
+        Ok(SessionLock(lock))
     }
 
     fn check_directory(&self) -> Result<bool, AgentError> {
@@ -784,6 +795,19 @@ mod tests {
             .unwrap();
         assert_eq!(record.refresh_token, "new-refresh");
         assert!(record.check_plan().is_err());
+    }
+
+    /// The copy stands for the one that a child has between its fork and
+    /// its exec.
+    #[test]
+    fn a_dropped_session_lock_is_free_while_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session(dir.path().join("session"));
+        let lock = session.lock().unwrap();
+        let _copy = lock.0.try_clone().unwrap();
+        assert!(session.lock().is_err(), "it is held");
+        drop(lock);
+        session.lock().unwrap();
     }
 
     fn connected(dir: &Path, scopes: &str) -> Session {

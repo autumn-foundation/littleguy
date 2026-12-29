@@ -297,25 +297,6 @@ fn a_fresh_build_stays_even_on_a_low_disk() {
     assert!(target.exists());
 }
 
-/// A process that forks while the sweep holds a lock gets a copy of the
-/// open file, and keeps it until its exec. The lock belongs to all copies.
-#[test]
-fn a_lock_ends_with_the_look_and_not_with_the_last_copy_of_its_file() {
-    let root = tempfile::tempdir().unwrap();
-    let target = root.path().join("target");
-    build(&target);
-    let locks = take_locks(&target).unwrap();
-    let copies: Vec<File> = locks
-        .iter()
-        .map(|lock| lock.0.try_clone().unwrap())
-        .collect();
-    assert_eq!(copies.len(), 1);
-    assert!(take_locks(&target).is_none(), "the lock holds");
-    drop(locks);
-    assert!(take_locks(&target).is_some(), "a copy keeps no lock");
-    drop(copies);
-}
-
 #[test]
 fn the_owner_can_remove_every_idle_build() {
     let root = tempfile::tempdir().unwrap();

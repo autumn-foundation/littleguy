@@ -24,7 +24,8 @@
 //! twice, and the run reports the second, which finds the mirror of the
 //! plans level. The rhythm, the brief wait and the diary each run for the
 //! default window and for one that is longer than the kept runs
-//! (`sql/times.rs`).
+//! (`sql/times.rs`). Last, the coach reads the last messages of the owner
+//! (`sql/said.rs`).
 //!
 //! With `--skills`, the run profiles the skills listing alone, on a
 //! library of that many kept skills with their drafts, vets and eval runs
@@ -68,6 +69,7 @@ use smop::prelude::*;
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 mod logs;
+mod said;
 mod scripts;
 mod threads;
 mod ticks;
@@ -872,6 +874,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         println!("{} answers: {}", all.len(), path.display());
     }
     daemon.stop()?;
+    said::run(&lg_bin, &home, &log, args.turns, &mut report)?;
     precheck(root, &home, &mut report)?;
 
     let file = out.join(format!("sql.{}.md", args.turns));

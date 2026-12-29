@@ -321,3 +321,9 @@ it differs from the text above, this section holds.
 and `start_job` takes a `project` for a longer build. Read
 [ADR: Background jobs](background-jobs.md), amendment "jobs on a project
 Sprite".
+
+## Amendment: a side thread can have its own
+
+2026-12-28. A side thread that names a project when it opens has a project
+Sprite of its own there. The other conversations still share one. Read
+[ADR: A side thread can have a project Sprite of its own](a-thread-with-its-own-sprite.md).

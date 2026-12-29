@@ -536,10 +536,11 @@ async fn bundle_of(git: &Git, run: &MutantRun) -> Result<(String, TempIndex), St
     // The guard removes the file, as it removes an index.
     let file = TempIndex::new(&git.meta_dir, "lg-mutants.bundle");
     let path = file.path().to_string_lossy().into_owned();
-    let less = format!("^{SYNCED}");
+    let synced = git.mark(SYNCED);
+    let less = format!("^{synced}");
     let mut args = vec!["bundle", "create", "-q", &path, NEW_REF, OLD_REF];
     if git
-        .ok(&["rev-parse", "--verify", "-q", SYNCED], false)
+        .ok(&["rev-parse", "--verify", "-q", &synced], false)
         .await
         .is_ok()
     {

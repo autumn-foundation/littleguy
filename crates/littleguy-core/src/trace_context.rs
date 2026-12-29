@@ -9,13 +9,15 @@
 use std::sync::OnceLock;
 
 /// Reads the trace context of the current span as named fields, such as
-/// `traceparent` and `tracestate`.
+/// `traceparent`, `tracestate` and `baggage`.
 pub type Reader = fn() -> Vec<(String, String)>;
 
-/// The names of the fields that a reader gives: those of the W3C trace
-/// context propagator. A `_meta` field of a run may not take one (ADR
-/// `lessons-prove-their-gain`).
-pub const FIELDS: [&str; 2] = ["traceparent", "tracestate"];
+/// The names of the fields that a reader gives.
+///
+/// They are those of the W3C trace context propagator, and the W3C baggage
+/// that names the coding session (ADR `a-thread-with-its-own-sprite`). A
+/// `_meta` field of a run may not take one (ADR `lessons-prove-their-gain`).
+pub const FIELDS: [&str; 3] = ["traceparent", "tracestate", "baggage"];
 
 static READER: OnceLock<Reader> = OnceLock::new();
 

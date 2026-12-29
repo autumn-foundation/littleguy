@@ -80,6 +80,9 @@ pub struct Subthread {
     pub opener: Opener,
     /// Where it stands.
     pub phase: Phase,
+    /// The project where it has a project Sprite of its own (ADR
+    /// `a-thread-with-its-own-sprite`).
+    pub project: Option<String>,
     /// When it was opened, in epoch milliseconds.
     pub created_ms: i64,
     /// When it last changed, in epoch milliseconds.
@@ -98,7 +101,7 @@ impl Subthread {
     }
 }
 
-pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms";
+pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms, project";
 
 pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
     let id: u32 = row.get(0)?;
@@ -117,6 +120,7 @@ pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
         phase: phase_of(&phase),
         created_ms: row.get(4)?,
         active_ms: row.get(5)?,
+        project: row.get(6)?,
     })
 }
 
@@ -160,7 +164,8 @@ impl SqliteStores {
     }
 
     /// Opens a side thread for the request `key`, and returns it. A second
-    /// request with the same key gets the first thread.
+    /// request with the same key gets the first thread. With `project`, the
+    /// thread has a project Sprite of its own there.
     ///
     /// # Errors
     ///
@@ -170,13 +175,21 @@ impl SqliteStores {
         key: &str,
         title: Option<&str>,
         opener: Opener,
+        project: Option<&str>,
         now_ms: i64,
     ) -> Result<Subthread, AgentError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO subthreads (key, title, opener, phase, created_ms, active_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (key) DO NOTHING",
-                params![key, title, opener.as_str(), phase_text(Phase::Idle), now_ms],
+                "INSERT INTO subthreads (key, title, opener, phase, created_ms, active_ms, project) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) ON CONFLICT (key) DO NOTHING",
+                params![
+                    key,
+                    title,
+                    opener.as_str(),
+                    phase_text(Phase::Idle),
+                    now_ms,
+                    project
+                ],
             )?;
             Ok(tx.query_row(
                 &format!("SELECT {COLUMNS} FROM subthreads WHERE key = ?1"),
@@ -294,7 +307,7 @@ mod tests {
 
     fn open(stores: &SqliteStores, key: &str) -> Subthread {
         stores
-            .open_subthread(key, None, Opener::Owner, 1_000)
+            .open_subthread(key, None, Opener::Owner, None, 1_000)
             .unwrap()
     }
 
@@ -319,7 +332,7 @@ mod tests {
         assert_eq!(one.title, None);
         assert_eq!(
             stores
-                .open_subthread("k1", Some("other"), Opener::Assistant, 2_000)
+                .open_subthread("k1", Some("other"), Opener::Assistant, Some("app"), 2_000)
                 .unwrap(),
             one
         );
@@ -327,6 +340,17 @@ mod tests {
         assert_ne!(one.id, two.id);
         assert_ne!(one.folder(), two.folder());
         assert_eq!(stores.subthreads().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_thread_keeps_the_project_of_its_own_sprite() {
+        let stores = stores();
+        let own = stores
+            .open_subthread("k1", None, Opener::Owner, Some("app"), 1_000)
+            .unwrap();
+        assert_eq!(own.project.as_deref(), Some("app"));
+        assert_eq!(stores.subthread(own.id).unwrap(), Some(own));
+        assert_eq!(open(&stores, "k2").project, None);
     }
 
     #[test]

@@ -78,6 +78,10 @@ impl PrGate {
 /// What a push and a PR say of a project with no project Sprite.
 const NO_SPRITE: &str = "not run, because the project has no Sprite of its own";
 
+/// What a push and a PR say of a side thread with a project Sprite of its own.
+#[cfg(feature = "subthreads")]
+const OWN_SPRITE: &str = "not run, because this thread works on a project Sprite of its own";
+
 /// The counts of `run` in one line.
 pub fn counts(run: &MutantRun) -> String {
     format!(
@@ -184,6 +188,24 @@ impl Projects {
         self.gate.as_ref().filter(|_| self.config.mutants.on)
     }
 
+    /// Why no Sprite measures the branches that this conversation pushes to
+    /// `project`, or `None` when the shared project Sprite does.
+    ///
+    /// The runner knows only the shared Sprite. A thread with a Sprite of
+    /// its own can live where no shared one exists, and its Sprite goes when
+    /// the thread ends.
+    #[cfg_attr(
+        not(feature = "subthreads"),
+        expect(clippy::unused_self, reason = "the build with side threads reads it")
+    )]
+    fn unmeasured(&self, project: &Project) -> Option<&'static str> {
+        #[cfg(feature = "subthreads")]
+        if self.owns(project) {
+            return Some(OWN_SPRITE);
+        }
+        (!project.sprite).then_some(NO_SPRITE)
+    }
+
     /// Queues a mutant run of `head` on `branch` when the range from `fork`
     /// changes a test path. `changed` holds the paths of the range. It
     /// returns what the push answer says of the gate, or `None` with no
@@ -205,8 +227,8 @@ impl Projects {
         if tests.is_empty() {
             return None;
         }
-        if !project.sprite {
-            return Some(json!({"state": "off", "note": NO_SPRITE}));
+        if let Some(why) = self.unmeasured(project) {
+            return Some(json!({"state": "off", "note": why}));
         }
         let git = self.shared_git(project);
         let files = match tree_files(&git, head).await {
@@ -256,11 +278,11 @@ impl Projects {
         let Some(gate) = self.live_gate() else {
             return Ok(PrGate::PLAIN);
         };
-        if !project.sprite {
+        if let Some(why) = self.unmeasured(project) {
             let says = self
                 .range_changes_tests(project, head)
                 .await
-                .then(|| format!("Mutant gate: {NO_SPRITE}."));
+                .then(|| format!("Mutant gate: {why}."));
             return Ok(PrGate::Open { run: None, says });
         }
         let run = gate.stores.latest_mutant_run(&project.name, branch)?;

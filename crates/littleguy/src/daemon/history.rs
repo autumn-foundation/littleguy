@@ -195,23 +195,18 @@ pub(super) fn owner_turns(
     assistant: &AgentId,
     most: usize,
 ) -> Result<Vec<OwnerTurn>> {
-    let mut said = Vec::new();
-    for key_prefix in [crate::client::MESSAGE_ID_PREFIX, ZERG_PREFIX] {
-        let turns = Agent {
-            key_prefix,
-            ..agent(assistant)
-        };
-        let found = conversations::find::find(db, turns, "", most, owner_text)?;
-        said.extend(found.hits.into_iter().map(|(place, text)| OwnerTurn {
-            seq: place.seq,
+    let newest_first =
+        conversations::last::last_turns(db, agent(assistant), ZERG_PREFIX, most, owner_text)?;
+    Ok(newest_first
+        .into_iter()
+        .rev()
+        .map(|turn| OwnerTurn {
+            seq: turn.seq,
             #[cfg(feature = "coach")]
-            at_ms: place.at_ms,
-            text,
-        }));
-    }
-    said.sort_unstable_by_key(|turn| turn.seq);
-    let old = said.len().saturating_sub(most);
-    Ok(said.split_off(old))
+            at_ms: turn.at_ms,
+            text: turn.kept,
+        })
+        .collect())
 }
 
 /// The last messages of the owner, oldest first, as the coach reads them.

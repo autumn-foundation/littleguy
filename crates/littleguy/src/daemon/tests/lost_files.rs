@@ -158,3 +158,124 @@ async fn a_start_without_file_tools_clears_nothing() {
         "the files come back with the folder"
     );
 }
+
+/// Puts the files of `db` where an `lg` from before issue #678 kept them:
+/// in the one folder of each database there.
+fn share(db: &Path) {
+    let shared = db.with_file_name(crate::tools::WORKSPACE_DIR);
+    std::fs::rename(crate::tools::workspace_for(db), shared).unwrap();
+}
+
+/// Starts the assistant of `db`, as `lg` does before its first drive.
+async fn started(db: &Path) -> Daemon {
+    let mut daemon = open(db);
+    daemon.know_marks().await.unwrap();
+    daemon.tick().await.unwrap();
+    daemon
+}
+
+fn one(path: &str) -> Result<Vec<String>, String> {
+    Ok(vec![path.to_owned()])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_databases_in_one_folder_keep_their_own_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second, home] = ["one.db", "two.db", "lg.db"].map(|name| dir.path().join(name));
+    save(&mut open(&first), "w-1", "a.md").await;
+    save(&mut open(&second), "w-2", "b.md").await;
+    save(&mut open(&home), "w-3", "c.md").await;
+    for (db, path) in [(&first, "a.md"), (&second, "b.md"), (&home, "c.md")] {
+        assert_eq!(paths(&mut started(db).await).await, one(path));
+    }
+}
+
+/// An install from before issue #678 keeps its files, whatever the name of
+/// its database is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_files_of_a_shared_folder_come_to_the_folder_of_their_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("one.db");
+    save(&mut open(&db), "w-1", "a.md").await;
+    share(&db);
+
+    // A new database beside it takes no file of it.
+    let other = dir.path().join("two.db");
+    assert_eq!(paths(&mut started(&other).await).await, Ok(Vec::new()));
+
+    let mut daemon = started(&db).await;
+    assert_eq!(paths(&mut daemon).await, one("a.md"));
+    save(&mut daemon, "w-2", "b.md").await;
+    drop(daemon);
+    assert_eq!(
+        paths(&mut started(&db).await).await,
+        Ok(vec![String::from("a.md"), String::from("b.md")])
+    );
+}
+
+/// The same task on two databases saves the same bytes. The snapshot that
+/// is left then serves both.
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_files_of_two_databases_come_to_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second] = ["one.db", "two.db"].map(|name| dir.path().join(name));
+    save(&mut open(&first), "w-1", "a.md").await;
+    save(&mut open(&second), "w-1", "a.md").await;
+    std::fs::remove_dir_all(crate::tools::workspace_for(&first)).unwrap();
+    share(&second);
+    for db in [&first, &second] {
+        assert_eq!(paths(&mut started(db).await).await, one("a.md"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_database_keeps_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let [old, new] = ["lg.db", "home.db"].map(|name| dir.path().join(name));
+    save(&mut open(&old), "w-1", "a.md").await;
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if let Some(rest) = name.strip_prefix("lg.db") {
+            let to = dir.path().join(format!("home.db{rest}"));
+            std::fs::rename(dir.path().join(&name), to).unwrap();
+        }
+    }
+    assert!(new.exists());
+    assert_eq!(paths(&mut started(&new).await).await, one("a.md"));
+}
+
+/// Before issue #678, the last database that wrote left the only snapshot.
+/// The other one lost its files. It works again, and it neither shows the
+/// files of the first nor deletes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_database_that_lost_its_files_works_again_and_spares_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let [home, other] = ["lg.db", "two.db"].map(|name| dir.path().join(name));
+    save(&mut open(&home), "w-1", "a.md").await;
+    save(&mut open(&other), "w-2", "b.md").await;
+    std::fs::remove_dir_all(crate::tools::workspace_for(&home)).unwrap();
+    share(&other);
+
+    let mut daemon = started(&home).await;
+    assert_eq!(paths(&mut daemon).await, Ok(Vec::new()));
+    save(&mut daemon, "w-3", "c.md").await;
+    assert_eq!(paths(&mut daemon).await, one("c.md"));
+    drop(daemon);
+    assert_eq!(paths(&mut started(&other).await).await, one("b.md"));
+}
+
+/// The first write of `lg.db` deletes each older snapshot of `workspace/`.
+/// One there can be the only copy of the files of another database.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_write_of_lg_db_spares_the_files_of_another_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let [home, other] = ["lg.db", "two.db"].map(|name| dir.path().join(name));
+    save(&mut open(&other), "w-1", "b.md").await;
+    share(&other);
+
+    let mut daemon = started(&home).await;
+    save(&mut daemon, "w-2", "c.md").await;
+    assert_eq!(paths(&mut daemon).await, one("c.md"));
+    drop(daemon);
+    assert_eq!(paths(&mut started(&other).await).await, one("b.md"));
+}

@@ -21,6 +21,33 @@ use super::{
 };
 use crate::protocol::{SubthreadEntry, SubthreadPhase, SubthreadStep};
 
+#[cfg(feature = "thread-picker")]
+mod picker;
+/// A build without `thread-picker` offers no model, and reads none.
+#[cfg(not(feature = "thread-picker"))]
+mod picker {
+    use littleguy_core::thread_model::ThreadModel;
+
+    use super::{Markup, SubthreadEntry, html};
+
+    /// The fields of a form that names no model.
+    #[derive(Debug, Default, serde::Deserialize)]
+    pub struct Pick {}
+
+    impl Pick {
+        #[expect(clippy::unused_self, reason = "the other build reads its fields")]
+        pub const fn choice(&self) -> Option<ThreadModel> {
+            None
+        }
+
+        #[expect(clippy::unused_self, reason = "the other build reads its fields")]
+        pub fn fields(&self, _: &[SubthreadEntry]) -> Markup {
+            html! {}
+        }
+    }
+}
+use picker::Pick;
+
 /// The time between two reads of the list.
 const LIST_EVERY: &str = "every 10s, lg-threads";
 
@@ -69,10 +96,19 @@ pub(super) async fn beside(web: &Owner, csrf: &str, open: Option<SubthreadId>) -
                 hx-swap="innerHTML" {
                 (links(&entries, open))
             }
-            form method="post" action="/threads" {
-                input type="hidden" name="_csrf" value=(csrf);
-                button type="submit" { "New thread" }
-            }
+            (new_thread(csrf, &Pick::default(), &entries))
+        }
+    }
+}
+
+/// The form that opens a thread, with the model `pick` in its fields.
+/// `entries` are the threads of now.
+fn new_thread(csrf: &str, pick: &Pick, entries: &[SubthreadEntry]) -> Markup {
+    html! {
+        form.new-thread method="post" action="/threads" {
+            input type="hidden" name="_csrf" value=(csrf);
+            button type="submit" { "New thread" }
+            (pick.fields(entries))
         }
     }
 }
@@ -174,20 +210,24 @@ pub(super) async fn list(
     )
 }
 
-/// Opens a new thread, and goes to it. Its first message names it.
+/// Opens a new thread, and goes to it. Its first message names it. A model
+/// that cannot run shows why, with the form as the owner filled it.
 #[post("/threads")]
 pub(super) async fn open(
     State(state): State<AppState>,
     session: Session,
     csrf: CsrfToken,
+    Form(pick): Form<Pick>,
 ) -> Response {
+    let model = pick.choice();
+    let again = model.as_ref().map(|_| new_thread(csrf.token(), &pick, &[]));
     let request = Request::SubthreadOpen {
         key: crate::client::fresh_message_id(),
         title: None,
         project: None,
-        model: None,
+        model,
     };
-    change(&state, &session, &csrf, None, request).await
+    change(&state, &session, &csrf, (None, again), request).await
 }
 
 /// The new name of a thread.
@@ -209,7 +249,7 @@ pub(super) async fn rename(
         thread: id,
         title: name.title,
     };
-    change(&state, &session, &csrf, Some(id), request).await
+    change(&state, &session, &csrf, (Some(id), None), request).await
 }
 
 /// Archives the thread `id`. Its page stays readable.
@@ -221,7 +261,7 @@ pub(super) async fn archive(
     Path(id): Path<SubthreadId>,
 ) -> Response {
     let request = Request::SubthreadArchive { thread: id };
-    change(&state, &session, &csrf, Some(id), request).await
+    change(&state, &session, &csrf, (Some(id), None), request).await
 }
 
 /// Takes the thread `id` back from the archive.
@@ -233,16 +273,17 @@ pub(super) async fn restore(
     Path(id): Path<SubthreadId>,
 ) -> Response {
     let request = Request::SubthreadRestore { thread: id };
-    change(&state, &session, &csrf, Some(id), request).await
+    change(&state, &session, &csrf, (Some(id), None), request).await
 }
 
 /// Sends `request`, and goes to the thread that it answers. A refusal shows
-/// with a way back to the thread `from`, or to the main chat.
+/// with the form `again`, and a way back to the thread `from` or to the main
+/// chat.
 async fn change(
     state: &AppState,
     session: &Session,
     csrf: &CsrfToken,
-    from: Option<SubthreadId>,
+    (from, again): (Option<SubthreadId>, Option<Markup>),
     request: Request,
 ) -> Response {
     let web = match signed(state, session, false).await {
@@ -255,6 +296,7 @@ async fn change(
             let back = from.map_or_else(|| String::from("/"), path);
             let body = html! {
                 (note(&refused))
+                @if let Some(form) = again { (form) }
                 p { a href=(back) { "Go back" } }
             };
             alone(&web, csrf, StatusCode::CONFLICT, &body).await
@@ -267,7 +309,7 @@ async fn alone(web: &Owner, csrf: &CsrfToken, status: StatusCode, body: &Markup)
     let count = unread::count(web).await;
     let body = html! {
         (bar(csrf.token(), "/threads", count))
-        main { (body) }
+        main.alone { (body) }
     };
     let title = unread::titled("Thread", count);
     (status, page(&title, Some(csrf.token()), &body)).into_response()
@@ -345,6 +387,9 @@ fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
         header.thread-head {
             (heading(entry, false))
             @if archived { span.state { "archived" } }
+            @if let Some(model) = &entry.model {
+                span.state.model title="The model of this thread" { (model.line()) }
+            }
             details {
                 summary { "Rename" }
                 form method="post" action={ (base) "/name" } {

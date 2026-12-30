@@ -231,6 +231,47 @@ button:disabled {
   margin: 0;
 }
 
+/* The model of a new thread, behind its fold. */
+.new-thread details {
+  margin-top: 0.6rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.new-thread summary {
+  cursor: pointer;
+  padding: 0 0.6rem;
+}
+
+.new-thread label {
+  display: block;
+  margin-top: 0.6rem;
+}
+
+.new-thread select,
+.new-thread input[type="text"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 24rem;
+  margin-top: 0.2rem;
+  padding: 0.35rem 0.5rem;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+/* A page with only a message and a way back. */
+main.alone {
+  width: 100%;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 1rem;
+  box-sizing: border-box;
+}
+
 .thread-head {
   display: flex;
   flex-wrap: wrap;
@@ -313,6 +354,21 @@ button:disabled {
 
   .threads button {
     white-space: nowrap;
+  }
+
+  /* The fold has a row of its own, so the list keeps its width. */
+  .threads {
+    flex-wrap: wrap;
+    gap: 0.3rem 0.75rem;
+  }
+
+  .threads .new-thread {
+    display: contents;
+  }
+
+  .new-thread details {
+    flex: 1 0 100%;
+    margin-top: 0;
   }
 }
 

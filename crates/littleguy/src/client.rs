@@ -2153,8 +2153,12 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
             step.line(jiff::Timestamp::now().as_millisecond())
         )
     });
+    let model = entry
+        .model
+        .as_ref()
+        .map_or_else(String::new, |model| format!(" [{}]", model.line()));
     format!(
-        "{} {}: {}{opener}{doing}",
+        "{} {}: {}{opener}{model}{doing}",
         entry.id,
         entry.phase.label(),
         entry.name()
@@ -2256,6 +2260,16 @@ mod tests {
         assert_eq!(
             super::subthread_line(&entry),
             "#3 working: Docs\n   Running cargo test (4m)"
+        );
+        entry.step = None;
+        entry.model = Some(littleguy_core::thread_model::ThreadModel {
+            provider: Some(littleguy_core::ModelProvider::Claude),
+            name: Some(String::from("claude-opus-5-5")),
+            reasoning: None,
+        });
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 working: Docs [claude claude-opus-5-5]"
         );
     }
 

@@ -180,6 +180,8 @@ mod task_skill;
 mod telemetry;
 #[cfg(feature = "subthreads")]
 mod thread_models;
+#[cfg(feature = "thread-picker")]
+mod thread_picker;
 mod threads_command;
 mod ticks;
 mod tidy;
@@ -1228,6 +1230,34 @@ impl From<littleguy_core::ModelProvider> for ModelChoice {
             ModelProvider::OpenAi => Self::OpenAi,
             ModelProvider::OpenRouter => Self::OpenRouter,
             ModelProvider::ChatgptPlan => Self::ChatgptPlan,
+        }
+    }
+}
+
+#[cfg(feature = "subthreads")]
+impl From<ModelChoice> for littleguy_core::ModelProvider {
+    fn from(choice: ModelChoice) -> Self {
+        match choice {
+            ModelChoice::Offline => Self::Offline,
+            ModelChoice::Claude => Self::Claude,
+            ModelChoice::OpenAi => Self::OpenAi,
+            ModelChoice::OpenRouter => Self::OpenRouter,
+            ModelChoice::ChatgptPlan => Self::ChatgptPlan,
+        }
+    }
+}
+
+#[cfg(feature = "subthreads")]
+impl From<ReasoningChoice> for littleguy_core::ModelReasoning {
+    fn from(choice: ReasoningChoice) -> Self {
+        match choice {
+            ReasoningChoice::None => Self::None,
+            ReasoningChoice::Minimal => Self::Minimal,
+            ReasoningChoice::Low => Self::Low,
+            ReasoningChoice::Medium => Self::Medium,
+            ReasoningChoice::High => Self::High,
+            ReasoningChoice::XHigh => Self::XHigh,
+            ReasoningChoice::Max => Self::Max,
         }
     }
 }

@@ -1677,6 +1677,7 @@ async fn gated_pr(
         match projects.pr_gate_of(project, &branch, head.trim()).await? {
             gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
             gate::PrGate::Open { run, says } => {
+                let measuring = says.as_deref() == Some(gate::MEASURING);
                 let body = says.map_or_else(
                     || body.to_owned(),
                     |says| format!("{body}\n\n{}", redact(projects, &says)),
@@ -1684,6 +1685,11 @@ async fn gated_pr(
                 let opened = post_pr(projects, project, &branch, title, &body).await?;
                 if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
                     projects.gate_opened(id, url);
+                    // The run can end before the store knows its PR. The
+                    // runner then found no PR to tell.
+                    if measuring {
+                        projects.tell_pr(id).await;
+                    }
                 }
                 Ok(opened)
             }
@@ -1932,14 +1938,35 @@ fn shown_name(projects: &Projects, name: &[u8]) -> String {
     }
 }
 
-/// The last `max` characters of `text`, with a note when it was cut.
+/// Keep the end of a redacted log, reserving at most 1/8 of the character
+/// budget for Rust failures buried by later suites or cleanup.
 fn tail(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return text.to_owned();
     }
-    let kept: String = text.chars().skip(count - max).collect();
-    format!("[the first {} characters are cut]\n{kept}", count - max)
+    let mut start = count - max;
+    let mut remaining = max / 8;
+    let mut failures = String::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if offset >= start {
+            break;
+        }
+        let len = line.chars().count();
+        offset += len;
+        if len <= remaining
+            && (line.trim_end().ends_with(" ... FAILED") || line.contains(" panicked at "))
+        {
+            failures.push_str(line);
+            remaining -= len;
+            // Inspect newly displaced lines too. Moving by the full line
+            // length also avoids duplicating a failure across the cut.
+            start += len;
+        }
+    }
+    let kept = text.chars().skip(start).collect::<String>();
+    format!("{failures}[the first {start} characters are cut]\n{kept}")
 }
 
 /// The CI of the branch of `topic`.

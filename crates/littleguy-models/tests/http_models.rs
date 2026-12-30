@@ -15,7 +15,7 @@ use littleguy_core::embed::Embedder;
 use littleguy_models::{CacheTtl, ClaudeModel, OpenAiEmbedder, OpenAiModel, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -85,6 +85,15 @@ async fn serve(answers: Vec<Canned>) -> TestResult<(String, Arc<Mutex<Vec<Seen>>
         }
     });
     Ok((endpoint, seen))
+}
+
+/// A port that refuses each connection while the socket lives. The socket
+/// holds the port and never listens. A listener that a test drops gives its
+/// port back, and the server of another test can take it.
+fn no_server() -> TestResult<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    Ok(socket)
 }
 
 /// Reads one request with a `content-length` body.
@@ -347,9 +356,8 @@ async fn a_body_that_is_not_json_is_a_decode_error() -> TestResult {
 
 #[tokio::test]
 async fn no_server_is_a_transport_error() -> TestResult {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}/v1/messages", listener.local_addr()?);
-    drop(listener);
+    let silent = no_server()?;
+    let endpoint = format!("http://{}/v1/messages", silent.local_addr()?);
     let model = ClaudeModel::new("sk-test").endpoint(endpoint);
     let Err(failure) = model.chat(&ask("hi")).await else {
         return Err("no server gave a reply".into());
@@ -585,9 +593,8 @@ async fn openai_with_no_server_or_a_bad_body_fails() -> TestResult {
         return Err("text gave a reply".into());
     };
     assert_eq!(failure.kind(), ErrorKind::Decode);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dead = format!("http://{}/v1", listener.local_addr()?);
-    drop(listener);
+    let silent = no_server()?;
+    let dead = format!("http://{}/v1", silent.local_addr()?);
     let model = OpenAiModel::new(Provider::OpenAi, "k", "m").base_url(dead);
     let Err(failure) = model.chat(&ask("hi")).await else {
         return Err("no server gave a reply".into());

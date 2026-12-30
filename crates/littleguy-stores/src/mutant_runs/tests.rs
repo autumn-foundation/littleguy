@@ -268,6 +268,27 @@ fn the_fire_count_outlives_the_prune() {
 }
 
 #[test]
+fn a_run_finds_the_pr_of_its_branch_past_many_newer_runs() {
+    let stores = store();
+    let first = ended(&stores, "lg/a/x", "h0", "gain", 0);
+    let url = "https://github.com/acme/app/pull/7";
+    stores
+        .mark_mutant_run_opened(first, url, Opener::Agent)
+        .unwrap();
+    for n in 1..=250 {
+        stores
+            .queue_mutant_run(&new_run(&format!("lg/a/y{n}"), "h"), n)
+            .unwrap();
+    }
+    let later = ended(&stores, "lg/a/x", "h1", "gain", 300);
+    let run = |id: i64| stores.mutant_run(id).unwrap().unwrap();
+    let opened = stores.mutant_run_with_pr(&run(later)).unwrap().unwrap();
+    assert_eq!((opened.id, opened.pr_url.as_deref()), (first, Some(url)));
+    // Another branch has no PR.
+    assert_eq!(stores.mutant_run_with_pr(&run(later - 1)).unwrap(), None);
+}
+
+#[test]
 fn each_run_that_waits_at_the_cap_says_so() {
     let stores = store();
     ended(&stores, "lg/a/x", "h", "gain", 1_000);

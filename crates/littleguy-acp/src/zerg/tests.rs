@@ -210,9 +210,11 @@ async fn a_stream_cut_before_its_answer_is_closed() {
 
 #[tokio::test]
 async fn no_zerg_is_unreachable() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // The socket holds its port and never listens, so the server of another
+    // test cannot take the port.
+    let silent = tokio::net::TcpSocket::new_v4().unwrap();
+    silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
     let answer = zerg_at(&url).call(chat()).await;
     assert!(
         matches!(answer, Err(DaemonError::Unreachable(_))),

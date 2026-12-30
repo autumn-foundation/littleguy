@@ -206,7 +206,7 @@ fn shown(projects: &Projects, text: &str, max: usize) -> String {
 }
 
 /// One GET of `path` through zerg, as JSON.
-async fn get_json(
+pub(super) async fn get_json(
     projects: &Projects,
     project: &Project,
     path: String,
@@ -223,7 +223,7 @@ async fn get_json(
 }
 
 /// One write of `method` to `path` through zerg.
-async fn write_json(
+pub(super) async fn write_json(
     projects: &Projects,
     project: &Project,
     method: &str,

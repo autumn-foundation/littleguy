@@ -41,7 +41,8 @@ Two facts of the engine shape the change:
   write would bring it back. So a page upgrades in memory only.
 - **The name is not a variable name.** `lg keys set` and `lg keys import`
   take variable names only, so they cannot replace the data key. `lg keys
-  remove` refuses it while `workspace/` exists, and while a running `lg`
+  remove` refuses it while a workspace folder of any database there exists
+  ([ADR](each-database-has-its-own-workspace.md)), and while a running `lg`
   holds the shared lock `workspace-key.lock`. That `lg` would encrypt with
   a key that no file holds. An owner who lost the ring key stops `lg`,
   moves the folder away, removes the key and starts again. That start

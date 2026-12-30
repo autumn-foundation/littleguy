@@ -669,10 +669,14 @@ fn the_owner_cannot_replace_the_workspace_key_or_remove_it_by_accident() {
     set(&db, &ring_env, "LG_BRAVE_API_KEY", "b");
     drop(running);
 
-    let workspace = dir.path().join(crate::tools::WORKSPACE_DIR);
-    std::fs::create_dir(&workspace).unwrap();
-    let error = run(remove(), &db, &ring_env, "").unwrap_err();
-    assert!(format!("{error:#}").contains("lost"), "{error:#}");
-    std::fs::remove_dir(&workspace).unwrap();
+    // The key opens the files of each database in the folder.
+    for name in [crate::tools::WORKSPACE_DIR, "one.db.workspace"] {
+        let workspace = dir.path().join(name);
+        std::fs::create_dir(&workspace).unwrap();
+        let error = run(remove(), &db, &ring_env, "").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("lost") && error.contains(name), "{error}");
+        std::fs::remove_dir(&workspace).unwrap();
+    }
     assert!(run(remove(), &db, &ring_env, "").is_ok());
 }

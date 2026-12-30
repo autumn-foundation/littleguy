@@ -310,3 +310,101 @@ async fn a_cleared_workspace_is_empty() {
     store.reset(SCOPE, 2).await.unwrap();
     assert_eq!(newest_tea(&newest, dir.path()).await.unwrap(), None);
 }
+
+/// Saves a workspace with the one file `path` in `root`.
+async fn saved(root: &Path, generation: u64, path: &str) -> WorkspaceRef {
+    let mut workspace = Workspace::default();
+    workspace.write(path, b"tea".to_vec()).unwrap();
+    store(root.to_path_buf(), PayloadCodecs::default())
+        .save(SCOPE, generation, &workspace)
+        .await
+        .unwrap()
+}
+
+async fn keys_in(root: &Path) -> BTreeSet<String> {
+    let blobs = DirWorkspaceBlobs::new(root.to_path_buf());
+    blobs.list(SCOPE).await.unwrap().into_iter().collect()
+}
+
+/// A stop can cut an op that saved its files and did not commit yet. The op
+/// resumes with the snapshot that its run recorded.
+#[tokio::test]
+async fn a_cut_op_finds_its_snapshots_in_the_folder_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let [own, shared] = ["one.db.workspace", "workspace"].map(|name| dir.path().join(name));
+    let head = saved(&shared, 1, "a.md").await;
+    let cut = saved(&shared, 2, "b.md").await;
+    let foreign = saved(&shared, 3, "c.md").await;
+    let ours = |_: &BTreeSet<String>| Ok(BTreeSet::from([cut.digest.clone()]));
+    let known = Known {
+        head: Some(&head),
+        generation: 1,
+    };
+    let others = [shared.clone()];
+    assert_eq!(bring(&own, &others, SCOPE, known, &ours).await.unwrap(), 2);
+    let brought = BTreeSet::from([head.key(), cut.key()]);
+    assert_eq!(keys_in(&own).await, brought);
+    assert!(keys_in(&shared).await.contains(&foreign.key()));
+
+    // The next start finds its head and copies nothing.
+    let never = |_: &BTreeSet<String>| panic!("the head is there");
+    assert_eq!(bring(&own, &others, SCOPE, known, &never).await.unwrap(), 0);
+}
+
+/// A stop can cut the copy itself. The head comes last, so the next start
+/// sees that the copy is not complete.
+#[tokio::test]
+async fn a_copy_that_a_stop_cut_goes_on_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let [own, shared] = ["one.db.workspace", "workspace"].map(|name| dir.path().join(name));
+    let head = saved(&shared, 1, "a.md").await;
+    let first = saved(&shared, 2, "b.md").await;
+    let second = saved(&shared, 3, "c.md").await;
+    let known = Known {
+        head: Some(&head),
+        generation: 1,
+    };
+    let ours = |all: &BTreeSet<String>| Ok(all.clone());
+    let others = [shared.clone()];
+
+    // The bytes of the head do not read, so the copy stops there.
+    let scope = DirWorkspaceBlobs::new(shared.clone());
+    let bytes = scope.get(SCOPE, &head.key()).await.unwrap().unwrap();
+    scope.delete(SCOPE, &head.key()).await.unwrap();
+    let folder = std::fs::read_dir(&shared).unwrap().next().unwrap();
+    let in_the_way = folder.unwrap().path().join(head.key());
+    std::fs::create_dir(&in_the_way).unwrap();
+    assert!(bring(&own, &others, SCOPE, known, &ours).await.is_err());
+    assert!(!keys_in(&own).await.contains(&head.key()));
+
+    // One of the newer ones is gone too, as after an earlier stop.
+    let copy = DirWorkspaceBlobs::new(own.clone());
+    copy.delete(SCOPE, &first.key()).await.unwrap();
+    std::fs::remove_dir(&in_the_way).unwrap();
+    scope.put(SCOPE, &head.key(), bytes).await.unwrap();
+    assert_eq!(bring(&own, &others, SCOPE, known, &ours).await.unwrap(), 2);
+    let all = BTreeSet::from([head.key(), first.key(), second.key()]);
+    assert_eq!(keys_in(&own).await, all);
+}
+
+#[tokio::test]
+async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = saved(dir.path(), 1, "a.md").await;
+    let newer = saved(dir.path(), 2, "b.md").await;
+    let store = reader(dir.path().to_path_buf(), PayloadCodecs::default());
+    let all = |digests: &BTreeSet<String>| Ok(digests.clone());
+    let none = |_: &BTreeSet<String>| Ok(BTreeSet::new());
+    let fails =
+        |_: &BTreeSet<String>| Err(AgentError::new(autumn_harvest_agent::ErrorKind::Tool, "no"));
+    assert_eq!(foreign(dir.path(), SCOPE, &all).await.unwrap(), None);
+    assert_eq!(foreign(dir.path(), SCOPE, &none).await.unwrap(), Some(2));
+
+    assert!(!find(&store, SCOPE, &head, &none).await.unwrap().lost);
+    store.blobs().delete(SCOPE, &head.key()).await.unwrap();
+    assert!(!find(&store, SCOPE, &head, &all).await.unwrap().lost);
+    let found = find(&store, SCOPE, &head, &none).await.unwrap();
+    assert!(found.lost && found.others, "{found:?}");
+    assert!(find(&store, SCOPE, &head, &fails).await.is_err());
+    assert!(!find(&store, SCOPE, &newer, &none).await.unwrap().lost);
+}

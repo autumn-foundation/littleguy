@@ -6,6 +6,7 @@
 //! the newest one over a connection that cannot write, as the run log
 //! does. The file is in WAL mode, so the read never blocks the writer.
 
+use std::collections::BTreeSet;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -90,6 +91,41 @@ pub fn entity_state(
     snapshot: &str,
 ) -> Result<EntityState, AgentError> {
     StateReader::default().read(db, workflow_name, workflow_id, snapshot)
+}
+
+/// Which of `texts` the running run of the entity `workflow_id` of
+/// `workflow_name` recorded, in any event. With no running run, none.
+///
+/// Each text must read the same in JSON, such as a digest in hex.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when the file cannot be read.
+#[track_caller]
+pub fn recorded(
+    db: &Path,
+    workflow_name: &str,
+    workflow_id: &str,
+    texts: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, AgentError> {
+    let find = || {
+        let conn = open(db)?;
+        let mut statement = conn.prepare(
+            "SELECT EXISTS (SELECT 1 FROM harvest_events \
+             WHERE exec_id = (SELECT exec_id FROM harvest_executions \
+                 WHERE workflow_name = ?1 AND workflow_id = ?2 AND state = 'RUNNING' \
+                 ORDER BY rowid DESC LIMIT 1) \
+               AND instr(event_json, ?3) > 0)",
+        )?;
+        let mut found = BTreeSet::new();
+        for text in texts {
+            if statement.query_row(params![workflow_name, workflow_id, text], |row| row.get(0))? {
+                found.insert(text.clone());
+            }
+        }
+        Ok(found)
+    };
+    find().map_err(|error| read_error(&error))
 }
 
 /// The side effect whose newest value the engine keeps in the projection
@@ -518,6 +554,20 @@ mod tests {
             params![id, state, started_us, error],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_a_text_of_the_running_run_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let texts = BTreeSet::from(["aa", "bb", "cc"].map(String::from));
+        let found = || recorded(&db, "agent", "", &texts).unwrap();
+        assert!(found().is_empty(), "no run");
+        run(&conn, "r1", "COMPLETED", 1, None);
+        event(&conn, "r1", 1, "{\"digest\":\"aa\"}");
+        run(&conn, "r2", "RUNNING", 2, None);
+        event(&conn, "r2", 1, "{\"digest\":\"bb\"}");
+        assert_eq!(found(), BTreeSet::from([String::from("bb")]));
     }
 
     #[test]

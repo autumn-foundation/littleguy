@@ -1977,6 +1977,7 @@ impl Daemon {
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             armed_kind: Arc::default(),
+            workspace_hold: Arc::default(),
             #[cfg(all(feature = "followups", feature = "subthreads"))]
             wake_links: seat
                 .as_ref()
@@ -3515,12 +3516,21 @@ impl Daemon {
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
-                if let Some(head) = state.as_ref().and_then(|state| state.workspace.as_ref()) {
+                let head = state.as_ref().and_then(|state| state.workspace.as_ref());
+                let generation = state.as_ref().map_or(0, |state| state.workspace_generation);
+                let looked = self
+                    .settle_workspace(crate::workspace_blobs::Known { head, generation })
+                    .await;
+                if let Some(head) = head.filter(|_| looked) {
                     self.mend_workspace(head).await;
                 }
             }
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "no state to read the marks from");
+                // The first drive can start the run, and its first write
+                // deletes each older snapshot.
+                self.settle_workspace(crate::workspace_blobs::Known::default())
+                    .await;
             }
         }
         Ok(())

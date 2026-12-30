@@ -69,5 +69,5 @@ plain copy of the folder can hold a state with no snapshot for it.
 - An encrypted workspace that comes back needs the same ring. A start with
   no `LG_SAN_MATEO_KEY` stops and names it.
 - The folders `workspace.before-<generation>/` do not ship.
-- Two databases in one folder share `workspace/` (issue #678), so each one
-  ships the files of both.
+- Each database ships the files of its own folder
+  ([ADR](each-database-has-its-own-workspace.md)).

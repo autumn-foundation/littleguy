@@ -10,17 +10,17 @@
 //! snapshot keeps its key. The engine checks that digest after it decodes,
 //! so a changed plain file does not load.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "research")]
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
-#[cfg(feature = "research")]
-use autumn_harvest_agent::ErrorKind;
 use autumn_harvest_agent::{
-    AgentError, BoxFuture, DirWorkspaceBlobs, Workspace, WorkspaceBlobs, WorkspaceMount,
+    AgentError, BoxFuture, DirWorkspaceBlobs, ErrorKind, Workspace, WorkspaceBlobs, WorkspaceMount,
     WorkspaceRef, WorkspaceStore,
 };
 
@@ -48,6 +48,72 @@ pub fn store(root: PathBuf, codecs: PayloadCodecs) -> WorkspaceStore {
 pub fn followed(root: PathBuf, codecs: PayloadCodecs, newest: Arc<Newest>) -> WorkspaceStore {
     let inner = blobs(root, &codecs, true);
     WorkspaceStore::new(Arc::new(Followed { inner, newest }), codecs)
+}
+
+/// Whether the harness may save a snapshot now.
+///
+/// The engine deletes the older snapshots of a scope only after a save. So
+/// a held save also keeps each older snapshot.
+#[derive(Debug, Default)]
+pub struct Hold(AtomicBool);
+
+impl Hold {
+    /// Stops each save, or lets it run.
+    pub fn set(&self, held: bool) {
+        self.0.store(held, Ordering::Release);
+    }
+}
+
+/// What a file tool says while a [`Hold`] stops each save.
+const HELD: &str = "the workspace takes no write now: it holds files of another database that lg \
+     could not copy aside. The log of lg says why. Fix that and start lg again";
+
+/// `store` with `codecs`, where `hold` can stop each save.
+#[must_use]
+pub fn holdable(store: &WorkspaceStore, codecs: PayloadCodecs, hold: Arc<Hold>) -> WorkspaceStore {
+    let inner = Arc::clone(store.blobs());
+    WorkspaceStore::new(Arc::new(Holdable { inner, hold }), codecs)
+}
+
+/// A blob store whose saves a [`Hold`] can stop.
+#[derive(Debug)]
+struct Holdable {
+    inner: Arc<dyn WorkspaceBlobs>,
+    hold: Arc<Hold>,
+}
+
+impl WorkspaceBlobs for Holdable {
+    fn put<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        if self.hold.0.load(Ordering::Acquire) {
+            return Box::pin(async { Err(AgentError::new(ErrorKind::Tool, HELD)) });
+        }
+        self.inner.put(scope, digest, bytes)
+    }
+
+    fn get<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+        self.inner.get(scope, digest)
+    }
+
+    fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        self.inner.delete(scope, digest)
+    }
 }
 
 /// The store of the pages of the owner under `root`. It reads a plain
@@ -125,35 +191,168 @@ pub struct Found {
     pub others: bool,
 }
 
-/// Looks for `head` in `scope` of `store`.
+/// The generation and the digest of each snapshot in `keys`.
+fn snapshots(keys: &[String]) -> impl Iterator<Item = (u64, &str)> {
+    keys.iter().filter_map(|key| snapshot_key(key))
+}
+
+/// Looks for `head` in `scope` of `store`. `ours` says which digests the
+/// run of this assistant recorded.
+///
+/// A newer snapshot that the run did not record comes from another
+/// database (issue #678), so no op resumes with it.
 ///
 /// # Errors
 ///
 /// Returns an error when the store cannot list the scope. Then nothing
-/// proves a loss.
+/// proves a loss. The same holds for an error of `ours`.
 pub async fn find(
     store: &WorkspaceStore,
     scope: &str,
     head: &WorkspaceRef,
+    ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
 ) -> Result<Found, AgentError> {
     let keys = store.blobs().list(scope).await?;
-    let newest = keys
-        .iter()
-        .filter_map(|key| snapshot_key(key))
+    let present = keys.contains(&head.key());
+    let ours = if present {
+        BTreeSet::new()
+    } else {
+        ours(&digests(&keys, head.generation))?
+    };
+    let newest = snapshots(&keys)
+        .filter(|(_, digest)| ours.contains(*digest))
         .map(|(generation, _)| generation)
         .max();
     Ok(Found {
-        lost: littleguy_core::lost_workspace::lost(
-            keys.contains(&head.key()),
-            head.generation,
-            newest,
-        ),
-        others: newest.is_some(),
+        lost: littleguy_core::lost_workspace::lost(present, head.generation, newest),
+        others: snapshots(&keys).next().is_some(),
     })
 }
 
+/// The digests of the snapshots in `keys` above the generation `floor`.
+fn digests(keys: &[String], floor: u64) -> BTreeSet<String> {
+    snapshots(keys)
+        .filter(|(generation, _)| *generation > floor)
+        .map(|(_, digest)| digest.to_owned())
+        .collect()
+}
+
+/// What the state of an assistant says about its workspace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Known<'a> {
+    /// The head, or `None` for an empty workspace.
+    pub head: Option<&'a WorkspaceRef>,
+    /// The generation of the state. The op that comes after it saves above
+    /// it.
+    pub generation: u64,
+}
+
+/// Puts the snapshots of this assistant in its own folder `own`, when
+/// another folder of `others` holds them. Returns how many it copied.
+///
+/// Before issue #678, each database in a folder kept its snapshots in one
+/// `workspace/`. A database can also get a new name. The digest names the
+/// bytes of a snapshot, so a snapshot with the digest of the head is the
+/// head, whatever folder it is in. The newer snapshots that `ours` finds
+/// come too: an op that a stop cut resumes with them. The other folders do
+/// not change.
+///
+/// The head comes last, so a head in `own` says that the copy is complete.
+/// A copy that a stop cut starts again at the next start. With no head, the
+/// newest snapshot comes first, because an op resumes with that one.
+///
+/// # Errors
+///
+/// Returns an error when a snapshot cannot be read or written.
+pub async fn bring(
+    own: &Path,
+    others: &[PathBuf],
+    scope: &str,
+    known: Known<'_>,
+    ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
+) -> Result<usize, AgentError> {
+    let target = DirWorkspaceBlobs::new(own.to_path_buf());
+    let own_keys = target.list(scope).await?;
+    let head = known.head.filter(|head| !own_keys.contains(&head.key()));
+    let fresh = snapshots(&own_keys).next().is_none();
+    if head.is_none() && (known.head.is_some() || !fresh) {
+        return Ok(0);
+    }
+    let mut from = None;
+    let mut newer = Vec::new();
+    // The own folder comes first: it can hold the bytes of the head at
+    // another generation.
+    let folders = std::iter::once(own).chain(others.iter().map(PathBuf::as_path));
+    for folder in folders {
+        let source = DirWorkspaceBlobs::new(folder.to_path_buf());
+        let keys = source.list(scope).await?;
+        if from.is_none()
+            && let Some(wanted) = head
+            && let Some(key) = keys
+                .iter()
+                .find(|key| snapshot_key(key).is_some_and(|(_, digest)| digest == wanted.digest))
+        {
+            from = Some((source.clone(), key.clone(), wanted.key()));
+        }
+        let found = digests(&keys, known.generation);
+        if found.is_empty() {
+            continue;
+        }
+        let ours = ours(&found)?;
+        for key in &keys {
+            if let Some((generation, digest)) = snapshot_key(key)
+                && generation > known.generation
+                && ours.contains(digest)
+                && !own_keys.contains(key)
+            {
+                newer.push((generation, source.clone(), key.clone()));
+            }
+        }
+    }
+    newer.sort_by_key(|(generation, ..)| std::cmp::Reverse(*generation));
+    let wanted = newer
+        .into_iter()
+        .map(|(_, source, key)| (source, key.clone(), key))
+        .chain(from);
+    let mut copied = 0;
+    for (source, key, to) in wanted {
+        if let Some(bytes) = source.get(scope, &key).await? {
+            target.put(scope, &to, bytes).await?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// The newest generation under `root` of a snapshot that `ours` does not
+/// find, for an assistant whose state names no head. `None` means that no
+/// snapshot is of another database.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be listed, or `ours` fails.
+pub async fn foreign(
+    root: &Path,
+    scope: &str,
+    ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
+) -> Result<Option<u64>, AgentError> {
+    let keys = DirWorkspaceBlobs::new(root.to_path_buf())
+        .list(scope)
+        .await?;
+    let all = digests(&keys, 0);
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let ours = ours(&all)?;
+    Ok(snapshots(&keys)
+        .filter(|(_, digest)| !ours.contains(*digest))
+        .map(|(generation, _)| generation)
+        .max())
+}
+
 /// Copies each snapshot of `scope` in `store` to a store under `aside`,
-/// with the same layout. Returns how many it copied.
+/// with the same layout. Returns how many it copied. A snapshot that
+/// `aside` holds already stays as it is.
 ///
 /// # Errors
 ///
@@ -164,9 +363,10 @@ pub async fn copy_aside(
     aside: PathBuf,
 ) -> Result<usize, AgentError> {
     let target = DirWorkspaceBlobs::new(aside);
+    let held = target.list(scope).await?;
     let mut copied = 0;
     for key in store.blobs().list(scope).await? {
-        if snapshot_key(&key).is_none() {
+        if snapshot_key(&key).is_none() || held.contains(&key) {
             continue;
         }
         if let Some(bytes) = store.blobs().get(scope, &key).await? {

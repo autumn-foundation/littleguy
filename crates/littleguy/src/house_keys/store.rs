@@ -305,12 +305,15 @@ impl Store {
         let Ok(_lock) = HeldLock::try_alone(self.use_lock()?) else {
             bail!("a running lg encrypts with {WORKSPACE_KEY}: stop it first");
         };
-        let workspace = self.path.with_file_name(crate::tools::WORKSPACE_DIR);
-        if workspace.exists() {
+        // One key serves each database of the folder.
+        let folders = crate::tools::workspaces_beside(&self.path)
+            .context("looking for the workspace folders")?;
+        if !folders.is_empty() {
+            let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
             bail!(
                 "{WORKSPACE_KEY} opens the snapshots in {0}, and without it they are lost. \
                  Move {0} away first",
-                workspace.display()
+                names.join(" and ")
             );
         }
         self.update(|file| Ok(file.keys.remove(name).is_some()))

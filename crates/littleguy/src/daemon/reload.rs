@@ -181,6 +181,9 @@ pub(super) struct Kit {
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
     pub(super) live: Arc<super::live::Live>,
+    /// Stops each write of a workspace file while the files of another
+    /// database there have no copy.
+    pub(super) workspace_hold: Arc<crate::workspace_blobs::Hold>,
     /// The kind of the armed wake. The delivery of the assistant reads it.
     pub(super) armed_kind: Arc<crate::wake::ArmedKind>,
     /// What the wake tools share with the daemon.
@@ -474,6 +477,7 @@ impl Kit {
             fetch_log,
         )
         .workspace_codecs(self.keys.workspace_codecs())
+        .workspace_hold(Arc::clone(&self.workspace_hold))
         .with(self.mcp.clone())
         .with(outside);
         // A fresh reading of the time inside a long run (ADR 0065).

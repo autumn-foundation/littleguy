@@ -328,7 +328,7 @@ async fn connect_link(
 /// and sends it as its first try at `now_ms`. A failed send goes out again
 /// at a later tick, as the answer after a press does. With no approver,
 /// `lg history` shows the answer.
-#[cfg(any(feature = "google", feature = "api"))]
+#[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
 async fn tell_approver(
     approver: Option<SenderId>,
     stores: &SqliteStores,
@@ -665,8 +665,8 @@ impl Daemon {
 
     /// The connect request that the run waits on, if it waits on one that
     /// is not decided.
-    #[cfg(any(feature = "google", feature = "api"))]
-    fn waiting_connect(&self) -> Option<ApprovalRecord> {
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    pub(super) fn waiting_connect(&self) -> Option<ApprovalRecord> {
         let id = self.waiting?;
         let record = self.approvals.as_ref()?.approval(id).ok()??;
         (approvals::is_connect(&record) && record.verdict.is_none() && !record.closed)
@@ -701,35 +701,49 @@ impl Daemon {
             integration,
             "the owner connected, so the call goes on"
         );
+        // No `lg approve` waits for the answer of a CLI requester, so the
+        // approver gets it, as after a press.
+        if let Some(text) = self.go_on_connected(&record).await {
+            self.tell_connected(&record, &text).await;
+        }
+    }
+
+    /// Answers `Connected` to the connect request `record`, and drives the
+    /// run on. Returns the answer of a CLI requester.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    pub(super) async fn go_on_connected(&mut self, record: &ApprovalRecord) -> Option<String> {
         match self.decide(record.id, &Choice::Approve) {
-            Ok(Ok(record)) => match self.resume(&record).await {
-                // `resume` answers only a CLI requester. No `lg approve`
-                // waits for that answer, so the approver gets it, as after
-                // a press.
-                Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => {
-                    if let Some(stores) = self.approvals.clone() {
-                        let approver = self.approver.now();
-                        let chats = Arc::clone(&self.chats);
-                        let now_ms = (self.clock)().as_millisecond();
-                        tell_approver(approver, &stores, &chats, &record, &text, now_ms).await;
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(error = %format!("{error:#}"), "driving after a connect failed");
-                }
-            },
+            Ok(Ok(record)) => self.resume_pressed(&record).await,
             Ok(Err(text)) => {
                 tracing::warn!(
                     approval = record.id,
                     text,
                     "the connect answer did not go through"
                 );
+                None
             }
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "the connect answer failed");
+                None
             }
         }
+    }
+
+    /// Gives the approver `text`, the answer after the connect request
+    /// `record`.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    pub(super) async fn tell_connected(&mut self, record: &ApprovalRecord, text: &str) {
+        let Some(stores) = self.approvals.clone() else {
+            return;
+        };
+        let approver = self.approver.now();
+        let chats = Arc::clone(&self.chats);
+        let now_ms = (self.clock)().as_millisecond();
+        tell_approver(approver, &stores, &chats, record, text, now_ms).await;
     }
 
     /// A build with no tool that can ask has no connect to answer.

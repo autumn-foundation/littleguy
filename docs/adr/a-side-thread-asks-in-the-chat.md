@@ -64,7 +64,8 @@ build without it asks only on the pages and the command line, as before.
 
 - An owner with an `approver` gets more direct messages: one for each request
   of a thread. `approve = "auto"` lowers the count, as in the main chat.
-- A connect request of a thread names `lg connect` and has no link in it. The
-  approver presses its button after the account connects.
+- A connect request of a thread names `lg connect` and has no link in it.
+  The thread goes on by itself after the connect (ADR
+  `a-side-thread-goes-on-after-a-connect`).
 - A decision on the command line or a page leaves the buttons of the notice
   in the chat, as in the main chat. A late press says that it is decided.

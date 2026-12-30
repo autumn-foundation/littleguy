@@ -161,8 +161,8 @@ conversation in the same file waits for the first one, whatever `lg` does.
 - An approver on Slack or Discord gets the notice of a request of a thread
   since ADR `a-side-thread-asks-in-the-chat`. The pages, `lg approvals` and
   the zerg inbox show it too.
-- A call of a thread that waits for a connect goes on when the owner decides
-  it, not when the account connects.
+- A call of a thread that waits for a connect goes on once the account
+  connects, since ADR `a-side-thread-goes-on-after-a-connect`.
 - The diary, the history and the rhythm read the main chat only. The spend
   counts the threads.
 

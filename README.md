@@ -2194,6 +2194,11 @@ direct message names the thread and has the same buttons, and a press works
 at once, also while the main chat is busy
 ([ADR](docs/adr/a-side-thread-asks-in-the-chat.md)).
 
+A thread that waits for an account goes on by itself once you connect it with
+`lg connect`, as the main chat does. One connect moves each thread that waits
+for that account
+([ADR](docs/adr/a-side-thread-goes-on-after-a-connect.md)).
+
 A thread that runs a tool call says what the call does, and for how long:
 
 ```

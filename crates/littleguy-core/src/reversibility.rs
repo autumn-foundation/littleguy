@@ -187,6 +187,12 @@ impl Tally {
 pub const OLD_COUNTS: &str =
     "the mode is off: these counts are from earlier ops, and no new call counts";
 
+/// The limit of the count of the pivot rule. A shadow run keeps no undo, so
+/// the engine counts a write as final though its tool can take it back (ADR
+/// `a-note-takes-back-its-own-write`).
+pub const PIVOT_LIMIT: &str = "the pivot asks can be too many: shadow keeps no undo, so it also \
+     counts a call after a write that enforce could take back";
+
 /// A cell as the owner reads it, such as `write, irreversible`.
 #[must_use]
 pub fn cell_name((scope, class): Cell) -> String {

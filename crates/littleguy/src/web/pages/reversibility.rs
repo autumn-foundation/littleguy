@@ -14,7 +14,7 @@ use autumn_web::prelude::*;
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
-use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
+use littleguy_core::reversibility::{OLD_COUNTS, PIVOT_LIMIT, Tally, cell_name};
 
 use crate::protocol::DemotedTool;
 
@@ -181,6 +181,7 @@ fn tally_body(tally: &Tally) -> Markup {
                 }
             }
         }
+        @if tally.pivot_asks > 0 { p.muted #pivot-limit { (PIVOT_LIMIT) "." } }
         @if tally.units > 0 || tally.violations > 0 {
             p { "Units " (tally.units) ", violations " (tally.violations) "." }
         }
@@ -216,6 +217,10 @@ mod tests {
         assert_eq!(html.matches("data-rule=\"deny\"").count(), 1);
         assert!(html.contains("write, irreversible"));
         assert!(html.contains("Unknown outcomes: timeout 1"));
+        assert!(!html.contains("pivot-limit"), "no pivot ask, no limit");
+        counters.pivot_asks = 1;
+        let html = reversibility_body("shadow", Some(&counters), &[], None).into_string();
+        assert!(html.contains(PIVOT_LIMIT), "{html}");
     }
 
     #[test]

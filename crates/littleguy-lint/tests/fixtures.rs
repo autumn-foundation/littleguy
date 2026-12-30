@@ -282,6 +282,7 @@ fn an_output_shape_is_no_hole_of_a_template() {
         "Reply with {date | null}.",
         "Reply with {\n  time: string,\n  plan: string[]\n}.",
         "Reply with {plan[]}.",
+        "Reply with {date(ISO 8601)}.",
         "Reply with {{date: string}}.",
         "Example:\n\n```js\nconst x = `${date}`;\n```\n\nBe brief.",
     ] {
@@ -303,6 +304,12 @@ fn each_form_of_a_hole_is_found() {
         "${date}",
         "${now()}",
         "${{ now }}",
+        "${now('UTC')}",
+        "${now(zone)}",
+        "${memory['text']}",
+        "${memory?.text}",
+        "{now('UTC')}",
+        "{memory['text']}",
         "{now:%Y-%m-%d}",
         "{now!s}",
         "{memory.text}",
@@ -326,6 +333,7 @@ fn each_form_of_a_hole_is_found() {
     }
     for hole in [
         "{board_feed}",
+        "${web_page['text']}",
         "{{ search_results[0].text }}",
         "<%= email_body %>",
         // A fence around a hole does not hold the text that fills it.

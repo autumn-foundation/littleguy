@@ -22,10 +22,15 @@ pub fn hole(names: &str) -> Option<Regex> {
     let double = format!(
         r"(?:\$?\{{\{{-?|<%[=-]?)\s*(?:{names})(?:[.\[(][^{{}}\n]*?|\s*\|[^{{}}\n]*?)?\s*-?(?:\}}\}}|%>)"
     );
-    // `{now}`, `${now()}`, `{memory.text}`, `{now:%Y}` and `{now!s}`.
-    let single =
-        format!(r"\$?\{{\s*(?:{names})(?:\(\)|[.\[]\w[^{{}}\n]*?|:%[^{{}}\n]*?|![rsa])?\s*\}}");
-    Regex::new(&format!("(?i)(?:{double}|{single})")).ok()
+    // `${now}`, `${now(zone)}` and `${memory?.text}`. The dollar marks code,
+    // so any call or field counts.
+    let dollar = format!(r"\$\{{\s*(?:{names})(?:(?:\?\.|[.\[(])[^{{}}\n]*?)?\s*\}}");
+    // `{now}`, `{now('UTC')}`, `{memory.text}`, `{memory['text']}`, `{now:%Y}`
+    // and `{now!s}`. `{date(ISO 8601)}` is a shape, so an argument has quotes.
+    let single = format!(
+        r#"\{{\s*(?:{names})(?:\((?:['"][^{{}}\n]*?)?\)|\.\w[^{{}}\n]*?|\[['"\w][^{{}}\n]*?|:%[^{{}}\n]*?|![rsa])?\s*\}}"#
+    );
+    Regex::new(&format!("(?i)(?:{double}|{dollar}|{single})")).ok()
 }
 
 /// The matches of `pattern` in `text`, as byte ranges.

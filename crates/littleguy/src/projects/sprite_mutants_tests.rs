@@ -427,3 +427,36 @@ async fn the_gate_accepts_a_full_list_but_not_a_prefix() {
     let result = steps.names(&run.project, "overflow").await;
     assert!(matches!(result, Err(StepError::Refused(_))));
 }
+
+/// A page of the list counts bytes, because an answer has a bound of bytes.
+/// 500 long names pass that bound.
+#[tokio::test]
+async fn a_list_of_long_names_reads_whole() {
+    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
+    let steps = shards(&rig);
+    std::fs::create_dir_all(folder(&fake)).unwrap();
+    let path = folder(&fake).join("list.txt");
+    // The two-byte letters fall on both sides of a page end.
+    let names: Vec<String> = (0..2_000)
+        .map(|n| format!("src/calc.rs:{n}: {}", "é".repeat(300 + n % 100)))
+        .collect();
+    let list = names.join("\n");
+    std::fs::write(&path, format!("{list}\n")).unwrap();
+    assert_eq!(steps.names(&run.project, "long").await.unwrap(), names);
+    // The last name counts with no newline after it.
+    std::fs::write(&path, &list).unwrap();
+    assert_eq!(steps.names(&run.project, "bare").await.unwrap(), names);
+    // A full last page is not the end of the list by itself.
+    let line = "n".repeat(super::PAGE_BYTES / 4 - 1);
+    std::fs::write(&path, format!("{line}\n").repeat(4)).unwrap();
+    assert_eq!(steps.names(&run.project, "full").await.unwrap(), [&*line; 4]);
+
+    // No page can hold this name, so the read ends and does not turn.
+    std::fs::write(&path, "n".repeat(super::PAGE_BYTES + 1)).unwrap();
+    let endless = steps.names(&run.project, "endless").await;
+    assert!(matches!(endless, Err(StepError::Failed(_))), "{endless:?}");
+    // A list that is gone is not a list with no mutant.
+    std::fs::remove_file(&path).unwrap();
+    let gone = steps.names(&run.project, "gone").await;
+    assert!(matches!(gone, Err(StepError::Failed(_))), "{gone:?}");
+}

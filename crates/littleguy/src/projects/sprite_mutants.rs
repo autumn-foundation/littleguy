@@ -41,6 +41,7 @@ const MAX_BUNDLE: u64 = 64 << 20;
 /// The lines of one read of the mutant list. A name has 500 characters at
 /// most, and an answer keeps 256 KiB.
 const PAGE: usize = 500;
+const PAGE_BYTES: usize = 131072;
 
 /// The most mutants of a list. The sample reads all of them. A cut list
 /// gives a sample of its first files only, so the bound is far over the

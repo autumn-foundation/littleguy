@@ -24,7 +24,11 @@ fn run(state: RunState, verdict: Option<&str>) -> MutantRun {
         fork: String::from("f"),
         state,
         verdict: verdict.map(str::to_owned),
-        reason: String::from("the host has no cargo-mutants"),
+        reason: verdict
+            .filter(|verdict| *verdict == "unmeasured")
+            .map_or_else(String::new, |_| {
+                String::from("the host has no cargo-mutants")
+            }),
         counted: 6,
         lost: 0,
         gained: 2,
@@ -583,4 +587,16 @@ async fn open_anyway_needs_a_gate() {
     let rig = crate::projects::tests::rig(false);
     let why = rig.projects.open_anyway(1).await.unwrap_err();
     assert!(why.contains("the mutant gate is off"), "{why}");
+}
+
+#[test]
+fn a_gain_of_a_small_build_says_what_it_left_out() {
+    let mut small = run(RunState::Done, Some("gain"));
+    small.reason = String::from("Built without\ndefault features.");
+    let line = says(pr_gate(Some(&small), &small.head));
+    assert!(line.starts_with("Mutant gate: gain."), "{line}");
+    assert!(
+        line.contains("Built without default features. Measured"),
+        "{line}"
+    );
 }

@@ -194,6 +194,21 @@ pub const fn verdict(baseline_ok: bool, counted: u32, lost: u32, gained: u32) ->
     // mirror-end verdict
 }
 
+/// The verdict of a run that built only a part of the code.
+///
+/// A mutant in a part that no arm built ends as missed in both, and a kill
+/// can come from a test that no arm built. So such a run can show a gain, and
+/// it never holds a branch back.
+#[must_use]
+pub const fn part_verdict(baseline_ok: bool, counted: u32, lost: u32, gained: u32) -> Verdict {
+    // mirror-begin part_verdict
+    match verdict(baseline_ok, counted, lost, gained) {
+        Verdict::Gain => Verdict::Gain,
+        _ => Verdict::Unmeasured,
+    }
+    // mirror-end part_verdict
+}
+
 /// The verdict and the counts of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Judgement {

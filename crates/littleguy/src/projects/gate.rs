@@ -121,16 +121,17 @@ fn verdict_line(run: &MutantRun) -> Option<String> {
     if run.state != RunState::Done {
         return None;
     }
-    let says = match run.verdict.as_deref() {
+    let mut says = match run.verdict.as_deref() {
         Some("gain") => format!("gain. {}.", counts(run)),
         Some("no_gain") => format!("no gain. {}.", counts(run)),
-        // The reason can hold the lines of a tool. The line stays one line,
-        // so a later verdict replaces all of it.
-        _ => format!(
-            "unmeasured. {}",
-            run.reason.split_whitespace().collect::<Vec<_>>().join(" ")
-        ),
+        _ => String::from("unmeasured."),
     };
+    // The reason can hold the lines of a tool. The line stays one line, so a
+    // later verdict replaces all of it.
+    for word in run.reason.split_whitespace() {
+        says.push(' ');
+        says.push_str(word);
+    }
     Some(format!("{LINE}{says} Measured at {}.", short(&run.head)))
 }
 

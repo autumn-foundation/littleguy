@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use super::Projects;
 use super::git::{Git, TempIndex};
 use super::sprite::SYNCED;
-use super::zerg::{JobSeen, RunCall, Zerg, ZergError};
+use super::zerg::{JobSeen, MAX_RUN_STREAM, RunCall, Zerg, ZergError};
 use crate::mutants::{ArmStep, Prepared, Shards, StepError, Steps};
 
 /// The bytes of the bundle in one call. zerg takes 1 MiB of code, and base64
@@ -38,9 +38,11 @@ const CHUNK: usize = 700_000;
 /// The most bytes of a bundle. A branch that adds more is not measured.
 const MAX_BUNDLE: u64 = 64 << 20;
 
-/// The lines of one read of the mutant list. A name has 500 characters at
-/// most, and an answer keeps 256 KiB.
-const PAGE: usize = 500;
+/// The bytes of one read of the mutant list. An answer keeps
+/// [`MAX_RUN_STREAM`] bytes, so a page counts bytes and not lines: 500 names
+/// of `autumn-harvest` passed that bound. A letter that the end of a page
+/// cuts comes back up to three bytes long, so a page takes half.
+const PAGE_BYTES: usize = MAX_RUN_STREAM / 2;
 
 /// The most mutants of a list. The sample reads all of them. A cut list
 /// gives a sample of its first files only, so the bound is far over the
@@ -157,6 +159,11 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 /// own, so the end of the job does not kill it before it did that. A tool
 /// that still runs after two minutes is killed with its whole session.
 ///
+/// `$lines` is each line of a mutant of the shard, as `file:line`. The script
+/// makes a diff of them, because the tool does not apply the names in the
+/// config to each kind of mutant (see [`mutant_plan::lines_of`]). `$small` is
+/// 1 for a build without default features.
+///
 /// A build can take all the memory of the Sprite. The Sprite then answers
 /// nothing and restarts, which also ends the jobs of the agent. So the
 /// script reads the free memory each second, and kills the tool when less
@@ -190,11 +197,22 @@ put "$arm" "$tree" || { echo "the tree of the arm did not check out" >&2; exit 9
 out="$home/out-$arm"
 rm -rf -- "$out" && mkdir -p -- "$out" || exit 1
 printf '%s' "$config" | base64 -d >"$out/run.toml" || exit 1
+printf '%s' "$lines" | base64 -d >"$out/lines" || exit 1
 export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$home/target-$arm"
 export CARGO_BUILD_JOBS="$jobs" RUST_TEST_THREADS="$threads"
 [ "$jobs" -gt 1 ] || export CARGO_INCREMENTAL=0
 cd -- "$home/$arm" || exit 1
+only=()
+if [ -s "$out/lines" ]; then
+  while IFS= read -r at; do
+    file=${at%:*} line=${at##*:}
+    printf -- '--- a/%s\n+++ b/%s\n@@ -%d,0 +%d,1 @@\n+%s\n' \
+      "$file" "$file" $((line - 1)) "$line" "$(sed -n "${line}p" -- "$file")"
+  done <"$out/lines" >"$out/only.diff"
+  only=(--in-diff "$out/only.diff")
+fi
+[ "$small" -eq 0 ] || only+=(--no-default-features)
 waited=0
 memory
 while [ "$free" -lt $((total / 4)) ] && [ "$waited" -lt 600 ]; do
@@ -206,7 +224,7 @@ done
 rm -f -- "$home/whole-$arm" && sync -- "$home"
 (
   trap - INT
-  exec setsid cargo mutants --in-place --no-shuffle --baseline run --config "$out/run.toml" --output "$out"
+  exec setsid cargo mutants --in-place --no-shuffle --baseline run "${only[@]}" --config "$out/run.toml" --output "$out"
 ) >"$out/run.log" 2>&1 9>&- &
 tool=$!
 late=
@@ -402,30 +420,41 @@ impl SpriteShards {
     }
 
     /// The names of the list that the prepare step wrote.
+    ///
+    /// Each page starts at a line and holds [`PAGE_BYTES`] at most, so its
+    /// end can cut a name. The next page reads that name again.
     async fn names(&self, project: &str, key: &str) -> Result<Vec<String>, StepError> {
         let mut names = Vec::new();
         loop {
             let from = names.len() + 1;
-            let to = (names.len() + PAGE).min(MAX_LISTED);
-            // On the last page, print only the line number of any excess row.
-            // Sampling a prefix would exclude later files from the gate.
-            let stop = if to == MAX_LISTED {
-                format!("{}=;{}q", to + 1, to + 1)
-            } else {
-                format!("{to}q")
-            };
-            let code = format!("{HEAD}sed -n '{from},{to}p;{stop}' -- \"$home/list.txt\"\n");
+            // The redirect fails when the list is gone. A `tail` in a pipe
+            // would hide that, and the list would look empty.
+            let code = format!(
+                "{HEAD}exec <\"$home/list.txt\" || exit 1\n\
+                 tail -n +{from} | head -c {PAGE_BYTES}\n"
+            );
             let page = self
                 .call(project, &format!("{key}:list:{from}"), &code)
                 .await?;
-            let before = names.len();
-            names.extend(page.lines().map(str::to_owned));
+            let last = page.len() < PAGE_BYTES;
+            let end = if last {
+                page.len()
+            } else {
+                page.rfind('\n').map(|at| at + 1).ok_or_else(|| {
+                    StepError::Failed(format!(
+                        "the name of mutant {from} is longer than {PAGE_BYTES} bytes"
+                    ))
+                })?
+            };
+            names.extend(page[..end].lines().map(str::to_owned));
+            // A sample of a prefix would leave the later files out of the
+            // gate.
             if names.len() > MAX_LISTED {
                 return Err(StepError::Refused(format!(
                     "more than {MAX_LISTED} mutants listed; refusing to sample a partial list"
                 )));
             }
-            if names.len() - before < PAGE || names.len() == MAX_LISTED {
+            if last {
                 return Ok(names);
             }
         }
@@ -481,14 +510,23 @@ impl SpriteShards {
     ) -> Result<ArmReport, StepError> {
         let project = self.project(run)?;
         let config = STANDARD.encode(mutant_plan::tool_config(&run.files, Some(step.names)));
+        let lines = mutant_plan::lines_of(step.names)
+            .unwrap_or_default()
+            .iter()
+            .fold(String::new(), |mut text, (file, line)| {
+                let _ = writeln!(text, "{file}:{line}");
+                text
+            });
         let code = format!(
-            "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} \
-             meminfo={} config={config}\n{HEAD}{ARM}",
+            "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} small={} \
+             lines={} meminfo={} config={config}\n{HEAD}{ARM}",
             step.arm.name(),
             commit(step.tree)?,
             step.limit_secs,
             if step.frugal { 1 } else { 2 },
             if step.frugal { 1 } else { 4 },
+            u8::from(step.small),
+            STANDARD.encode(lines),
             self.meminfo,
         );
         let seen = self

@@ -167,6 +167,68 @@ library changes.
   full build after a restart. It also repairs a folder that an older `lg`
   left damaged, so the first run after the upgrade builds from nothing too.
 
+## Amendment: a page of the list counts bytes
+
+2026-12-30. The list of `autumn-harvest` holds 45,117 mutants in 7.29 MB.
+`lg` read it in pages of 500 lines, and an answer keeps 256 KiB. Page 35 was
+265,163 bytes, so each of the three tries failed with "an answer was too
+long", and the run ended as unmeasured before its first build.
+
+- **A page is 128 KiB.** It starts at a line, and its end can cut a name.
+  `lg` drops the cut name, and the next page reads it whole.
+- **A name longer than a page fails the step,** so a read always ends.
+
+## Amendment: a build that does not fit gets smaller
+
+2026-12-30. The first logs with the memory lines came in. With one compiler,
+the free memory of the project Sprite of `autumn-harvest` fell below 1 GB of
+8 GB in each try, and the script ended the build. So the memory does run out
+there. The
+compiler was measured on a cloud machine, on the tests of the library:
+
+| Build, one compiler | Most memory |
+|---|---|
+| Default features | 7.4 GB, of which 6.5 GB before it generates code |
+| No default features | 3.2 GB |
+
+Memory that goes before the code generation does not depend on a flag of the
+code generation, so only less code helps. With no default features, all tests
+of `autumn-harvest` pass and need no database.
+
+- **After two steps that ran out of memory, both arms build without default
+  features.** The first of the two had two compilers, and the second had one.
+  Neither counts as a failure.
+- **A run never mixes two builds.** Once the new arm built with its default
+  features, the run keeps them.
+- **A small run never says `no_gain`.** Code behind a default feature is not
+  built, so each mutant there ends as missed in both arms, and a test there
+  does not run. So only a mutant that an arm caught counts, and a run with no
+  gain ends as unmeasured. `part_verdict` is proved in `formal/verus`.
+- **A gain of a small run is weaker.** A test behind a default feature could
+  catch the same mutant already. The verdict says that the run built without
+  default features and did not measure code such as database code.
+- **A branch whose tests are all behind a default feature stays
+  unmeasured.** The test of autumn-foundation/autumn-harvest#3279 needs a
+  database, so a small run does not see it.
+
+| Option | Result |
+|---|---|
+| A project Sprite with 16 GB | Not chosen now. Memory is the main cost of the fleet, and Fly gives that size on request. It is the way to measure database code, and that also needs a database on the Sprite. |
+| End the run as unmeasured, as before | Rejected. `autumn-harvest` then never gets a verdict. |
+
+## Amendment: a shard runs only its own mutants
+
+2026-12-30. `cargo mutants` 27.1.0 does not apply `examine_re` or
+`exclude_re` to a mutant that deletes a field of a struct expression. So each
+shard also takes all of those in its files. A shard of 8 on
+`autumn-harvest` took 29.
+
+- **Each step also passes `--in-diff`.** The tool applies that filter to each
+  mutant. The script on the Sprite makes the diff from the file and the line
+  of each mutant of the shard, and the names still choose among the mutants
+  of one line.
+- **A name with no line gives no diff.** The step then runs as before.
+
 ## Amendment: only a run with no gain wakes the agent
 
 2026-12-29. Mark: the littleguy does not need to read the verdict, because

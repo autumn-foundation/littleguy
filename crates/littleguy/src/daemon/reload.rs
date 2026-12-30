@@ -27,7 +27,7 @@ use super::{Daemon, harness, routing, warn_unreachable};
 use crate::brief::BriefDelivery;
 use crate::chats::Chats;
 use crate::protocol::{HeldSections, Response};
-#[cfg(any(feature = "heartbeat", feature = "reflection"))]
+#[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
 use crate::wake::Due;
 use crate::wake::Wake;
 

@@ -197,8 +197,9 @@ impl Daemon {
     ///
     /// The reset deletes each older snapshot. The disk can hold one, such
     /// as after a restore of an old checkpoint of the disk. It is then the
-    /// best copy that is left. It can also be of another database. So a copy of each goes beside the workspace
-    /// first. A copy that fails stops the reset.
+    /// best copy that is left. It can also be of another database. So a
+    /// copy of each goes beside the workspace first. A copy that fails stops
+    /// the reset.
     async fn clear_lost_workspace(&mut self, head: &WorkspaceRef) -> Result<bool> {
         let folder = crate::tools::workspace_for(&self.kit.db);
         let store =

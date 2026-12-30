@@ -248,10 +248,15 @@ fn a_copy_of_the_same_change_takes_the_place_of_the_older() {
     };
     assert_eq!(waiting_after(&[remove.clone(), remove.clone()]), [remove]);
     let newer = replace("tea", "coffee (2026-12-24) [episodes: e1, e2]");
+    let earlier = replace("tea", "coffee (2026-12-23) [episodes: e1]");
+    assert_eq!(
+        waiting_after(&[earlier.clone(), newer.clone()]),
+        [earlier, newer.clone()]
+    );
     let other = replace("milk", "coffee");
     assert_eq!(
         waiting_after(&[
-            replace("tea", "coffee (2026-12-23) [episodes: e1]"),
+            replace("tea", "coffee (2026-12-24) [episodes: e1]"),
             other.clone(),
             newer.clone(),
         ]),

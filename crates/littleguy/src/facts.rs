@@ -50,7 +50,8 @@ the history. So when a known fact changed, reuse its exact subject and relation.
 subject has more than one object for one relation, as with likes, write one fact whose object \
 holds them all, the known ones too. Do not repeat a known fact that did not change. When a \
 known fact means the same as the new one with other words, reuse the words of the known fact. \
-A date in parentheses is the day an entry was written: never write one yourself.";
+The last (YYYY-MM-DD) before any outside tag and episode list on a known fact is its \
+write date. Do not copy that stamp into new text. Keep dates that are part of the fact.";
 
 /// The text of a message: its text parts, joined.
 fn text_of(message: &ChatMessage) -> String {
@@ -518,6 +519,27 @@ mod tests {
     use super::*;
 
     const KNOWN: &str = "mark | lives in | Paris [episodes: r1]";
+
+    #[test]
+    fn dating_preserves_deadlines_and_the_replace_target() {
+        let deadline = "Renew (2027-03-01)";
+        let written = "Renew (2027-03-01) (2026-12-25)";
+        let MemoryOp::Add { text, .. } = dated(add(deadline), "2026-12-25") else {
+            panic!("expected an add");
+        };
+        assert_eq!(text, written);
+        let target = "Renew (2027-02-01) (2026-12-20)";
+        let replace = MemoryOp::Replace {
+            block: "user".into(),
+            old: target.into(),
+            text: deadline.into(),
+        };
+        let MemoryOp::Replace { old, text, .. } = dated(replace, "2026-12-25") else {
+            panic!("expected a replace");
+        };
+        assert_eq!(old, target);
+        assert_eq!(text, written);
+    }
 
     fn scope() -> MemoryScope {
         crate::memory::assistant_scope("mark")

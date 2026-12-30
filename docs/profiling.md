@@ -346,3 +346,18 @@ host runs with SHA-NI. While messages come, the ship of the runtime log is
 the largest cost: 75% of the instructions of a run of 45 messages. The gzip
 of its segments takes 44%, and their SHA-256 takes 29%. Both are in
 autumn-web.
+
+### A push of a project branch
+
+The run of 2026-12-30 read an agent that writes code, which no pass before had
+measured. Each push reads every byte of the changed files and looks for the
+house keys. The scan compared each window of the bytes with each key. It now
+looks for all the keys in one walk, and skips the bytes where no key can end
+(ADR `a-key-scan-skips`). The numbers are the mean of `--pushes 3`: eight files
+of 200 KB in all, and four keys.
+
+| Path | Before | After |
+|---|---|---|
+| The key scan of one push | 41,344,698 | 795,503 (-98%) |
+| One push | 47,905,621 | 7,443,427 (-84%) |
+| The messages, per push | 111,878,085 | 71,254,542 (-36%) |

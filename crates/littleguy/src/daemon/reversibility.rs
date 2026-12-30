@@ -389,6 +389,7 @@ impl Daemon {
         let answer = ReconcileAnswer::new(verdict(happened)).answered_by(by);
         self.rt
             .send_signal(exec, &unsure.signal, serde_json::to_value(answer)?)?;
+        stores.mark_sent(&format!("answered:{run}"))?;
         stores.mark_sent(&answer_key(&run, &unsure.signal))?;
         tracing::info!(
             approval = id,
@@ -396,6 +397,55 @@ impl Daemon {
             "the owner answered an unknown outcome"
         );
         Ok(Ok(format!("Noted. Now approve or deny request #{id}.")))
+    }
+
+    /// Harvest 0.12 drains answers at op start and before a call of the
+    /// same tool. An answer after the last such check stays in the history
+    /// of the old run. Give it to the next op if the checkpoint still holds
+    /// its entry (#710). A run can have several waits, so check all its
+    /// answers when the final wait closes.
+    pub(super) fn carry_answers(
+        &mut self,
+        stores: &SqliteStores,
+        previous: &str,
+        current: &str,
+    ) -> Result<()> {
+        if !stores.was_sent(&format!("answered:{previous}"))? {
+            return Ok(());
+        }
+        let events = self.rt.load_history(previous.parse()?)?;
+        let Some(last @ WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. }) = events.last()
+        else {
+            return Ok(());
+        };
+        if new_exec_id.to_string() != current {
+            return Ok(());
+        }
+        let Some(state) = super::one_shot::state_in(last) else {
+            return Ok(());
+        };
+        for pending in state.unresolved.values() {
+            for entry in pending.entries.iter().chain(&pending.overflow_signal) {
+                let key = answer_key(previous, &entry.signal);
+                if stores.was_sent(&key)?
+                    && let Some(payload) = events.iter().find_map(|event| match event {
+                        WorkflowEvent::SignalReceived {
+                            signal_name,
+                            payload,
+                        } if *signal_name == entry.signal => Some(payload),
+                        _ => None,
+                    })
+                {
+                    self.rt.send_signal_idempotent(
+                        *new_exec_id,
+                        &entry.signal,
+                        payload.clone(),
+                        Some(&key),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `lg reversibility clear`: trusts the class of `tool` again. The

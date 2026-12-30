@@ -32,11 +32,19 @@ fn is_retry(message: &ChatMessage) -> bool {
 }
 
 /// The end of the history: the index after the answer that ended the last
-/// finished op. The current op starts there.
+/// finished op, or 0 when no op ended. The current op starts there (ADR
+/// `old-tool-results-are-masked`).
 ///
-/// An answer that the answer check rejected ends no op. The engine asks
-/// again in the same op, so the history ends before that op.
-fn history_end(messages: &[ChatMessage]) -> usize {
+/// An op ends with an answer that calls no tool. An answer that the answer
+/// check rejected ends no op. The engine asks again in the same op, so the
+/// history ends before that op.
+///
+/// Each wrapper of the model stack reads the start of the op here. The
+/// Claude adapter keeps its own copy over the wire messages,
+/// `littleguy_models::claude::opening`. The test `window_cap::readers`
+/// fails when the two drift.
+#[must_use]
+pub fn history_end(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
         .enumerate()
@@ -52,8 +60,8 @@ fn history_end(messages: &[ChatMessage]) -> usize {
 }
 
 /// The index of each message of `messages` where a window may start: a user
-/// message of text alone. No call may wait for its result there, so no
-/// result loses its call.
+/// message of text alone that is no note of a rejected answer. No call may
+/// wait for its result there, so no result loses its call.
 pub fn places(messages: &[ChatMessage]) -> Vec<usize> {
     let mut open: HashSet<&str> = HashSet::new();
     let mut found = Vec::new();
@@ -73,8 +81,8 @@ pub fn places(messages: &[ChatMessage]) -> Vec<usize> {
             .content
             .iter()
             .all(|part| matches!(part, ContentPart::Text(_)));
-        if message.role == ChatRole::User && open.is_empty() && !message.content.is_empty() && text
-        {
+        let asks = message.role == ChatRole::User && !is_retry(message);
+        if asks && open.is_empty() && !message.content.is_empty() && text {
             found.push(at);
         }
     }
@@ -106,7 +114,6 @@ fn start(messages: &[ChatMessage], window: usize) -> Option<usize> {
     }
     let starts: Vec<usize> = places(history)
         .into_iter()
-        .filter(|at| !is_retry(&history[*at]))
         .filter_map(|at| talk.binary_search(&at).ok())
         .collect();
     match first_kept(&starts, talk.len(), window) {
@@ -184,3 +191,13 @@ impl AgentModel for Capped {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    test,
+    feature = "claude",
+    feature = "compaction",
+    feature = "masking",
+    feature = "op-plan",
+    feature = "skills"
+))]
+mod readers;

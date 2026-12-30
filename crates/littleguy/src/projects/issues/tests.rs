@@ -85,6 +85,7 @@ fn rig() -> Rig {
             repo: String::from("acme/app"),
             base: None,
             unattended: false,
+            ready_prs: false,
             sprite: false,
         }],
     };

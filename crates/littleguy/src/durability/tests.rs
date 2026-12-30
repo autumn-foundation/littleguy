@@ -870,6 +870,28 @@ pub(super) async fn open_owned(
     .await
 }
 
+/// A wrong `url` and a zerg that is down fail the same way, so the error
+/// names the address that gave no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zerg_that_does_not_answer_the_claim_is_named_with_its_setting() {
+    let (volume, replica) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let table = Arc::new(Table::default());
+    table.1.store(true, Ordering::Release);
+    let error = open_owned(volume.path(), replica.path(), "lg-a", &table)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    for part in [
+        "http://127.0.0.1:1/fleet/ownership",
+        "[durability.ownership] url",
+        "error sending request",
+        "README.md",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
 /// Writes `value` as the one row of the test table of the open runtime at
 /// `path`. The checkpoint stays off, as the daemon keeps it.
 pub(super) fn write_runtime(path: &Path, value: &str) {

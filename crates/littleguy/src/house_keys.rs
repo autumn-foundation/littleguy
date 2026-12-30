@@ -116,7 +116,7 @@ pub struct HouseKeys {
     /// Keeps [`WORKSPACE_KEY`] in the file while this process encrypts
     /// with it.
     #[cfg(feature = "sealed-keys")]
-    in_use: Option<Arc<std::fs::File>>,
+    in_use: Option<Arc<littleguy_stores::held_lock::HeldLock>>,
     env: Env,
 }
 
@@ -324,9 +324,13 @@ fn workspace_codecs(key: &san_mateo::Secret) -> Result<PayloadCodecs> {
     Ok(codecs)
 }
 
-/// The variables of `config` that hold a secret: the hook tokens, the
-/// fleet token, each client secret, and each MCP variable. `lg keys
-/// import` seals them.
+/// The variables of `config` that hold a secret and that the daemon reads
+/// through [`HouseKeys`]: the hook tokens, the fleet token, each client
+/// secret, and each MCP variable. `lg keys import` seals them.
+///
+/// [`littleguy_core::Config::secret_vars`] is the whole list. It also names
+/// the bucket keys of `[durability]` and the bearer of `[telemetry]`. Those
+/// come from the environment only, so a sealed copy would not work.
 #[must_use]
 #[cfg(feature = "sealed-keys")]
 pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
@@ -383,15 +387,15 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
     names
 }
 
-/// The value of each house key that this daemon may hold: the known
-/// names, the names of `config`, each sealed name and the ring itself. A
-/// patch scans for them, so a secret never reaches a public PR (ADR 0042).
+/// The value of each secret that this daemon may hold: the known names,
+/// each name that `config` reads as a secret, each sealed name and the ring
+/// itself. A patch scans for them, so a secret never reaches a public PR (ADR 0042).
 /// A session case holds none either.
 #[must_use]
 #[cfg(any(feature = "patches", feature = "session-cases"))]
 pub fn values(keys: &HouseKeys, config: &littleguy_core::Config) -> Vec<String> {
     let mut names: Vec<String> = KNOWN.iter().map(|name| (*name).to_owned()).collect();
-    names.extend(config_names(config));
+    names.extend(config.secret_vars());
     names.extend(keys.sealed_names().into_iter().map(str::to_owned));
     names.push(String::from(KEY_VAR));
     names.sort();

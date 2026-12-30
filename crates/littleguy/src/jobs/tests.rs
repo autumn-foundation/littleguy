@@ -86,7 +86,7 @@ struct FakeWaker {
 }
 
 impl Waker for FakeWaker {
-    fn book(&self, key: &str, about: &str) -> Option<i64> {
+    fn book(&self, key: &str, _: &JobId, about: &str) -> Option<i64> {
         let mut booked = self.booked.lock().unwrap();
         booked.push((key.to_owned(), about.to_owned()));
         Some(i64::try_from(booked.len()).unwrap())
@@ -126,8 +126,10 @@ fn fixture(running: u32) -> Fixture {
 const fn in_sandbox() -> Places {
     Places {
         sandbox: true,
+        alerts: false,
         #[cfg(feature = "project-sprite")]
         projects: None,
+        waker: None,
     }
 }
 
@@ -160,7 +162,10 @@ async fn ended(jobs: &Jobs, id: &JobId) {
 #[tokio::test]
 async fn a_job_runs_in_the_background_and_ends() {
     let f = fixture(2);
-    let id = f.jobs.start("call-1", job("cargo build"), &[]).unwrap();
+    let id = f
+        .jobs
+        .start("call-1", job("cargo build"), &[], None)
+        .unwrap();
     let running = f.jobs.status(id.as_str()).unwrap();
     assert_eq!(running["state"], "running");
     f.gate.add_permits(1);
@@ -179,7 +184,7 @@ async fn a_job_runs_in_the_background_and_ends() {
 #[tokio::test]
 async fn a_wait_that_ends_first_returns_a_running_job() {
     let f = fixture(2);
-    let id = f.jobs.start("call-1", job("sleep"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("sleep"), &[], None).unwrap();
     let view = f
         .jobs
         .wait(id.as_str(), Duration::from_millis(20))
@@ -191,8 +196,8 @@ async fn a_wait_that_ends_first_returns_a_running_job() {
 #[tokio::test]
 async fn a_retried_call_starts_no_second_job() {
     let f = fixture(2);
-    let first = f.jobs.start("call-1", job("a"), &[]).unwrap();
-    let again = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let first = f.jobs.start("call-1", job("a"), &[], None).unwrap();
+    let again = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     assert_eq!(first, again);
     assert_eq!(f.jobs.list()["jobs"].as_array().unwrap().len(), 1);
 }
@@ -200,8 +205,8 @@ async fn a_retried_call_starts_no_second_job() {
 #[tokio::test]
 async fn the_cap_refuses_a_job_past_it() {
     let f = fixture(1);
-    let first = f.jobs.start("call-1", job("a"), &[]).unwrap();
-    let error = f.jobs.start("call-2", job("b"), &[]).unwrap_err();
+    let first = f.jobs.start("call-1", job("a"), &[], None).unwrap();
+    let error = f.jobs.start("call-2", job("b"), &[], None).unwrap_err();
     assert!(
         error.message().contains(first.as_str()),
         "{}",
@@ -212,13 +217,13 @@ async fn the_cap_refuses_a_job_past_it() {
         .wait(first.as_str(), Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(f.jobs.start("call-2", job("b"), &[]).is_ok());
+    assert!(f.jobs.start("call-2", job("b"), &[], None).is_ok());
 }
 
 #[tokio::test]
 async fn a_cancel_stops_a_running_job() {
     let f = fixture(2);
-    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     assert!(f.jobs.cancel(id.as_str()).unwrap());
     let view = f
         .jobs
@@ -234,7 +239,7 @@ async fn an_unknown_id_is_refused() {
     let f = fixture(2);
     let error = f.jobs.status("nope").unwrap_err();
     assert!(
-        error.message().contains("lg restarts"),
+        error.message().contains("A restart of lg"),
         "{}",
         error.message()
     );
@@ -245,7 +250,7 @@ async fn an_unknown_id_is_refused() {
 #[tokio::test]
 async fn an_unseen_end_books_a_wake_and_a_status_cancels_it() {
     let f = fixture(2);
-    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     f.gate.add_permits(1);
     ended(&f.jobs, &id).await;
     let booked = f.waker.booked.lock().unwrap().clone();
@@ -265,7 +270,7 @@ async fn a_waker_set_by_a_reload_books_the_next_end() {
     // waker. A reload turns plans on while a job runs.
     let f = fixture(2);
     f.jobs.set_waker(None);
-    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     f.jobs
         .set_waker(Some(Arc::clone(&f.waker) as Arc<dyn Waker>));
     f.gate.add_permits(1);
@@ -276,7 +281,7 @@ async fn a_waker_set_by_a_reload_books_the_next_end() {
 #[tokio::test]
 async fn a_booked_wake_cancels_through_the_waker_that_booked_it() {
     let f = fixture(2);
-    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     f.gate.add_permits(1);
     ended(&f.jobs, &id).await;
     // A reload turns plans off after the wake was booked.
@@ -288,7 +293,7 @@ async fn a_booked_wake_cancels_through_the_waker_that_booked_it() {
 #[tokio::test]
 async fn a_wait_that_sees_the_end_books_no_wake() {
     let f = fixture(2);
-    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     let waiting = {
         let jobs = Arc::clone(&f.jobs);
         let id = id.clone();
@@ -330,7 +335,7 @@ async fn the_workspace_is_copied_in_and_a_given_file_wins() {
             executable: false,
         },
     ];
-    let id = f.jobs.start("call-1", start, &workspace).unwrap();
+    let id = f.jobs.start("call-1", start, &workspace, None).unwrap();
     f.gate.add_permits(1);
     let view = f
         .jobs
@@ -349,7 +354,7 @@ async fn a_status_shows_the_tail_of_a_long_stream() {
     let long = format!("{}END", "x".repeat(TAIL_CHARS * 2));
     backend.stdout = Some(long);
     let f = fixture_with(backend, 2);
-    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     f.gate.add_permits(1);
     let view = f
         .jobs
@@ -368,7 +373,7 @@ async fn a_timeout_past_the_limit_is_refused() {
     let f = fixture(2);
     let mut start = job("a");
     start.timeout_secs = Some(f.jobs.timeout_secs() + 1);
-    let error = f.jobs.start("call-1", start, &[]).unwrap_err();
+    let error = f.jobs.start("call-1", start, &[], None).unwrap_err();
     assert!(
         error.message().contains("timeout_secs"),
         "{}",
@@ -376,7 +381,7 @@ async fn a_timeout_past_the_limit_is_refused() {
     );
     let mut zero = job("a");
     zero.timeout_secs = Some(0);
-    assert!(f.jobs.start("call-2", zero, &[]).is_err());
+    assert!(f.jobs.start("call-2", zero, &[], None).is_err());
 }
 
 #[tokio::test]
@@ -384,7 +389,7 @@ async fn an_unknown_runtime_is_refused() {
     let f = fixture(2);
     let mut start = job("a");
     start.runtime = String::from("cobol");
-    let error = f.jobs.start("call-1", start, &[]).unwrap_err();
+    let error = f.jobs.start("call-1", start, &[], None).unwrap_err();
     assert!(error.message().contains("Runtimes"), "{}", error.message());
 }
 
@@ -395,7 +400,10 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
     // Three ended jobs past the bound. Ids sort as text, so `-10` comes
     // before `-2`. The prune must follow the start order instead.
     for n in 0..KEPT_ENDED + 3 {
-        let id = f.jobs.start(&format!("call-{n}"), job("a"), &[]).unwrap();
+        let id = f
+            .jobs
+            .start(&format!("call-{n}"), job("a"), &[], None)
+            .unwrap();
         f.gate.add_permits(1);
         f.jobs
             .wait(id.as_str(), Duration::from_secs(5))
@@ -404,7 +412,7 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
         ids.push(id);
     }
     // The next start prunes.
-    let last = f.jobs.start("call-last", job("a"), &[]).unwrap();
+    let last = f.jobs.start("call-last", job("a"), &[], None).unwrap();
     for gone in &ids[..3] {
         assert!(f.jobs.status(gone.as_str()).is_err(), "{gone} left");
     }
@@ -430,7 +438,7 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
         .wait(last.as_str(), Duration::from_secs(5))
         .await
         .unwrap();
-    let again = f.jobs.start("call-0", job("a"), &[]).unwrap();
+    let again = f.jobs.start("call-0", job("a"), &[], None).unwrap();
     assert_ne!(again, ids[0]);
 }
 
@@ -438,10 +446,16 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
 fn a_wait_ends_before_the_tool_timeout() {
     let timeout = autumn_harvest_agent::harness::DEFAULT_TOOL_TIMEOUT;
     assert!(Duration::from_secs(MAX_WAIT_SECS) < timeout);
-    assert_eq!(wait_for(None), Duration::from_secs(MAX_WAIT_SECS));
-    assert_eq!(wait_for(Some(30)), Duration::from_secs(30));
-    assert_eq!(wait_for(Some(0)), Duration::from_secs(1));
-    assert_eq!(wait_for(Some(u64::MAX)), Duration::from_secs(MAX_WAIT_SECS));
+    assert_eq!(
+        wait_for(None, MAX_WAIT_SECS),
+        Duration::from_secs(MAX_WAIT_SECS)
+    );
+    assert_eq!(wait_for(Some(30), MAX_WAIT_SECS), Duration::from_secs(30));
+    assert_eq!(wait_for(Some(0), MAX_WAIT_SECS), Duration::from_secs(1));
+    assert_eq!(
+        wait_for(Some(u64::MAX), MAX_WAIT_SECS),
+        Duration::from_secs(MAX_WAIT_SECS)
+    );
 }
 
 #[test]
@@ -540,4 +554,26 @@ fn a_status_acknowledges_only_the_end_that_it_shows() {
     );
     assert!(job.seen);
     assert!(acknowledge(&mut job, snapshot.as_ref()).is_none());
+}
+
+// Mark: a long build "should never hold up the agent".
+#[tokio::test]
+async fn with_an_alert_no_tool_tells_the_assistant_to_wait() {
+    let f = fixture(1);
+    let places = Places {
+        alerts: true,
+        ..in_sandbox()
+    };
+    let tools = tools(&f.jobs, &places);
+    assert!(tools[0].description().contains(ALERT));
+    let wait = &tools[2];
+    let schema = wait.input_schema();
+    assert_eq!(
+        schema["properties"]["wait_secs"]["maximum"],
+        ALERTED_WAIT_SECS
+    );
+    let id = f.jobs.start("c1", job("one"), &[], None).unwrap();
+    let view = f.jobs.status(id.as_str()).unwrap();
+    assert_eq!(told(view.clone(), true)["note"], ALERT);
+    assert_ne!(told(view, false)["note"], ALERT);
 }

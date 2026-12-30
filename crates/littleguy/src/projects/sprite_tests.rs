@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "subthreads")]
+use std::time::Duration;
 
 use autumn_harvest_agent::{RunId, Tool, ToolContext, ToolEffect};
 use base64::Engine as _;
@@ -16,14 +18,14 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::super::tests::{Rig, rig_with, sh_git};
 use super::super::zerg::{RunLines, Zerg};
-use super::{CHECKPOINT_HEADS, SYNCED, SpriteCode};
+use super::{CHECKPOINT_HEADS, SpriteCode};
 use crate::ticks::Attended;
 
-const TOKEN: &str = "zmcp.mark.0123456789abcdef";
+pub const TOKEN: &str = "zmcp.mark.0123456789abcdef";
 
 /// What the fake zerg keeps.
 #[derive(Debug, Default)]
-struct State {
+pub struct State {
     /// The work tree of the project Sprite of `app`.
     tree: PathBuf,
     /// The folder of the checkpoints.
@@ -42,19 +44,43 @@ struct State {
     polls: VecDeque<Value>,
     /// How many starts, stops and polls each fail before one passes.
     failing: BTreeMap<String, u32>,
+    /// The side thread whose Sprite this is, or `None` for the shared one. A
+    /// call for another one gets the 404 of zerg.
+    thread: Option<String>,
+    /// Whether zerg removed the Sprite.
+    gone: bool,
     /// Whether `read` and `list` fail as a Sprite that does not answer.
     down: bool,
+    /// A sync notes whether the checkout of the thread with this number is
+    /// held while it runs.
+    #[cfg(feature = "subthreads")]
+    watch: Option<(Arc<crate::subthreads::holds::Holds>, u64)>,
+    /// Whether a job runs its code, and the folder that comes first on its
+    /// `PATH`. Without it, a poll answers from `polls`.
+    #[cfg(feature = "mutants")]
+    pub real: Option<PathBuf>,
+    /// The process and the end of each job that ran its code.
+    #[cfg(feature = "mutants")]
+    pub jobs: BTreeMap<String, (u32, Option<(i32, String)>)>,
+}
+
+#[cfg(all(feature = "mutants", target_os = "linux"))]
+impl State {
+    /// Makes the next `times` calls of the op `op` fail.
+    pub fn fail(&mut self, op: &str, times: u32) {
+        self.failing.insert(op.to_owned(), times);
+    }
 }
 
 /// A fake zerg with the project Sprite of `app`.
 #[derive(Clone)]
-struct Fake {
-    base: String,
-    state: Arc<Mutex<State>>,
+pub struct Fake {
+    pub base: String,
+    pub state: Arc<Mutex<State>>,
 }
 
 impl Fake {
-    async fn start(root: &Path) -> Self {
+    pub async fn start(root: &Path) -> Self {
         let tree = root.join("sprite/project");
         let saved = root.join("sprite/saved");
         std::fs::create_dir_all(&tree).unwrap();
@@ -76,7 +102,7 @@ impl Fake {
         Self { base, state }
     }
 
-    fn tree(&self) -> PathBuf {
+    pub fn tree(&self) -> PathBuf {
         self.state.lock().unwrap().tree.clone()
     }
 
@@ -239,11 +265,20 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     if project != "app" {
         return json_answer(&mut socket, 404, &json!({"error": "no project Sprite"})).await;
     }
+    let query: BTreeMap<&str, &str> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect();
+    let reached = {
+        let state = state.lock().unwrap();
+        !state.gone && state.thread.as_deref() == query.get("thread").copied()
+    };
+    if !reached {
+        return json_answer(&mut socket, 404, &json!({"error": "no project Sprite"})).await;
+    }
     if route == "sync" {
-        let query: BTreeMap<&str, &str> = query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .collect();
+        #[cfg(feature = "subthreads")]
+        look_at_checkout(state, "sync").await;
         let (status, value) = sync(state, query["commit"], query["discard"] == "true", &body);
         return json_answer(&mut socket, status, &value).await;
     }
@@ -252,7 +287,20 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     };
     let name = op["op"].as_str().unwrap_or_default().to_owned();
     state.lock().unwrap().seen.push(name.clone());
+    #[cfg(feature = "subthreads")]
+    if matches!(name.as_str(), "checkpoint" | "restore") {
+        look_at_checkout(state, &name).await;
+    }
     if name == "run" {
+        #[cfg(feature = "subthreads")]
+        {
+            let watch = state.lock().unwrap().watch.clone();
+            if let Some((holds, seat)) = watch {
+                let pinned = holds.runs_own_job("app", seat);
+                let word = format!("run pinned={pinned}");
+                state.lock().unwrap().seen.push(word);
+            }
+        }
         let (status, kind, bytes) = run(state, &op);
         return answer(&mut socket, status, kind, &bytes).await;
     }
@@ -270,6 +318,20 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     }
     let (status, value) = ops(state, &name, &op);
     json_answer(&mut socket, status, &value).await;
+}
+
+/// Notes whether the checkout that a test watches is held during `call`.
+#[cfg(feature = "subthreads")]
+async fn look_at_checkout(state: &Arc<Mutex<State>>, call: &str) {
+    let watch = state.lock().unwrap().watch.clone();
+    if let Some((holds, seat)) = watch {
+        let turn = holds.checkout("app", seat);
+        let held = tokio::time::timeout(Duration::from_millis(20), turn)
+            .await
+            .is_err();
+        let word = format!("{call} held={held}");
+        state.lock().unwrap().seen.push(word);
+    }
 }
 
 fn sync(state: &Arc<Mutex<State>>, commit: &str, discard: bool, bundle: &[u8]) -> (u16, Value) {
@@ -370,6 +432,12 @@ fn run(state: &Arc<Mutex<State>>, op: &Value) -> (u16, &'static str, Vec<u8>) {
 
 /// The job ops: a start keeps its key, and each poll takes the next answer.
 fn job(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
+    #[cfg(feature = "mutants")]
+    let real = state.lock().unwrap().real.clone();
+    #[cfg(feature = "mutants")]
+    if let Some(bin) = real {
+        return real_job(state, &bin, name, op);
+    }
     let mut state = state.lock().unwrap();
     if let Some(left) = state.failing.get_mut(name).filter(|left| **left > 0) {
         *left -= 1;
@@ -396,6 +464,67 @@ fn job(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
         200,
         next.unwrap_or_else(|| seen_job(&Value::Null, &Value::Null, "so far\n")),
     )
+}
+
+/// The job ops on real code, with `bin` first on its `PATH`.
+#[cfg(feature = "mutants")]
+fn real_job(state: &Arc<Mutex<State>>, bin: &Path, name: &str, op: &Value) -> (u16, Value) {
+    let key = op["key"].as_str().unwrap_or_default().to_owned();
+    let mut held = state.lock().unwrap();
+    if name == "start" {
+        held.keys.push(key.clone());
+        if held.jobs.contains_key(&key) {
+            return (200, json!({"state": "running", "log": "ab"}));
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let code = held
+            .tree
+            .parent()
+            .unwrap()
+            .join(format!("job{}", held.jobs.len()));
+        std::fs::write(&code, op["code"].as_str().unwrap()).unwrap();
+        let child = std::process::Command::new("bash")
+            .arg(code)
+            .current_dir(&held.tree)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        held.jobs.insert(key.clone(), (child.id(), None));
+        drop(held);
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            let output = child.wait_with_output().unwrap();
+            let log = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let end = (output.status.code().unwrap_or(143), log);
+            if let Some(job) = state.lock().unwrap().jobs.get_mut(&key) {
+                job.1 = Some(end);
+            }
+        });
+        return (200, json!({"state": "running", "log": "ab"}));
+    }
+    let Some((pid, end)) = held.jobs.get(&key).cloned() else {
+        return (400, json!({"error": "no run of this project has that key"}));
+    };
+    drop(held);
+    if name == "stop" {
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .unwrap();
+        return (200, json!({"stopping": true}));
+    }
+    let seen = end.map_or_else(
+        || seen_job(&Value::Null, &Value::Null, ""),
+        |(exit, log)| seen_job(&json!(exit), &json!("exited"), &log),
+    );
+    (200, seen)
 }
 
 /// The answer of a poll. A null `why` is a job that runs.
@@ -596,7 +725,7 @@ async fn a_sync_moves_the_project_sprite_and_keeps_only_the_git_folder_here() {
     assert!(!rig.checkout().exists());
     let head = sh_git(&rig.remote, &["rev-parse", "refs/heads/main"]);
     let mirror = rig.dir.join(".git/app");
-    assert_eq!(sh_git(&mirror, &["rev-parse", SYNCED]), head);
+    assert_eq!(sh_git(&mirror, &["rev-parse", "refs/lg/box"]), head);
     assert!(fake.seen().contains(&String::from("sync discard=false")));
 }
 
@@ -1186,7 +1315,7 @@ async fn a_restore_of_a_checkpoint_with_no_kept_head_moves_head_to_its_base() {
         .await;
     // An older lg kept the synced commit only.
     let mirror = rig.dir.join(".git/app");
-    let head_ref = format!("{CHECKPOINT_HEADS}v1");
+    let head_ref = format!("refs/lg/{CHECKPOINT_HEADS}v1");
     sh_git(&mirror, &["update-ref", "-d", &head_ref]);
     upstream(&rig, "src/lib.rs", "fn upstream() {}\n");
     rig.ok("project_sync", json!({"project": "app"})).await;
@@ -1196,7 +1325,7 @@ async fn a_restore_of_a_checkpoint_with_no_kept_head_moves_head_to_its_base() {
     )
     .await;
     assert_eq!(sh_git(&mirror, &["rev-parse", "HEAD"]), old);
-    assert_eq!(sh_git(&mirror, &["rev-parse", SYNCED]), old);
+    assert_eq!(sh_git(&mirror, &["rev-parse", "refs/lg/box"]), old);
 }
 
 #[tokio::test]
@@ -1300,11 +1429,241 @@ async fn an_unwatched_write_needs_the_switch_of_its_project() {
         .unwrap();
 }
 
+#[cfg(feature = "subthreads")]
+mod own_sprite {
+    use autumn_harvest_agent::AgentError;
+    use littleguy_core::SubthreadId;
+    use littleguy_core::subthread::MAIN_SEAT;
+
+    use super::super::super::{Projects, threads};
+    use super::*;
+    use crate::subthreads::holds::Holds;
+
+    /// The project tools of one conversation, and the Sprite that it reaches.
+    pub(super) struct Chat {
+        pub(super) projects: Arc<Projects>,
+        pub(super) fake: Fake,
+    }
+
+    impl Chat {
+        async fn at(rig: &Rig, holds: &Arc<Holds>, seat: u64) -> Self {
+            let root = tempfile::tempdir().unwrap().keep();
+            let fake = Fake::start(&root).await;
+            let own = (seat != MAIN_SEAT).then(|| String::from("app"));
+            fake.state.lock().unwrap().thread = own.as_ref().map(|_| seat.to_string());
+            let projects = rig
+                .projects
+                .as_ref()
+                .clone()
+                .with_zerg(Zerg::at(&fake.base, String::from(TOKEN)).unwrap())
+                .with_seat(seat, Arc::clone(holds))
+                .with_own_sprite(own);
+            Self {
+                projects: Arc::new(projects),
+                fake,
+            }
+        }
+
+        pub(super) async fn call(&self, name: &str, mut input: Value) -> Result<Value, AgentError> {
+            input["project"] = json!("app");
+            let tools = super::super::super::tools(&self.projects);
+            let tool = tools.iter().find(|tool| tool.name() == name).unwrap();
+            tool.execute(input, &ctx_of("r", "c")).await
+        }
+
+        pub(super) async fn ok(&self, name: &str, input: Value) -> Value {
+            self.call(name, input)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        }
+
+        async fn write(&self, path: &str) {
+            let edits = json!({"edits": [{"path": path, "create": "pub fn n() {}\n"}]});
+            self.ok("project_edit", edits).await;
+        }
+    }
+
+    pub(super) async fn chats() -> (Rig, Arc<Holds>, Chat, Chat, Chat) {
+        let (rig, _) = sprite_rig(false).await;
+        let holds = Arc::new(Holds::default());
+        let main = Chat::at(&rig, &holds, MAIN_SEAT).await;
+        let third = Chat::at(&rig, &holds, 3).await;
+        let fourth = Chat::at(&rig, &holds, 4).await;
+        (rig, holds, main, third, fourth)
+    }
+
+    fn mark(rig: &Rig, name: &str) -> String {
+        sh_git(
+            &rig.dir.join(".git/app"),
+            &["for-each-ref", "--format=%(objectname)", name],
+        )
+    }
+
+    #[tokio::test]
+    async fn threads_with_their_own_sprites_code_in_one_project_at_once() {
+        let (rig, _holds, main, third, fourth) = chats().await;
+        let first = sh_git(&rig.remote, &["rev-parse", "refs/heads/main"]);
+        for chat in [&main, &third] {
+            chat.ok("project_sync", json!({})).await;
+        }
+        // A later sync of one thread moves no base of another one.
+        let second = upstream(&rig, "src/lib.rs", "fn upstream() {}\n");
+        fourth.ok("project_sync", json!({})).await;
+        assert_eq!(mark(&rig, "refs/lg/box"), first);
+        assert_eq!(mark(&rig, "refs/lg/seat/3/box"), first);
+        assert_eq!(mark(&rig, "refs/lg/seat/4/box"), second);
+        // No turn ends here, and each conversation writes its own Sprite.
+        main.write("main.rs").await;
+        third.write("third.rs").await;
+        fourth.write("fourth.rs").await;
+        assert!(third.fake.tree().join("third.rs").exists());
+        assert!(!third.fake.tree().join("main.rs").exists());
+        assert!(!main.fake.tree().join("third.rs").exists());
+        for (chat, topic, own) in [
+            (&third, "three", "third.rs"),
+            (&fourth, "four", "fourth.rs"),
+        ] {
+            let status = chat.ok("project_status", json!({})).await;
+            assert_eq!(status["changed"], json!([format!("A\t{own}")]));
+            let push = json!({"topic": topic, "message": "Add a file"});
+            chat.ok("propose_branch", push).await;
+            let branch = format!("lg/mark/{topic}");
+            assert!(branch_files(&rig, &branch).contains(own));
+        }
+        assert!(!branch_files(&rig, "lg/mark/four").contains("third.rs"));
+        // The push of a thread is on record for its CI.
+        let pushed = threads::pushed_last(
+            &rig.dir,
+            &rig.projects.config,
+            "mark",
+            "acme/app",
+            "lg/mark/three",
+        );
+        let pushed = pushed.await.unwrap();
+        assert_eq!((pushed.thread.get(), pushed.topic.as_str()), (3, "three"));
+        for (repo, branch) in [
+            ("acme/app", "lg/mark/none"),
+            ("acme/app", "lg/other/three"),
+            ("acme/other", "lg/mark/three"),
+            ("acme/app", "main"),
+        ] {
+            let config = &rig.projects.config;
+            assert_eq!(
+                threads::pushed_last(&rig.dir, config, "mark", repo, branch).await,
+                None
+            );
+        }
+    }
+
+    /// The runner of the mutant gate knows only the shared Sprite.
+    #[cfg(feature = "mutants")]
+    #[tokio::test]
+    async fn the_mutant_gate_measures_no_branch_of_a_thread_with_its_own_sprite() {
+        use crate::projects::gate::Gate;
+
+        let (rig, _holds, main, third, _fourth) = chats().await;
+        let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        for (chat, topic) in [(main, "one"), (third, "three")] {
+            let gate = Gate {
+                stores: Arc::clone(&stores),
+                wake: Arc::default(),
+            };
+            let chat = Chat {
+                projects: Arc::new(Projects::clone(&chat.projects).with_gate(gate)),
+                fake: chat.fake,
+            };
+            chat.ok("project_sync", json!({})).await;
+            chat.write("tests/new.rs").await;
+            let push = json!({"topic": topic, "message": "Add a test"});
+            let pushed = chat.ok("propose_branch", push).await;
+            let state = if topic == "one" { "measuring" } else { "off" };
+            assert_eq!(pushed["mutant_gate"]["state"], state, "{pushed}");
+            let pr = json!({"topic": topic, "title": "A test", "body": "Adds a test."});
+            chat.ok("open_pr", pr).await;
+        }
+        let runs = stores.mutant_runs(None, 10).unwrap();
+        let branches: Vec<_> = runs.iter().map(|run| run.branch.as_str()).collect();
+        assert_eq!(branches, ["lg/mark/one"]);
+        let calls = rig.api.calls.lock().unwrap().clone();
+        let body: Value = serde_json::from_slice(&calls.last().unwrap().body).unwrap();
+        let text = body["body"].as_str().unwrap();
+        assert!(text.contains("a project Sprite of its own"), "{text}");
+    }
+
+    /// A drop from the main chat removes the git folder that the threads
+    /// share. It takes the checkout of each thread first.
+    #[tokio::test]
+    async fn a_thread_holds_its_checkout_while_a_call_moves_its_marks() {
+        let (_rig, holds, _main, third, _fourth) = chats().await;
+        third.fake.state.lock().unwrap().watch = Some((Arc::clone(&holds), 3));
+        third.ok("project_sync", json!({})).await;
+        let made = third.ok("project_checkpoint", json!({})).await;
+        let back = json!({"checkpoint": made["checkpoint"]});
+        third.ok("project_restore", back).await;
+        let seen = third.fake.seen();
+        for call in ["sync", "checkpoint", "restore"] {
+            assert!(seen.contains(&format!("{call} held=true")), "{seen:?}");
+        }
+        // The lock goes back with the answer.
+        let turn = holds.checkout("app", 3);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_on_the_sprite_of_a_thread_pins_its_checkout() {
+        let (_rig, holds, _main, third, _fourth) = chats().await;
+        third.ok("project_sync", json!({})).await;
+        third.fake.state.lock().unwrap().watch = Some((Arc::clone(&holds), 3));
+        let code = SpriteCode::new(None, Arc::clone(&third.projects));
+        let input = json!({"project": "app", "runtime": "bash", "code": "true"});
+        code.execute(input, &ctx_of("r", "c")).await.unwrap();
+        let seen = third.fake.seen();
+        assert!(seen.contains(&String::from("run pinned=true")), "{seen:?}");
+        assert!(!holds.runs_own_job("app", 3), "the pin ends with the run");
+    }
+
+    #[tokio::test]
+    async fn an_ended_thread_leaves_nothing_once_its_sprite_is_gone() {
+        let (rig, holds, _main, third, _fourth) = chats().await;
+        third.ok("project_sync", json!({})).await;
+        third.write("third.rs").await;
+        let mut config = rig.projects.config.clone();
+        config.git_url = format!("{}/git", third.fake.base);
+        let id = SubthreadId::new(3).unwrap();
+        let tidy = || threads::tidy(&rig.dir, id, &holds, Some((&config, TOKEN)));
+        let folder = rig.dir.join(".sprite/app_3");
+        tidy().await;
+        assert!(folder.is_dir(), "the Sprite holds a change");
+        // lg does not know the commit of a checkpoint that it did not make.
+        let made = third.ok("project_checkpoint", json!({})).await["checkpoint"].clone();
+        for refs in ["checkpoints", "checkpoint-heads"] {
+            let made = format!("refs/lg/seat/3/{refs}/{}", made.as_str().unwrap());
+            sh_git(&rig.dir.join(".git/app"), &["update-ref", "-d", &made]);
+        }
+        let back = json!({"checkpoint": made});
+        third.ok("project_restore", back).await;
+        assert_eq!(mark(&rig, "refs/lg/seat/3/box"), "");
+        tidy().await;
+        assert!(folder.is_dir(), "the Sprite holds files of an unknown base");
+        third.fake.state.lock().unwrap().gone = true;
+        tidy().await;
+        assert!(!folder.exists());
+        assert!(!rig.dir.join(".git/app/worktrees/3").exists());
+        assert_eq!(mark(&rig, "refs/lg/seat/3/"), "");
+    }
+}
+
 #[cfg(feature = "jobs")]
 mod jobs {
     use std::time::Duration;
 
-    use super::super::super::sprite_jobs::{Pace, start_at};
+    use super::super::super::sprite_jobs::{
+        Background, Pace, run_code_at, runs_cargo, start_at, takes,
+    };
     use super::*;
     use crate::jobs::{JobId, Jobs, Places, StartJob};
 
@@ -1330,7 +1689,7 @@ mod jobs {
 
     async fn begin(rig: &Rig, jobs: &Arc<Jobs>, call: &str) -> JobId {
         let job = cargo_test(&json!({}));
-        start_at(jobs, &rig.projects, job, &ctx_of("r1", call), PACE)
+        start_at(jobs, &rig.projects, job, &ctx_of("r1", call), (PACE, None))
             .await
             .unwrap()
     }
@@ -1377,7 +1736,7 @@ mod jobs {
         let projects = Arc::new(projects.with_seat(3, Arc::clone(&holds)));
         let jobs = registry();
         let job = cargo_test(&json!({}));
-        let id = start_at(&jobs, &projects, job, &ctx_of("r1", "c1"), PACE)
+        let id = start_at(&jobs, &projects, job, &ctx_of("r1", "c1"), (PACE, None))
             .await
             .unwrap();
         // The turn that started it ends.
@@ -1387,6 +1746,62 @@ mod jobs {
             VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
         end(&jobs, &id).await;
         holds.take("app", 0).unwrap();
+        // A thread with a Sprite of its own keeps nobody out.
+        let own = rig.projects.as_ref().clone();
+        let own = own
+            .with_seat(4, Arc::clone(&holds))
+            .with_own_sprite(Some(String::from("app")));
+        fake.state.lock().unwrap().thread = Some(String::from("4"));
+        let job = cargo_test(&json!({}));
+        let ctx = ctx_of("r2", "c2");
+        let id = start_at(&jobs, &Arc::new(own), job, &ctx, (PACE, None))
+            .await
+            .unwrap();
+        holds.take("app", 0).unwrap();
+        end(&jobs, &id).await;
+    }
+
+    /// The job can write a change after the drop looks, and a change with no
+    /// checkout never reaches a branch.
+    #[cfg(feature = "subthreads")]
+    #[tokio::test]
+    async fn no_cleanup_takes_the_checkout_of_a_thread_whose_job_runs() {
+        use super::own_sprite::chats;
+        use crate::projects::threads;
+
+        let (rig, holds, main, third, _fourth) = chats().await;
+        for chat in [&main, &third] {
+            chat.ok("project_sync", json!({})).await;
+        }
+        let jobs = registry();
+        let job = cargo_test(&json!({}));
+        let ctx = ctx_of("r1", "c1");
+        let id = start_at(&jobs, &third.projects, job, &ctx, (PACE, None))
+            .await
+            .unwrap();
+        holds.release(3);
+        let folder = rig.dir.join(".sprite/app_3");
+        let mut config = rig.projects.config.clone();
+        config.git_url = format!("{}/git", third.fake.base);
+        let three = littleguy_core::SubthreadId::new(3).unwrap();
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(folder.is_dir(), "an archive takes no checkout of a job");
+        let refused = main.call("project_drop", json!({})).await.unwrap_err();
+        assert!(refused.to_string().contains("a job of"), "{refused}");
+        assert!(folder.is_dir());
+        third.fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
+        end(&jobs, &id).await;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(!folder.exists(), "the job is over and wrote nothing");
+        // A Sprite that is gone has nothing to lose, also with a job on record.
+        third.ok("project_sync", json!({})).await;
+        let _job = holds.own_job("app", 3);
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(folder.is_dir());
+        third.fake.state.lock().unwrap().gone = true;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        assert!(!folder.exists());
     }
 
     #[tokio::test]
@@ -1414,9 +1829,15 @@ mod jobs {
         fake.state.lock().unwrap().failing = BTreeMap::from([(String::from("start"), 9)]);
         let jobs = registry();
         let ctx = ctx_of("r1", "c1");
-        let error = start_at(&jobs, &rig.projects, cargo_test(&json!({})), &ctx, PACE)
-            .await
-            .unwrap_err();
+        let error = start_at(
+            &jobs,
+            &rig.projects,
+            cargo_test(&json!({})),
+            &ctx,
+            (PACE, None),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("input/output error"), "{error}");
         for _ in 0..200 {
             if jobs.list()["jobs"] == json!([]) {
@@ -1473,7 +1894,7 @@ mod jobs {
             (json!({"timeout_secs": 0}), "14400"),
         ] {
             let ctx = ctx_of("r1", "c1");
-            let error = start_at(&jobs, &rig.projects, cargo_test(&bad), &ctx, PACE)
+            let error = start_at(&jobs, &rig.projects, cargo_test(&bad), &ctx, (PACE, None))
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains(why), "{error}");
@@ -1483,7 +1904,7 @@ mod jobs {
         let attended = Arc::new(Attended::default());
         let projects = Arc::new(rig.projects.as_ref().clone().with_attended(attended));
         let ctx = ctx_of("tick", "c");
-        let error = start_at(&jobs, &projects, cargo_test(&json!({})), &ctx, PACE)
+        let error = start_at(&jobs, &projects, cargo_test(&json!({})), &ctx, (PACE, None))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("unattended = true"), "{error}");
@@ -1495,7 +1916,9 @@ mod jobs {
         let jobs = registry();
         let places = Places {
             sandbox: false,
+            alerts: false,
             projects: Some(Arc::clone(&rig.projects)),
+            waker: None,
         };
         let tools = crate::jobs::tools(&jobs, &places);
         let start = &tools[0];
@@ -1527,6 +1950,289 @@ mod jobs {
         let error = code.execute(input, &ctx_of("r1", "c1")).await.unwrap_err();
         assert!(error.to_string().contains("start_job"), "{error}");
         assert!(code.description().contains("start_job"));
+    }
+
+    fn background(jobs: &Arc<Jobs>, alerts: bool) -> Background {
+        Background {
+            jobs: Arc::clone(jobs),
+            alerts,
+            waker: None,
+        }
+    }
+
+    #[test]
+    fn a_cargo_build_is_a_job_and_a_quick_command_is_not() {
+        for slow in [
+            "cargo test",
+            "cd crates/a && cargo clippy --all-targets -- -D warnings",
+            "RUST_LOG=x timeout 600 cargo +nightly --locked nextest run",
+            "set -e\nif ! cargo build; then exit 1; fi",
+            "out=$(cargo check 2>&1)",
+            "cargo fmt --check && cargo xtask ci",
+            "~/.cargo/bin/cargo --config a=b bench | tail -5",
+            "cargo \\\n  test",
+            "RUSTFLAGS=\"-D warnings\" cargo clippy",
+            "RUSTFLAGS='-C opt-level=0 -D warnings' A=\"b\" cargo test",
+            "CARGO_TARGET_DIR=\"$PWD\"/target cargo test",
+            "A=\"a \\\" b\" B='c\\' cargo test",
+        ] {
+            assert!(runs_cargo(slow), "{slow}");
+        }
+        for quick in [
+            "ls",
+            "cargo fmt --all",
+            "cargo --version",
+            "cargo tree -i serde | head",
+            "# cargo test",
+            "grep -rn 'cargo test' docs",
+            "cat Cargo.toml",
+            "echo cargo test",
+            "RUSTFLAGS=\"-D warnings\" cargo tree",
+            "MSG=\"run cargo test\" ./notify",
+        ] {
+            assert!(!runs_cargo(quick), "{quick}");
+        }
+        let call = |runtime: &str, code: &str, secs: Option<u64>| {
+            takes(
+                &json!({"runtime": runtime, "code": code, "timeout_secs": secs}),
+                280,
+            )
+        };
+        assert!(call("sh", "cargo test", Some(60)));
+        assert!(!call("python3", "cargo test", None));
+        assert!(!call("bash", "npm test", Some(280)));
+        assert!(call("bash", "npm test", Some(281)));
+    }
+
+    #[tokio::test]
+    async fn a_cargo_run_that_ends_soon_answers_with_its_end() {
+        let (rig, fake) = sprite_rig(false).await;
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(101), &json!("exited"), "1 failed\n")]);
+        let input = json!({"project": "app", "runtime": "bash", "code": "cargo test"});
+        let jobs = background(&registry(), true);
+        let times = (PACE, Duration::from_secs(20));
+        let ended = run_code_at(&jobs, &rig.projects, &input, &ctx_of("r1", "c1"), times)
+            .await
+            .unwrap();
+        assert_eq!(ended["exit_code"], 101);
+        assert_eq!(ended["stdout"], "1 failed\n");
+        assert_eq!(ended["log"], "/home/sprite/.lg-runs/ab.log");
+    }
+
+    #[tokio::test]
+    async fn a_long_cargo_run_leaves_the_turn_and_goes_on() {
+        let (rig, fake) = sprite_rig(false).await;
+        let jobs = registry();
+        let input = json!({"project": "app", "runtime": "bash", "code": "cargo test"});
+        for (alerts, next) in [(true, crate::jobs::ALERT), (false, "Call job_wait")] {
+            let answer = run_code_at(
+                &background(&jobs, alerts),
+                &rig.projects,
+                &input,
+                &ctx_of("r1", "c1"),
+                (PACE, Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer["state"], "running");
+            assert_eq!(answer["output_so_far"], "so far\n");
+            let note = answer["note"].as_str().unwrap();
+            assert!(note.starts_with(next), "{note}");
+        }
+        // The second call was a retry of the first.
+        assert_eq!(fake.state.lock().unwrap().keys.len(), 1);
+        // A field of the sandbox is refused as in each other run.
+        let bad = json!({"project": "app", "runtime": "bash", "code": "cargo test", "args": ["x"]});
+        let times = (PACE, Duration::ZERO);
+        let background = background(&jobs, true);
+        let error = run_code_at(&background, &rig.projects, &bad, &ctx_of("r1", "c2"), times)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`args`"), "{error}");
+        // Regression: a job dropped the wall clock of the engine limits, and
+        // ran for the default hour. One above the bound shows that it counts.
+        let long = json!({"project": "app", "runtime": "bash", "code": "cargo test",
+                          "limits": {"wall_clock_ms": 14_400_001}});
+        let error = run_code_at(
+            &background,
+            &rig.projects,
+            &long,
+            &ctx_of("r1", "c3"),
+            times,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("`timeout_secs`"), "{error}");
+        assert_eq!(
+            super::super::asked_secs(&json!({"limits": {"wall_clock_ms": 29_001}})),
+            Some(30)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_code_sends_only_long_code_to_a_job() {
+        let (rig, fake) = sprite_rig(false).await;
+        rig.ok("project_sync", json!({"project": "app"})).await;
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
+        let code = SpriteCode::new(None, Arc::clone(&rig.projects))
+            .with_jobs(Some(background(&registry(), true)));
+        assert_eq!(
+            code.input_schema()["properties"]["timeout_secs"]["maximum"],
+            14_400
+        );
+        assert!(code.description().contains("background job"));
+        let run = |call: &'static str, code_text: &str, secs: u64| {
+            let input = json!({"project": "app", "runtime": "bash", "code": code_text,
+                               "timeout_secs": secs});
+            let code = &code;
+            async move { code.execute(input, &ctx_of("r1", call)).await.unwrap() }
+        };
+        assert!(run("c1", "cargo build", 60).await["job"].is_string());
+        assert!(run("c2", "true", 1_800).await["job"].is_string());
+        assert!(run("c3", "true", 60).await["job"].is_null());
+    }
+
+    // Regression: an upgrade of `lg` during a build lost the job, and the
+    // assistant never heard of its end.
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn a_restart_goes_on_with_a_job_and_wakes_at_its_end() {
+        use super::super::super::sprite_jobs::{Starter, resume_at};
+
+        let (rig, fake) = sprite_rig(false).await;
+        let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        let registry = || {
+            let waker = crate::jobs::StoredWaker {
+                stores: Arc::clone(&stores),
+                links: crate::plans::WakeLinks::default(),
+            };
+            let jobs = Jobs::new(None, 1, Some(Arc::new(waker)), false);
+            jobs.keep_in(Arc::clone(&stores));
+            Arc::new(jobs)
+        };
+        // Each daemon has holds of its own.
+        #[cfg(feature = "subthreads")]
+        let seated = |seat| {
+            let holds = Arc::new(crate::subthreads::holds::Holds::default());
+            let projects = rig.projects.as_ref().clone();
+            let projects = Arc::new(projects.with_seat(seat, Arc::clone(&holds)));
+            (holds, projects)
+        };
+        #[cfg(feature = "subthreads")]
+        let ((_, starter), (holds, projects)) = (seated(3), seated(0));
+        #[cfg(not(feature = "subthreads"))]
+        let (starter, projects) = (Arc::clone(&rig.projects), Arc::clone(&rig.projects));
+        // The first daemon stops with its runtime while the job runs.
+        let (first, ctx) = (registry(), ctx_of("r1", "c1"));
+        let job = cargo_test(&json!({}));
+        let never = Pace {
+            first: Duration::from_secs(600),
+            ..PACE
+        };
+        let id = start_at(&first, &starter, job, &ctx, (never, None))
+            .await
+            .unwrap();
+        assert_eq!(stores.kept_jobs().unwrap().len(), 1);
+
+        let next = registry();
+        resume_at(&next, &projects, |_| Starter::default(), PACE);
+        // A reload follows no job twice.
+        resume_at(&next, &projects, |_| Starter::default(), PACE);
+        assert_eq!(next.list()["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(next.status(id.as_str()).unwrap()["state"], "running");
+        // It still holds the project for the thread that started it.
+        #[cfg(feature = "subthreads")]
+        assert_eq!(holds.take("app", 0), Err(3));
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "ok\n")]);
+        let mut wakes = Vec::new();
+        for _ in 0..500 {
+            wakes = stores.pending_wakes().unwrap();
+            if !wakes.is_empty() && stores.kept_jobs().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stores.kept_jobs().unwrap(), Vec::new(), "the job ended");
+        let about = &wakes[0].about;
+        assert!(about.contains(id.as_str()), "{about}");
+        assert!(about.contains("in app"), "{about}");
+        assert!(about.contains("exited 0"), "{about}");
+        assert!(about.contains(".lg-runs/ab.log"), "{about}");
+        #[cfg(feature = "subthreads")]
+        assert!(about.contains("side thread #3"), "{about}");
+    }
+
+    /// The bell of a side thread, which records each end.
+    #[cfg(all(feature = "followups", feature = "subthreads"))]
+    #[derive(Debug, Default)]
+    struct ThreadBell(Mutex<Vec<String>>);
+
+    #[cfg(all(feature = "followups", feature = "subthreads"))]
+    impl crate::jobs::Waker for ThreadBell {
+        fn book(&self, _: &str, job: &crate::jobs::JobId, _: &str) -> Option<i64> {
+            self.0.lock().unwrap().push(job.to_string());
+            Some(1)
+        }
+
+        fn cancel(&self, _: i64) {}
+    }
+
+    // ADR `a-thread-with-its-own-sprite`: after a restart, the job of such a
+    // thread goes on at its own Sprite, and its end wakes the thread alone.
+    #[cfg(all(feature = "followups", feature = "subthreads"))]
+    #[tokio::test]
+    async fn a_restart_follows_a_job_at_the_sprite_of_its_thread() {
+        use super::super::super::sprite_jobs::{Starter, resume_at};
+
+        let (rig, fake) = sprite_rig(false).await;
+        fake.state.lock().unwrap().thread = Some(String::from("3"));
+        let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        let kept = littleguy_stores::kept_jobs::KeptJob {
+            id: littleguy_stores::kept_jobs::JobId::new("a-1"),
+            call: littleguy_stores::kept_jobs::CallKey::new("c1"),
+            run: littleguy_stores::kept_jobs::RunKey::new("r1"),
+            project: String::from("app"),
+            runtime: String::from("bash"),
+            seat: 3,
+            started_ms: 5,
+        };
+        stores.keep_job(&kept).unwrap();
+        fake.state.lock().unwrap().keys.push(String::from("r1"));
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "ok\n")]);
+        let waker = crate::jobs::StoredWaker {
+            stores: Arc::clone(&stores),
+            links: crate::plans::WakeLinks::default(),
+        };
+        let jobs = Arc::new(Jobs::new(None, 1, Some(Arc::new(waker)), false));
+        jobs.keep_in(Arc::clone(&stores));
+        let holds = Arc::new(crate::subthreads::holds::Holds::default());
+        let projects = rig.projects.as_ref().clone();
+        let projects = Arc::new(projects.with_seat(0, Arc::clone(&holds)));
+        let bell = Arc::new(ThreadBell::default());
+        let starter = |seat| {
+            assert_eq!(seat, 3);
+            Starter {
+                own: Some(String::from("app")),
+                waker: Some(Arc::clone(&bell) as Arc<dyn crate::jobs::Waker>),
+            }
+        };
+        resume_at(&jobs, &projects, starter, PACE);
+        holds.take("app", 0).unwrap();
+        for _ in 0..500 {
+            if stores.kept_jobs().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stores.kept_jobs().unwrap(), Vec::new(), "the job ended");
+        assert_eq!(*bell.0.lock().unwrap(), ["a-1"]);
+        assert_eq!(stores.pending_wakes().unwrap(), Vec::new());
+        let end = jobs.status("a-1").unwrap();
+        assert_eq!(end["exit_code"], 0, "{end}");
     }
 }
 

@@ -220,12 +220,13 @@ fn a_damaged_book_starts_new() {
 async fn a_read_that_hangs_ends_alone_and_the_others_build() {
     tls();
     let dir = tempfile::tempdir().unwrap();
+    // The read of `b` is real, and a busy runner can need seconds for it.
     let limits = Limits {
-        read: Duration::from_secs(2),
+        read: Duration::from_secs(8),
         reader: |path| {
             let facts = (Limits::default().reader)(path);
             if path.file_name().is_some_and(|name| name == "a.backup") {
-                std::thread::sleep(Duration::from_secs(4));
+                std::thread::sleep(Duration::from_secs(12));
             }
             facts
         },
@@ -257,6 +258,7 @@ async fn a_read_that_hangs_ends_alone_and_the_others_build() {
     assert_eq!((status.done, &status.reading), (2, &None));
     let error = status.agents[&key("a")].error.as_deref().unwrap();
     assert!(error.contains("took more than"), "{error}");
+    assert_eq!(status.agents[&key("b")].error, None);
     assert_eq!(all(&brain, &["b"]).await, ["jazz is good"]);
     // The process ends now, so no build may start.
     assert!(!brain.start(request));

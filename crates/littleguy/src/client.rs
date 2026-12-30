@@ -361,7 +361,7 @@ pub fn render(response: &Response) -> (String, bool) {
         } => (
             format!(
                 "request #{approval} waits for an account. {}",
-                connect_steps(*approval, need)
+                connect_steps(*approval, need, SHOWS_THE_ANSWER)
             ),
             true,
         ),
@@ -371,7 +371,7 @@ pub fn render(response: &Response) -> (String, bool) {
         } => (
             format!(
                 "the assistant waits for an account on request #{approval}. {}",
-                connect_steps(*approval, need)
+                connect_steps(*approval, need, SHOWS_THE_ANSWER)
             ),
             false,
         ),
@@ -688,7 +688,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
         Response::MutantRuns { runs, fired } => (render_mutant_runs(runs, *fired), true),
         Response::MutantBranchOpened { id, url } => {
-            (format!("mutant run {id} opened the draft PR {url}"), true)
+            (format!("mutant run {id} opened the PR {url}"), true)
         }
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
@@ -2114,13 +2114,18 @@ fn render_overlay_line(entry: &OverlayEntry) -> String {
 /// What the owner does about request `approval`, which waits for a
 /// connect. It never names `lg approve`: an approval with no connection
 /// only makes the call ask again, and a call asks a few times at most.
-fn connect_steps(approval: i64, need: &ConnectNeed) -> String {
+/// `shows` names the command that shows the answer.
+fn connect_steps(approval: i64, need: &ConnectNeed, shows: &str) -> String {
     format!(
-        "Run `{}`, and the call goes on by itself. `lg history` then shows the answer. \
+        "Run `{}`, and the call goes on by itself. {shows} then shows the answer. \
          To go on without the account, run `lg deny {approval}`",
         need.command()
     )
 }
+
+/// What shows the answer to a chat whose client does not know the
+/// conversation: `lg history` reads the main chat only.
+const SHOWS_THE_ANSWER: &str = "`lg history` (or `lg threads show <number>` for a side thread)";
 
 /// Each call that waits, with what it does. A call that waits for a
 /// connect says how to connect.
@@ -2166,6 +2171,10 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
             let asker = e.subthread.as_ref().map_or_else(String::new, |thread| {
                 format!("\nAsked in side thread {}: {}", thread.id, thread.name)
             });
+            let shows = e.subthread.as_ref().map_or_else(
+                || String::from("`lg history`"),
+                |thread| format!("`lg threads show {}`", thread.id.get()),
+            );
             let text = e.connect.as_ref().map_or_else(
                 || format!("#{} {}\n{}", e.id, e.tool, e.text),
                 |need| {
@@ -2174,7 +2183,7 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
                         e.id,
                         e.tool,
                         e.text,
-                        connect_steps(e.id, need)
+                        connect_steps(e.id, need, &shows)
                     )
                 },
             );
@@ -2232,6 +2241,7 @@ mod tests {
             title: Some(String::from("Docs")),
             phase: crate::protocol::SubthreadPhase::Working,
             opener: super::SubthreadOpener::Owner,
+            project: None,
             created_ms: 0,
             active_ms: 0,
             step: None,
@@ -4039,6 +4049,38 @@ mod tests {
             connect: Some(ConnectNeed { integration: None }),
         });
         assert!(unnamed.contains("`lg connect <integration>`"), "{unnamed}");
+    }
+
+    /// `lg history` reads the main chat only, so a listed request of a
+    /// side thread names the command that shows its thread.
+    #[test]
+    fn a_connect_of_a_side_thread_names_where_the_answer_shows() {
+        let listed = |subthread| {
+            let entries = vec![ApprovalEntry {
+                subthread,
+                id: 7,
+                tool: String::from("api_get"),
+                text: String::from("Connect `acme`, then the call goes on."),
+                connect: Some(ConnectNeed {
+                    integration: Some(String::from("acme")),
+                }),
+                undo: Vec::new(),
+                approval_ends_undo: false,
+                happened: Vec::new(),
+            }];
+            render(&Response::Approvals { entries }).0
+        };
+        let main = listed(None);
+        assert!(main.contains("`lg history` then shows"), "{main}");
+        let thread = listed(Some(crate::protocol::AskingSubthread {
+            id: littleguy_core::SubthreadId::new(3).unwrap(),
+            name: String::from("Docs"),
+        }));
+        assert!(
+            thread.contains("`lg threads show 3` then shows"),
+            "{thread}"
+        );
+        assert!(!thread.contains("lg history"), "{thread}");
     }
 
     #[test]

@@ -1533,14 +1533,14 @@
           ]
         },
         "on": {
-          "description": "Whether a pushed branch that changes a test path runs the mutant\ngate. Off: no run, and `open_pr` works as before. It is on by\ndefault.",
+          "description": "Whether a pushed branch that changes a test path runs the mutant\ngate, in the background on the project Sprite. A project with no\nSprite of its own runs none. Off: no run, and `open_pr` works as\nbefore. It is on by default.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "timeout_secs": {
-          "description": "The wall clock of one arm in seconds, from 60 to 21600. It is 3600\nby default.",
+          "description": "The time of the first build and test of one arm in seconds, from 60\nto 21600. The later shards of a run get twice this time together. It\nis 3600 by default.",
           "format": "uint64",
           "maximum": 21600,
           "minimum": 60,
@@ -1774,6 +1774,13 @@
           "description": "The name of the project: 1 to 32 of `a`-`z`, `0`-`9` and `-`.",
           "type": "string"
         },
+        "ready_prs": {
+          "description": "Whether `open_pr` opens each PR of the project ready for review.\nThe default is false: a PR opens as a draft, and the owner marks it\nready. A review bot that skips drafts, such as Codex, starts by\nitself on a PR that is ready.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "repo": {
           "description": "The repository, `owner/name`.",
           "type": "string"
@@ -1786,7 +1793,7 @@
           ]
         },
         "unattended": {
-          "description": "Whether a heartbeat, a wake or another run that no person watches\nmay code in the project: sync, edit, run code, push a branch and\nopen a draft PR. The default is false. The owner turns it on (ADR\n`one-permission-model`).",
+          "description": "Whether a heartbeat, a wake or another run that no person watches\nmay code in the project: sync, edit, run code, push a branch and\nopen a PR. The default is false. The owner turns it on (ADR\n`one-permission-model`).",
           "type": [
             "boolean",
             "null"

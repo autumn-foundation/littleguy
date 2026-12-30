@@ -232,6 +232,62 @@ mod otel {
     }
 
     #[test]
+    fn each_span_of_a_coding_session_names_it() {
+        let session = CodingSession {
+            name: String::from("session-3"),
+            repository: Some(String::from("acme/app")),
+        };
+        let turns = |session| async {
+            in_session(session, async {
+                let job = job_span(&tracing::Span::none(), "chat");
+                async {
+                    let model = SpannedModel::wrap(Arc::new(Fixed), "anthropic");
+                    model.chat(&request()).await.unwrap();
+                    let tool = SpannedTool::wrap(Arc::new(Broken));
+                    let ctx = ToolContext::new(RunId::new("r-1"), String::from("c-1"));
+                    tool.execute(serde_json::json!({}), &ctx).await.unwrap_err();
+                }
+                .instrument(job)
+                .await;
+            })
+            .await;
+        };
+        let spans = spans_of(|| block_on(turns(Some(session))));
+        for name in ["chat", "chat fixed-1", "execute_tool broken"] {
+            let span = named(&spans, name);
+            let named = Some(Value::from("session-3"));
+            assert_eq!(attribute(span, "lg.session"), named, "{name}");
+            let repository = Some(Value::from("acme/app"));
+            assert_eq!(attribute(span, "lg.repository"), repository, "{name}");
+        }
+        // Another conversation has no name.
+        let spans = spans_of(|| block_on(turns(None)));
+        assert_eq!(attribute(named(&spans, "chat"), "lg.session"), None);
+    }
+
+    #[test]
+    fn a_call_of_a_coding_session_names_it_in_the_baggage() {
+        let session = CodingSession {
+            name: String::from("session-3"),
+            repository: None,
+        };
+        let baggage = |session| {
+            let fields = block_on(in_session(session, async {
+                super::super::otel::read_context()
+            }));
+            fields
+                .into_iter()
+                .find(|(name, _)| name == "baggage")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            baggage(Some(session)).as_deref(),
+            Some("lg.session=session-3")
+        );
+        assert_eq!(baggage(None), None);
+    }
+
+    #[test]
     fn a_job_with_no_sender_starts_a_trace() {
         let spans = spans_of(|| {
             job_span(&tracing::Span::none(), "tick").in_scope(|| {});

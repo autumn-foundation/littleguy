@@ -14,20 +14,10 @@ cargo install --path crates/littleguy --no-default-features --features discord,c
 The release binary on GitHub, which zerg installs on each Sprite, builds
 `full`, so every section below works there.
 
-A config section that needs a feature that the build leaves out stops
-`lg serve` at start, and the error names the feature:
-
-| Config | Feature |
-|---|---|
-| `[[camel.route]]` | `camel` |
-| `[san_mateo]` | `oauth` |
-| `[google]` | `google` |
-| `[[mcp.server]]` | `mcp` |
-| `[sandbox]` | `sandbox` |
-| `[sandbox] backend = "host"` | `host-code` |
-| `--model claude` | `claude` |
-| `--model openai`, `--model openrouter` | `openai` |
-| `--model chatgpt-plan` (Unix) | `chatgpt-plan` |
+A config section or a `--model` that needs a feature that the build leaves
+out stops `lg serve` at start. The error names the feature, and for a section
+also the command that builds it in. To find the feature of a section, search
+the tables below for its name, such as `[google]`.
 
 A Discord or Slack token of a service that the build leaves out logs a
 warning. The web tools log that they are off.
@@ -35,9 +25,11 @@ warning. The web tools log that they are off.
 ## What each feature adds
 
 The tables below come from the `[features]` section and the comments of
-each `Cargo.toml`. "Crates it adds" lists the optional crates that the
-feature turns on, through the features it turns on in other workspace
-crates. `crate/feature` names a feature of an outside crate.
+each `Cargo.toml`. "Default" says whether a build with the default set has
+the feature. "yes, with `acp`" means that the default feature `acp` turns it
+on. "Crates it adds" lists the optional crates that the feature turns on,
+through the features it turns on in other workspace crates. `crate/feature`
+names a feature of an outside crate.
 `cargo xtask feature-docs` fails in CI when a table differs from the
 manifests. `cargo xtask feature-docs --write` renders them again.
 
@@ -47,12 +39,12 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live and the files of the editor through `editor_read` and `editor_edit` (ADR `the-assistant-in-an-editor`). | `axum`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url` |
+| `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live and the files of the editor through `editor_read` and `editor_edit`, and `[editor]` (ADR `the-assistant-in-an-editor`). | `axum`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url` |
 | `acp-load` | yes | `session/load` of `lg acp`: a thread of the editor reopens after a restart of the editor or of `lg serve`, and shows its turns again, while its conversation goes on. A thread that a `/new` left behind says to start a new one (ADR `an-editor-thread-outlives-a-restart`). Needs `history`, which finds the conversation that goes on. | `axum`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url` |
 | `ahead` | yes | `lg ahead` and the Ahead page: one list of what wakes the assistant next, the booked wakes, the goal checks, the brief slots, the memory pass and the armed heartbeat, and whether that heartbeat spends a model call (ADR `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`. | none |
 | `ahead-ics` | yes | `lg ahead --ics` and the calendar link of the Ahead page: the Ahead list as an iCalendar file, one event for each wake, so a calendar shows what wakes the assistant beside the day of the owner (ADR `the-owner-adds-ahead-to-a-calendar`). Needs `ahead`. | none |
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, at every time, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `tokio`, `toml` |
-| `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url` |
+| `api` | yes, with `acp` | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url` |
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `batch` | yes | `[model] batch = "unattended"`: the heartbeat, each reflection, each memory pass and the council go through the batch API of OpenRouter, at about half the price. A person who writes sends a waiting call live (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `serde`, `sha2`, `thiserror`, `tokio`, `tracing`, `webpki-roots` |
 | `brief-wait` | yes | `lg brief-wait` and the Brief wait page: how long the morning brief waited each day before the owner first wrote, from the briefs in the tick log and the turns of the web and the CLI, and the `schedule` line that has the brief ready a quarter hour before them (ADR `the-brief-meets-the-owner`). It changes nothing. Needs `rhythm`, and `self-debug` for the tick log. | none |
@@ -93,13 +85,13 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `futures-util`, `rmcp`, `rustls`, `serde`, `sha2`, `tracing`, `webpki-roots` |
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `mimalloc` | yes | `lg` allocates with mimalloc, not the allocator of the C library. Each thread keeps its own free lists, so the many small JSON values of a replay cost about a third fewer instructions, for about 36 MB more peak memory after 200 messages (ADR `lg-allocates-with-mimalloc`). | `mimalloc` |
-| `mutants` | no | `[projects.mutants]`: a pushed branch that changes tests runs the mutant gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`). The runner runs `cargo mutants` on the `host` backend. Needs `projects`. | `axum`, `base64`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-util`, `url`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `tokio/process` |
+| `mutants` | no | `[projects.mutants]`: a pushed branch that changes tests runs the mutant gate (ADR `a-test-proves-its-kills`). It runs in shards on the project Sprite, in the background (ADR `mutants-run-in-shards`). Needs `projects`, `project-sprite` and `jobs`. | `axum`, `base64`, `reqwest_13`, `rustls`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-util`, `tracing`, `url`, `webpki-roots`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `reqwest_13/json`, `reqwest_13/stream` |
 | `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | none |
-| `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `axum`, `san-mateo`, `san-mateo-sqlite`, `tokio` |
-| `op-plan` | yes | `update_plan`: an op keeps one plan, shown at the tail of each request, and a context reset keeps it (ADR `the-harness-fits-the-model`). | none |
+| `oauth` | yes, with `acp` | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `axum`, `san-mateo`, `san-mateo-sqlite`, `tokio` |
+| `op-plan` | yes | `[plan]` and `update_plan`: an op keeps one plan, shown at the tail of each request, and a context reset keeps it (ADR `the-harness-fits-the-model`). | none |
 | `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `serde`, `sha2`, `tracing`, `webpki-roots` |
 | `otel` | yes | `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or any collector. Each hook, chat and wake is one trace, through the engine and each model and tool call (ADR `opentelemetry`). | `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `reqwest_13`, `rustls`, `tracing`, `tracing-opentelemetry`, `webpki-roots`, `autumn-web/telemetry-otlp`, `reqwest_13/blocking` |
-| `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url` |
+| `patches` | yes, with `acp` | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `project-sprite` | no | `sprite = true` in `[[projects.project]]`: the work tree of the project lives on a project Sprite of its own, which zerg holds. `run_code` with `project`, the file tools and the checkpoint tools go there through zerg. Git, the edit kernel and every check of a branch stay in lg (ADR `a-project-runs-on-its-own-sprite`). Needs `projects`. | `axum`, `base64`, `reqwest_13`, `rustls`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tracing`, `url`, `webpki-roots`, `reqwest_13/json`, `reqwest_13/stream` |
 | `projects` | no | `[projects]`: checkouts that littleguy codes in. The daemon clones and pushes through the git proxy of zerg, the model reads and edits the files, pushes `lg/<agent>/` branches and opens draft PRs (ADR `coding-in-a-project`). It reads, opens, comments on and triages the issues of each project (ADR `an-agent-files-issues`). `no_change_needed` ends the work on a subject that needs no change, with evidence that git checks (ADR `no-change-is-a-pass`). Needs `patches` for its edit kernel. | `axum`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url` |
@@ -115,16 +107,17 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
 | `self-debug` | yes | `run_log` and `model_usage`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `tokio`, `toml`, `autumn-plugin-aletheiadb/semantic-reasoning` |
-| `session-cases` | yes | Test cases for a skill from past messages of the owner. Code keeps one only when its checks agree with what the owner said of the reply (ADR `skill-cases-come-from-real-work`). `trajectory` reads the past ops, `history-find` finds the messages, and `sealed-keys` lists the secrets that no case may hold. `gate` records which message loaded which skill, also with no gate in the config. | `reqwest`, `rustls`, `san-mateo`, `sha2`, `tracing`, `webpki-roots` |
+| `session-cases` | yes | Test cases for a skill from past messages of the owner, as many as `[skills.evals] session_cases` says. Code keeps one only when its checks agree with what the owner said of the reply (ADR `skill-cases-come-from-real-work`). `trajectory` reads the past ops, `history-find` finds the messages, and `sealed-keys` lists the secrets that no case may hold. `gate` records which message loaded which skill, also with no gate in the config. | `reqwest`, `rustls`, `san-mateo`, `sha2`, `tracing`, `webpki-roots` |
 | `shelf` | yes | `lg shelf` and the Shelf page: each kept skill beside the message ops that loaded it in a window, from the gate log, and the skills that no op read, with the characters that the idle ones add to each system prompt (ADR `the-owner-sees-which-skills-earn-their-place`). It changes nothing. Needs `gate`, which writes the log. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
 | `skill-catalog` | yes | `[skills] catalog`: only the core skills (`catalog_keep`) stay in the skill listing of the system prompt, and `discover_skills` finds the others. A new skill then leaves the system prompt as it was, and the prompt cache holds (ADR `skills-behind-a-catalog`). | `sha2` |
-| `skill-improve` | yes | `lg skills improve`: a run that improves a kept skill. It edits one section for one cause of a failure, and keeps the edit only when it wins on cases from the messages of the owner that no step read. The result is a draft (ADR `a-kept-skill-improves`). It uses the loop of `prompt-optimizer` and the cases of `session-cases`. | `reqwest`, `rustls`, `san-mateo`, `sha2`, `tracing`, `webpki-roots` |
+| `skill-improve` | yes | `lg skills improve` and `[skills.improve]`: a run that improves a kept skill. It edits one section for one cause of a failure, and keeps the edit only when it wins on cases from the messages of the owner that no step read. The result is a draft (ADR `a-kept-skill-improves`). It uses the loop of `prompt-optimizer` and the cases of `session-cases`. | `reqwest`, `rustls`, `san-mateo`, `sha2`, `tracing`, `webpki-roots` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab. With `mode = "metaskill"`, a skill written for each task from the metaskill too, dropped after the task (ADR `a-metaskill-writes-the-skill`). The evals of the lesson drafts of zerg run beside those of the skill drafts (ADR `lessons-prove-their-gain`). | `sha2` |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing`, `webpki-roots` |
 | `sources` | yes | `lg sources` and the Sources page: the hosts that `web_fetch` read in a window, from the fetch log, the most pages first, with the pages that came back thin, and whether a browser would help (ADR `the-owner-sees-what-the-assistant-reads`). It changes nothing. Needs `self-debug`, which keeps the log, and `web`, which reads the pages. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 | `stale-notes` | yes | A rule first in each model call: a note that a tool failed records one past attempt, so the agent calls the tool once before it trusts the note (ADR `a-failed-call-is-a-dated-note`). | none |
 | `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
 | `subthreads` | yes | Side threads: more conversations of the same assistant beside the main chat, with its memory, config, skills and tools. A thread runs only while its turn runs, in the same process, with its own runtime file. `lg threads`, `lg chat --thread` and the thread list of the web page (ADR `a-littleguy-has-side-threads`). | none |
+| `thread-connects` | yes | A call of a side thread that waits for an account goes on by itself, as in the main chat, once the owner connects the account (ADR `a-side-thread-goes-on-after-a-connect`). Without it, the call waits for `lg approve`. Needs `oauth`, and a tool of `api` or `google` that asks. | `axum`, `san-mateo`, `san-mateo-sqlite`, `tokio` |
 | `thread-notices` | yes | A side thread that waits for approval asks the approver on Discord or Slack, with the buttons, and a press goes to that thread at once (ADR `a-side-thread-asks-in-the-chat`). Without it, only the pages and `lg approvals` show the request. | none |
 | `thread-steps` | yes | The list of the side threads says what each one does now, such as "Running cargo test (4m)": the tool call that runs, on the chat page, in `lg threads` and in `read_thread`. A page that opens in the middle of a turn shows it too (ADR `a-side-thread-says-what-it-does-now`). Without it, a thread says only "working". | none |
 | `tick-model` | yes | `[model] tick_name`: each heartbeat tick, each reflection and each memory pass runs on a cheaper model of the same provider. A chat, the brief and a booked wake keep the main model. `[model] tick_reasoning` sets how hard it thinks (ADR `a-tick-runs-on-a-cheaper-model`). | none |

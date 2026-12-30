@@ -107,6 +107,24 @@ pub fn takes(holder: Option<u64>, seat: u64) -> (r: bool)
     // mirror-end takes
 }
 
+pub open spec fn tree_seat_spec(seat: u64, sprite: bool, own: bool) -> u64 {
+    if sprite && !own {
+        0
+    } else {
+        seat
+    }
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs tree_seat
+pub fn tree_seat(seat: u64, sprite: bool, own: bool) -> (r: u64)
+    ensures
+        r == tree_seat_spec(seat, sprite, own),
+{
+    // mirror-begin tree_seat
+    if sprite && !own { 0 } else { seat }
+    // mirror-end tree_seat
+}
+
 // mirror: crates/littleguy-core/src/subthread.rs pushes
 pub fn pushes(last: u64, seat: u64, follows: bool) -> (r: bool)
     ensures
@@ -188,6 +206,38 @@ pub fn reads_again(known: bool, same: bool) -> (r: bool)
     // mirror-begin reads_again
     !known || !same
     // mirror-end reads_again
+}
+
+pub open spec fn goes_on_spec(waits: bool, connected: bool, stopping: bool) -> bool {
+    waits && connected && !stopping
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs goes_on
+pub fn goes_on(waits: bool, connected: bool, stopping: bool) -> (r: bool)
+    ensures
+        r == goes_on_spec(waits, connected, stopping),
+        r ==> connected,
+        stopping ==> !r,
+{
+    // mirror-begin goes_on
+    waits && connected && !stopping
+    // mirror-end goes_on
+}
+
+/// A connect moves only a thread that waits: it starts a turn that ran
+/// before, and never one of a thread that rests or is archived.
+pub proof fn a_connect_moves_only_a_thread_that_waits(
+    phase: Phase,
+    connected: bool,
+    stopping: bool,
+)
+    ensures
+        goes_on_spec(phase == Phase::Waiting, connected, stopping) ==> step_spec(
+            phase,
+            Event::Start,
+        ) == Some(Phase::Working),
+        phase == Phase::Archived ==> !goes_on_spec(phase == Phase::Waiting, connected, stopping),
+{
 }
 
 /// The profile of a side thread: what its run read last, what the host
@@ -319,6 +369,26 @@ pub proof fn one_seat_decides(asked: u64, one: u64, other: u64)
         decides_spec(asked, other),
     ensures
         one == other,
+{
+}
+
+/// Two conversations meet in one work tree only on the shared one of a
+/// project Sprite. So a thread with a Sprite of its own never writes the
+/// files of another conversation.
+pub proof fn own_trees_never_meet(
+    one: u64,
+    other: u64,
+    sprite: bool,
+    one_own: bool,
+    other_own: bool,
+)
+    requires
+        one != other,
+        one_own ==> one != 0,
+        other_own ==> other != 0,
+        tree_seat_spec(one, sprite, one_own) == tree_seat_spec(other, sprite, other_own),
+    ensures
+        sprite && !one_own && !other_own,
 {
 }
 

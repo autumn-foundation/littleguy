@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use autumn_harvest_agent::StopReason;
+use autumn_harvest_agent::answer_check::RETRY_NOTE;
 use littleguy_models::prefix::MEMORY_HEAD;
 use serde_json::json;
 
@@ -516,6 +517,30 @@ fn the_plan_follows_the_anchor_rules() {
     );
     // No place keeps enough: nothing changes.
     assert_eq!(plan(&messages, 9, Some(gone)), Plan::default());
+}
+
+/// An answer that the answer check rejected ends no op, so the window head
+/// never moves into the op that goes on.
+#[test]
+fn a_rejected_answer_gives_no_place_in_the_current_op() {
+    let user = |text: &str| ChatMessage::text(ChatRole::User, text);
+    let answer = |text: &str| ChatMessage::text(ChatRole::Assistant, text);
+    let mut messages = vec![
+        ChatMessage::text(ChatRole::System, "Tier 0"),
+        user("a"),
+        answer("1"),
+        user("now"),
+        answer("a bad answer"),
+        user(&format!("{RETRY_NOTE}\nTry again.")),
+    ];
+    let at = |messages: &[ChatMessage]| -> Vec<usize> {
+        candidates(messages).iter().map(|(at, _)| *at).collect()
+    };
+    assert_eq!(at(&messages), [1]);
+    // Once the op ends, its retry note is still no place to cut.
+    messages.push(answer("good"));
+    messages.push(user("next"));
+    assert_eq!(at(&messages), [1, 3]);
 }
 
 #[test]

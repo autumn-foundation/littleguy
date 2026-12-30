@@ -191,10 +191,7 @@ impl Threads {
         if let Some(text) = daemon.resume_pressed(&record).await
             && !owes
         {
-            let text = match daemon.asker() {
-                Some(asker) => format!("{asker}:\n{text}"),
-                None => text,
-            };
+            let text = daemon.signed(text);
             daemon
                 .tell_presser(&record, press.service, &press.channel_id, text)
                 .await;
@@ -265,6 +262,15 @@ impl Threads {
 }
 
 impl Daemon {
+    /// `text`, an answer to the approver, under the name of the thread that
+    /// gives it.
+    pub(super) fn signed(&self, text: String) -> String {
+        match self.asker() {
+            Some(asker) => format!("{asker}:\n{text}"),
+            None => text,
+        }
+    }
+
     /// What a message to the approver calls this conversation. `None` for
     /// the main chat.
     pub(in crate::daemon) fn asker(&self) -> Option<String> {
@@ -293,6 +299,7 @@ mod tests {
             title: title.map(str::to_owned),
             opener: Opener::Owner,
             phase: Phase::Waiting,
+            project: None,
             created_ms: 0,
             active_ms: 0,
         }

@@ -309,3 +309,18 @@ branch, zerg#434, showed what the runner lacked:
   agent, beside `lg serve`. So an arm runs two compilers at once, and
   writes no debug info. On Linux the script asks the kernel to end the
   build first when the memory runs out, so the daemon lives on.
+
+## Amendment: shards on the project Sprite
+
+2026-12-28. [ADR: Mutants run in shards](mutants-run-in-shards.md) replaces
+these parts of this record:
+
+- where the arms run: on the project Sprite, never on the `host` backend of
+  the agent. A project with no Sprite of its own runs no gate;
+- one command per arm: a run is now a line of shards, which goes on after a
+  restart;
+- "`open_pr` waits for the verdict": it opens the PR while the gate
+  measures, and a wake brings the verdict. `no_gain` still refuses;
+- "a new head does not stop an arm": the step now stops.
+
+The two arms, the sample, the verdict, its proof and the log stay.

@@ -3,6 +3,8 @@
 //! A push of a branch that changes a test path queues a run. The runner
 //! takes the oldest run that waits, under a cap of runs a day, and records
 //! its verdict. A new head of a branch supersedes the run of the old head.
+//! A run saves its progress after each shard, so a restart goes on from
+//! there (ADR `mutants-run-in-shards`).
 //! The finished runs are the no-gain log of the owner. The store keeps the
 //! newest of them, and always keeps the newest run of each branch.
 
@@ -18,8 +20,8 @@ pub const AT_THE_CAP: &str = "waits for the daily cap of mutant runs";
 /// branch with no PR.
 pub const KEEP_FINISHED: usize = 500;
 
-/// The starts of one run. A run that stopped the daemon this often ends
-/// `unmeasured`, so a crash at each start does not loop.
+/// The starts of one run with no new progress. A run that stopped this
+/// often ends `unmeasured`, so a crash at each start does not loop.
 pub const MAX_TRIES: u32 = 3;
 
 /// Why a run ended after [`MAX_TRIES`] starts.
@@ -240,6 +242,16 @@ fn runs_where(
     Ok(runs)
 }
 
+/// Drops the progress of each run that does not wait and does not run.
+fn drop_idle_progress(tx: &rusqlite::Connection) -> Result<(), Failure> {
+    tx.execute(
+        "DELETE FROM mutant_progress WHERE run_id NOT IN (
+             SELECT id FROM mutant_runs WHERE state IN ('queued', 'running'))",
+        [],
+    )?;
+    Ok(())
+}
+
 impl SqliteStores {
     /// Queues a run of `run`, and supersedes each queued or running run of
     /// its branch. When the newest run of the branch already measures the
@@ -266,6 +278,7 @@ impl SqliteStores {
                  WHERE project = ?1 AND branch = ?2 AND state IN ('queued', 'running')",
                 params![run.project, run.branch, now_ms],
             )?;
+            drop_idle_progress(tx)?;
             tx.execute(
                 "INSERT INTO mutant_runs
                  (project, branch, head, fork, state, files, tests, queued_ms)
@@ -363,6 +376,20 @@ impl SqliteStores {
                 )?;
                 return Ok(Start::Gone);
             }
+            // A run that goes on took its place under the cap already.
+            let resumes: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mutant_progress WHERE run_id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if resumes {
+                tx.execute(
+                    "UPDATE mutant_runs SET state = 'running', started_ms = ?2,
+                     tries = tries + 1 WHERE id = ?1",
+                    params![id, now_ms],
+                )?;
+                return Ok(Start::Started);
+            }
             // Each start stays in its own table. A requeue or a prune of a
             // run does not give its place under the cap back.
             let window = now_ms.saturating_sub(DAY_MS);
@@ -425,6 +452,7 @@ impl SqliteStores {
                     now_ms
                 ],
             )?;
+            drop_idle_progress(tx)?;
             if changed == 1 && ending.verdict == "no_gain" {
                 tx.execute(
                     "INSERT INTO mutant_gate_fired (project, fired)
@@ -439,6 +467,55 @@ impl SqliteStores {
             self.prune_mutant_runs(KEEP_FINISHED)?;
         }
         Ok(done)
+    }
+
+    /// Saves the progress of the running run `id`, with a `note` for its
+    /// status. `advanced` says that a step passed since the last save, so
+    /// the run gets its tries back. Returns false when the run does not run
+    /// any more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn save_mutant_progress(
+        &self,
+        id: i64,
+        progress: &str,
+        note: &str,
+        advanced: bool,
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let changed = tx.execute(
+                "UPDATE mutant_runs SET note = ?2, tries = CASE WHEN ?3 THEN 0 ELSE tries END
+                 WHERE id = ?1 AND state = 'running'",
+                params![id, note, advanced],
+            )?;
+            if changed == 1 {
+                tx.execute(
+                    "INSERT INTO mutant_progress (run_id, progress) VALUES (?1, ?2)
+                     ON CONFLICT (run_id) DO UPDATE SET progress = excluded.progress",
+                    params![id, progress],
+                )?;
+            }
+            Ok(changed == 1)
+        })
+    }
+
+    /// The saved progress of the run `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn mutant_progress(&self, id: i64) -> Result<Option<String>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT progress FROM mutant_progress WHERE run_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
     }
 
     /// Puts each running run back in the queue. A daemon calls it at start,

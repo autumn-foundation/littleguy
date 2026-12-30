@@ -119,7 +119,10 @@ revision was written, nothing is pushed, and littleguy proposes it again.
   reading. The token also lacks the Workflows permission, so GitHub
   refuses a workflow edit too.
 - **No house key in a patch.** The tool and the open refuse a title, a
-  body or a diff that holds the value of a house key (ADR 0040).
+  body or a diff that holds the value of a house key (ADR 0040). They
+  also refuse each other secret that the config names, such as a bucket
+  key of `[durability]` or the bearer of `[telemetry]`
+  (`Config::secret_vars`).
 - **A warning on build files.** An edit of a `Cargo.toml`, a `Cargo.lock`,
   a `build.rs`, `xtask/`, the toolchain file or the image shows a warning
   on the Patches tab. It is not refused, because some fixes need it.

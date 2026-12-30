@@ -31,27 +31,34 @@ use autumn_harvest_agent::{AgentError, BoxFuture, FnTool, Tool, ToolContext, Too
 use littleguy_core::Project;
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use tokio::sync::OwnedMutexGuard;
 
 use super::git::{Git, TempIndex};
 use super::zerg::{Put, RunCall, Zerg, ZergError};
 use super::{Projects, files, refuse, text};
 use crate::patches::edit::{self, Change, Edit};
 
-/// The ref of the git folder that names the commit the project Sprite
-/// last checked out.
-pub const SYNCED: &str = "refs/lg/box";
+/// The mark that names the commit the project Sprite last checked out. It is
+/// `refs/lg/box`, or `refs/lg/seat/<n>/box` for the Sprite of a side thread
+/// ([`Git::mark`]).
+pub const SYNCED: &str = "box";
+
+/// The last [`SYNCED`] before a restore of a checkpoint that `lg` did not
+/// make. While it has no [`SYNCED`], the work tree holds files that `lg` does
+/// not know.
+const LOST: &str = "lost-box";
 
 /// The ref that a sync bundle holds (the wire contract of zerg).
 const SYNC_REF: &str = "refs/lg/sync";
 
-/// The refs that keep the synced commit of each checkpoint that `lg` made.
+/// The marks that keep the synced commit of each checkpoint that `lg` made.
 /// A restore moves [`SYNCED`] back with it.
-const CHECKPOINT_REFS: &str = "refs/lg/checkpoints/";
+const CHECKPOINT_REFS: &str = "checkpoints/";
 
-/// The refs that keep HEAD of the git folder at each checkpoint that `lg`
+/// The marks that keep HEAD of the git folder at each checkpoint that `lg`
 /// made: the synced commit, or the branch that `lg` pushed since. HEAD is
 /// the parent of the next branch, so a restore moves it back too.
-const CHECKPOINT_HEADS: &str = "refs/lg/checkpoint-heads/";
+const CHECKPOINT_HEADS: &str = "checkpoint-heads/";
 
 /// The longest checkpoint comment that zerg takes.
 const MAX_COMMENT: usize = 200;
@@ -128,7 +135,7 @@ async fn commit_at(git: &Git, name: &str) -> Option<String> {
 
 /// The commit that the project Sprite of `git` last checked out, if any.
 async fn synced(git: &Git) -> Option<String> {
-    commit_at(git, SYNCED).await
+    commit_at(git, &git.mark(SYNCED)).await
 }
 
 /// Points each ref of `refs` at its commit in one transaction, so a failure
@@ -141,6 +148,28 @@ async fn point_refs(git: &Git, refs: &[(&str, &str)]) -> Result<(), String> {
     git.bytes_in(&["update-ref", "--stdin"], lines.as_bytes())
         .await
         .map(drop)
+}
+
+/// Whether the project Sprite of a side thread holds nothing to lose: zerg
+/// has none, or its work tree has no change. `git` is the git of the thread.
+/// A job that is `working` there can still write one, so then only a Sprite
+/// that is gone counts.
+#[cfg(feature = "subthreads")]
+pub async fn spent(zerg: &Zerg, project: &str, git: &Git, working: bool) -> bool {
+    let synced = synced(git).await;
+    let known = synced.is_some();
+    let base = match synced {
+        Some(base) => Some(base),
+        None => commit_at(git, &git.mark(LOST)).await,
+    };
+    // With neither mark, the thread wrote nothing there.
+    let Some(base) = base else {
+        return !working;
+    };
+    match zerg.changes(project, &base).await {
+        Ok(changes) => known && !working && changes.files.is_empty() && !changes.cut,
+        Err(error) => error.status() == Some(404),
+    }
 }
 
 /// The refusal of a project whose project Sprite holds no synced commit.
@@ -269,6 +298,10 @@ pub async fn changed(
 /// `target` with a bundle. Without `discard`, a work tree with changes
 /// stays as it is. Returns where it moved, or `None` when it stayed.
 ///
+/// `refs` is the turn at the refs of the project. The bundle needs it. The
+/// send does not, when the Sprite belongs to one thread: a first send can take
+/// minutes, and another thread can sync in that time.
+///
 /// # Errors
 ///
 /// Returns why git or zerg failed.
@@ -278,6 +311,7 @@ pub async fn sync(
     git: &Git,
     target: &str,
     discard: bool,
+    refs: Option<OwnedMutexGuard<()>>,
 ) -> Result<Option<String>, AgentError> {
     let commit = git
         .ok(
@@ -295,6 +329,8 @@ pub async fn sync(
     git.ok(&["bundle", "create", "-q", &path, SYNC_REF], false)
         .await
         .map_err(refuse)?;
+    #[cfg(feature = "subthreads")]
+    let refs = refs.filter(|_| !projects.owns(project));
     let sent = projects
         .zerg()?
         .sync(&project.name, &commit, discard, &bundle)
@@ -308,9 +344,10 @@ pub async fn sync(
                     project.name
                 )));
             }
-            point_refs(git, &[(SYNCED, &commit), ("HEAD", &commit)])
+            point_refs(git, &[(&git.mark(SYNCED), &commit), ("HEAD", &commit)])
                 .await
                 .map_err(refuse)?;
+            drop(refs);
             Ok(Some(commit))
         }
         Err(ZergError::Refused {
@@ -501,6 +538,9 @@ fn project_checkpoint(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = named(&projects, &input)?;
                 projects.sprite_route(project, &ctx, true)?;
+                // No cleanup takes the checkout before its marks are right.
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let comment = input["comment"].as_str().unwrap_or_default();
                 if comment.len() > MAX_COMMENT {
                     return Err(refuse(format!(
@@ -523,8 +563,8 @@ fn project_checkpoint(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     point_refs(
                         &git,
                         &[
-                            (&format!("{CHECKPOINT_REFS}{id}"), &base),
-                            (&format!("{CHECKPOINT_HEADS}{id}"), &head),
+                            (&git.mark(&format!("{CHECKPOINT_REFS}{id}")), &base),
+                            (&git.mark(&format!("{CHECKPOINT_HEADS}{id}")), &head),
                         ],
                     )
                     .await
@@ -607,6 +647,9 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = named(&projects, &input)?;
                 projects.sprite_route(project, &ctx, true)?;
+                // No cleanup takes the checkout before its marks are right.
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let id = text(&input, "checkpoint")?;
                 let restored = projects
                     .zerg()?
@@ -615,7 +658,7 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     .map_err(|e| zerg_failed(project, &e))?;
                 let git = projects.git(project);
                 let kept = if is_checkpoint_id(&restored) {
-                    commit_at(&git, &format!("{CHECKPOINT_REFS}{restored}")).await
+                    commit_at(&git, &git.mark(&format!("{CHECKPOINT_REFS}{restored}"))).await
                 } else {
                     None
                 };
@@ -623,17 +666,22 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     // An older lg kept no HEAD. The synced commit is then
                     // the parent: the branch holds each edit, and no
                     // revert of a later sync.
-                    let head = commit_at(&git, &format!("{CHECKPOINT_HEADS}{restored}"))
+                    let head = commit_at(&git, &git.mark(&format!("{CHECKPOINT_HEADS}{restored}")))
                         .await
                         .unwrap_or_else(|| base.clone());
-                    point_refs(&git, &[(SYNCED, &base), ("HEAD", &head)])
+                    point_refs(&git, &[(&git.mark(SYNCED), &base), ("HEAD", &head)])
                         .await
                         .map_err(refuse)?;
                     format!("the changes now count from {base}, the checkout of the checkpoint")
                 } else {
                     // lg does not know which commit the checkpoint holds,
                     // so no tree builds until a sync.
-                    git.ok(&["update-ref", "-d", SYNCED], false).await.ok();
+                    if let Some(base) = synced(&git).await {
+                        point_refs(&git, &[(&git.mark(LOST), &base)])
+                            .await
+                            .map_err(refuse)?;
+                    }
+                    git.ok(&["update-ref", "-d", &git.mark(SYNCED)], false).await.ok();
                     String::from(
                         "lg did not make this checkpoint, so it does not know its commit. Call \
                          project_sync with `discard` before you push",
@@ -674,14 +722,19 @@ pub(super) fn run_key(ctx: &ToolContext) -> String {
     }
 }
 
-/// The wall clock of a run in seconds: `timeout_secs`, or the wall clock
-/// of the engine limits rounded up, or the default.
-fn timeout_of(input: &Value) -> Result<u64, AgentError> {
-    let secs = littleguy_core::tool_args::whole_u64(&input["timeout_secs"]).or_else(|| {
+/// The wall clock that a run asks for, in seconds: `timeout_secs`, or the
+/// wall clock of the engine limits rounded up.
+pub(super) fn asked_secs(input: &Value) -> Option<u64> {
+    littleguy_core::tool_args::whole_u64(&input["timeout_secs"]).or_else(|| {
         littleguy_core::tool_args::whole_u64(&input["limits"]["wall_clock_ms"])
             .map(|ms| ms.div_ceil(1_000))
-    });
-    match secs {
+    })
+}
+
+/// The wall clock of a run in seconds: the one that it asks for, or the
+/// default.
+fn timeout_of(input: &Value) -> Result<u64, AgentError> {
+    match asked_secs(input) {
         None => Ok(DEFAULT_TIMEOUT_SECS),
         Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Ok(secs),
         Some(_) => Err(refuse(format!(
@@ -798,6 +851,9 @@ async fn run(
 pub struct SpriteCode {
     inner: Option<Arc<dyn Tool>>,
     projects: Arc<Projects>,
+    /// Where a long run goes.
+    #[cfg(feature = "jobs")]
+    background: Option<super::sprite_jobs::Background>,
     description: String,
 }
 
@@ -841,8 +897,42 @@ impl SpriteCode {
         Self {
             inner,
             projects,
+            #[cfg(feature = "jobs")]
+            background: None,
             description,
         }
+    }
+
+    /// The tool that runs `cargo` and each long run as a job of
+    /// `background`.
+    #[cfg(feature = "jobs")]
+    #[must_use]
+    pub fn with_jobs(mut self, background: Option<super::sprite_jobs::Background>) -> Self {
+        if background.is_some() {
+            let _ = std::fmt::Write::write_fmt(
+                &mut self.description,
+                format_args!(
+                    " With `project`, a cargo build, test or lint, and a run with a \
+                     `timeout_secs` of more than {MAX_TIMEOUT_SECS}, becomes a background job: {} \
+                     seconds at most, an hour by default. When it does not end within seconds, \
+                     the answer is its job id, and job_status shows its output.",
+                    super::sprite_jobs::MAX_SECS
+                ),
+            );
+        }
+        self.background = background;
+        self
+    }
+
+    /// The longest `timeout_secs` of a run on a project Sprite.
+    const fn most_secs(&self) -> u64 {
+        #[cfg(feature = "jobs")]
+        if self.background.is_some() {
+            return super::sprite_jobs::MAX_SECS;
+        }
+        #[cfg(not(feature = "jobs"))]
+        let _ = self;
+        MAX_TIMEOUT_SECS
     }
 
     /// Wraps the tool in an `Arc` for a harness.
@@ -882,7 +972,7 @@ impl Tool for SpriteCode {
             );
             properties.insert(
                 String::from("timeout_secs"),
-                json!({"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS,
+                json!({"type": "integer", "minimum": 1, "maximum": self.most_secs(),
                        "description": "The wall clock of a run on a project Sprite."}),
             );
         }
@@ -905,7 +995,15 @@ impl Tool for SpriteCode {
                 return inner.execute(input, ctx).await;
             };
             let project = self.projects.project(name)?;
+            #[cfg(feature = "jobs")]
+            if let Some(background) = &self.background
+                && super::sprite_jobs::takes(&input, MAX_TIMEOUT_SECS)
+            {
+                return super::sprite_jobs::run_code(background, &self.projects, &input, ctx).await;
+            }
             self.projects.sprite_route(project, ctx, true)?;
+            #[cfg(feature = "subthreads")]
+            let _work_tree = self.projects.pin(project).await;
             run(&self.projects, project, &input, ctx).await
         })
     }
@@ -930,4 +1028,4 @@ impl Tool for SpriteCode {
 
 #[cfg(test)]
 #[path = "sprite_tests.rs"]
-mod tests;
+pub mod tests;

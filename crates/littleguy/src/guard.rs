@@ -344,6 +344,9 @@ pub struct Guard {
     /// `a-project-runs-on-its-own-sprite`).
     #[cfg(feature = "project-sprite")]
     pub projects: Option<Arc<crate::projects::Projects>>,
+    /// The jobs that a long run on a project Sprite goes to.
+    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    pub background: Option<crate::projects::sprite_jobs::Background>,
     /// The live taps, which see each `run_code` call as they see the calls
     /// of the other tools.
     pub live: Arc<crate::daemon::live::Live>,
@@ -404,9 +407,10 @@ impl Guard {
         );
         #[cfg(feature = "project-sprite")]
         if let Some(projects) = &self.projects {
-            return Some(
-                crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects)).shared(),
-            );
+            let code = crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects));
+            #[cfg(feature = "jobs")]
+            let code = code.with_jobs(self.background.clone());
+            return Some(code.shared());
         }
         local
     }

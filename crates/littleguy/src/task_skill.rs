@@ -24,6 +24,7 @@ use littleguy_stores::task_skills::{NewTaskSkill, WriteUsage};
 use serde_json::json;
 
 use crate::plans::SkillsDir;
+use crate::window_cap::history_end;
 
 /// The tool that writes a task skill.
 pub const TOOL: &str = "write_task_skill";
@@ -325,18 +326,6 @@ const CATALOG_CALL: &str = littleguy_core::catalog::EXECUTE_TOOL;
 const DROPPED_RESULT: &str = "[littleguy dropped this task skill: it was for an earlier task \
      only. Write a new one for a new task.]";
 
-/// The index of the last assistant message with no tool call: the answer
-/// that ended the last finished message.
-fn boundary(messages: &[ChatMessage]) -> Option<usize> {
-    messages.iter().rposition(|message| {
-        message.role == ChatRole::Assistant
-            && !message
-                .content
-                .iter()
-                .any(|part| matches!(part, ContentPart::ToolCall { .. }))
-    })
-}
-
 /// Whether `call` writes a task skill, by its name or through the catalog.
 fn writes_skill(call: &crate::tool_pairs::Call<'_>) -> bool {
     call.name == TOOL || (call.name == CATALOG_CALL && call.arguments["name"] == TOOL)
@@ -385,7 +374,7 @@ fn without_skill(
 /// request of the op sends the same prefix, and the provider cache holds.
 #[must_use]
 pub fn dropped(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
-    let end = boundary(messages)?;
+    let end = history_end(messages);
     let pairs = crate::tool_pairs::Pairs::of(&messages[..end]);
     let mut out: Option<Vec<ChatMessage>> = None;
     for (index, message) in messages[..end].iter().enumerate() {

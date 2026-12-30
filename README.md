@@ -134,19 +134,20 @@ No other feature is left out.
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it
-uses. The default set is `discord`, `slack`, `claude`, `openai`, `web`,
-`mcp`, `sandbox` and `refine`. `camel`, `camel-san-mateo`, `oauth`, `google` and `api` are
-opt-in, and `full` turns on every one:
+uses. The Default column of [`docs/features.md`](docs/features.md) says
+which ones a plain build has. `full` turns on every one, and the release
+binary builds it:
 
 ```sh
+cargo install --path crates/littleguy                       # the default set
 cargo install --path crates/littleguy --features full
 cargo install --path crates/littleguy --no-default-features --features discord,claude
 ```
 
 A config section of a feature that the build leaves out stops `lg serve`
 at start, and the error gives the command that builds it in.
-[`docs/features.md`](docs/features.md) lists each feature and the crates
-it adds. CI renders that table from the manifests, so it cannot drift.
+The same page lists the crates that each feature adds. CI renders that
+table from the manifests, so it cannot drift.
 [ADR 0012](docs/adr/0012-feature-flags.md) explains the design.
 
 ## Discord
@@ -864,7 +865,7 @@ table decides what a run with no one present may do
 `[permissions] unattended = ["workspace"]`, a tick may change the files of its
 workspace too, so a heartbeat can keep a file of findings or a draft.
 With `"code"`, it may run code. A project with `unattended = true` lets a
-tick sync, edit, build, push and open a draft PR in it. Beyond that, a
+tick sync, edit, build, push and open a PR in it. Beyond that, a
 tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
@@ -1220,18 +1221,23 @@ limits = { timeout_secs = 3600, memory_mib = 8192 }  # optional
 ```
 
 `start_job` takes what `run_code` takes and returns a job id at once. The
-job runs outside the turn. `job_wait` waits for it for up to eight minutes
-a call, `job_status` shows its outcome and the end of its output, and
-`job_cancel` stops it. If the turn ends first, the end of the job books a
-wake, so littleguy looks at the outcome on its own. `start_job` waits for
-your approval where `run_code` does.
+job runs outside the turn. `job_status` shows its outcome and the end of its
+output, and `job_cancel` stops it. The end of the job books a wake, so
+littleguy looks at the outcome on its own. `job_wait` waits for one minute
+a call, or for eight where no wake comes: in the main chat with
+`[tools] plans` off. A job of a side thread wakes that thread. `start_job` waits for your approval where `run_code`
+does.
+
+In a project with a project Sprite, `run_code` starts a job by itself for a
+`cargo` build, test or lint, and for a run of more than 280 seconds. One
+that ends within ten seconds answers at once.
 
 A job gets one hour, four hours of CPU, 4 GiB of memory and 4 GiB for
 one file, unless `limits` says otherwise. `limits` has the same bounds as
 `[sandbox.limits]`. On the `process` backend, a limit that you leave out
 stays under the hard limits of the daemon. A running job holds the Sprite
-awake. A job does not outlive the daemon, and it writes no workspace file
-back.
+awake. A job in the sandbox does not outlive the daemon, and it writes no
+workspace file back. A job on a project Sprite goes on after a restart.
 [ADR: Background jobs](docs/adr/background-jobs.md) explains the design.
 Jobs come with the `jobs` feature, which is on by default and needs
 `sandbox`.
@@ -1717,7 +1723,7 @@ input. [ADR 0009](docs/adr/0009-mcp-and-flow-rules.md) explains the design.
 
 ## OAuth connections
 
-Feature `oauth`, off by default.
+Feature `oauth`, on by default.
 
 littleguy embeds [San Mateo](https://github.com/autumn-foundation/san-mateo)
 to keep OAuth tokens for later tools, such as mail and calendar. San Mateo
@@ -1841,7 +1847,7 @@ or on the [remote](#any-api). They never go to Google.
 
 ## Any API
 
-Feature `api`, off by default. It turns `oauth` on.
+Feature `api`, on by default. It turns `oauth` on.
 
 With `[api]`, the assistant calls the API of any connected San Mateo
 integration. It learns the API itself, and it keeps what it learns in a
@@ -1931,6 +1937,8 @@ the model reads which account to connect.
 
 ## Patches that littleguy proposes
 
+Feature `patches`, on by default.
+
 With `[patches]`, littleguy proposes changes to its own repository, and you
 open each one as a draft PR. It works on a tick too. Nothing is pushed
 until you open a patch, and nothing merges unless you merge it.
@@ -2007,6 +2015,8 @@ explains the design.
 
 ## Projects
 
+Feature `projects`, off by default.
+
 With `[projects]`, littleguy codes in a checkout of a repository on its
 own disk. It needs zerg: the daemon clones and pushes through the git
 proxy of zerg with its MCP token, so your GitHub token never reaches the
@@ -2033,15 +2043,17 @@ integration = "github"
 repo = "acme/app"
 # base = "trunk"       # the default is the default branch of the repository
 # unattended = false   # true lets a heartbeat code here, builds included
+# ready_prs = false    # true opens each PR ready for review, not as a draft
 # sprite = false       # zerg writes true when the project has a project Sprite
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
 clean checkout to the base or to one of its branches), `project_read`,
 `project_edit` (exact edits, never under `.github/`), `propose_branch`
-(commit and push `lg/<agent>/<topic>`), `open_pr` (a draft PR, always)
-and `project_drop`. No tool merges, marks a PR ready or pushes another
-branch, and zerg refuses such a push too. The git folder of a project
+(commit and push `lg/<agent>/<topic>`), `open_pr` (a draft PR, or
+one that is ready for review with `ready_prs = true`) and `project_drop`.
+A review bot that skips drafts, such as Codex, starts by itself on a PR that
+is ready. No tool merges, marks a draft ready or pushes another branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
 
 The issue tools (ADR `an-agent-files-issues`): `read_issues` lists the
@@ -2057,7 +2069,7 @@ project, whether it is on or not. zerg names it for each agent with a
 project.
 
 A heartbeat works in a project only with `unattended = true`. Then it
-may sync, edit, run code, push and open draft PRs there, with no
+may sync, edit, run code, push and open PRs there, with no
 approval and no cap (ADR `one-permission-model`). On the `host` backend
 that code runs as `lg`, with no isolation. `run_code` in an isolated
 checkout waits for the next engine release (ADR `coding-in-a-project`).
@@ -2182,6 +2194,11 @@ direct message names the thread and has the same buttons, and a press works
 at once, also while the main chat is busy
 ([ADR](docs/adr/a-side-thread-asks-in-the-chat.md)).
 
+A thread that waits for an account goes on by itself once you connect it with
+`lg connect`, as the main chat does. One connect moves each thread that waits
+for that account
+([ADR](docs/adr/a-side-thread-goes-on-after-a-connect.md)).
+
 A thread that runs a tool call says what the call does, and for how long:
 
 ```
@@ -2229,8 +2246,9 @@ that outlasts the idle window can be cut until M5.5 holds a Sprite task.
 
 ## Durability
 
-A host can lose its volume. With the `durability` feature and a
-`[durability]` section, the memory, the episode log, the approvals, the
+Feature `durability`, off by default.
+
+A host can lose its volume. With a `[durability]` section, the memory, the episode log, the approvals, the
 refine overlays and the OAuth connections live in a tenant database,
 `<owner>.db`. The runtime of the owner moves to `<owner>.harvest.db`
 beside it. Both ship their WAL to a replica, and come back on a new disk:
@@ -2458,8 +2476,9 @@ the window of the model: three bytes for each token. At start, lg reads
 the window from the model list of OpenRouter, for provider `openrouter`,
 or from its own table. With `--base-url`, lg asks that server for the list
 first, and OpenRouter when that server has none. It keeps the list in the data folder for a day.
-`max_request_bytes` wins over it. `config_summary` shows the cap, the
-window and where the window came from. A model that neither knows gets one
+The list and OpenAI count the answer of a GPT-5 model in its window, so
+lg takes 272k of its 400k tokens. `max_request_bytes` wins over it.
+`config_summary` shows the cap, the window and where the window came from. A model that neither knows gets one
 million tokens, so the engine cap of 2 MiB applies. Set
 `max_request_bytes` for a model with a smaller window.
 

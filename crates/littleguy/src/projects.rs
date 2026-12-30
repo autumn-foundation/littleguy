@@ -5,7 +5,8 @@
 //! daemon clones and fetches it into `<dir>/<name>`, with its git folder
 //! at `<dir>/.git/<name>`, outside the checkout. The model reads and edits
 //! the files of the checkout through the daemon, pushes a branch under
-//! `lg/<agent>/` and opens a draft PR. No tool merges, marks ready,
+//! `lg/<agent>/` and opens a PR, as a draft unless the owner set
+//! `ready_prs` on the project. No tool merges, marks ready,
 //! deletes a branch or pushes another one, and zerg refuses such a push as
 //! well.
 //!
@@ -29,6 +30,8 @@ pub mod secret_scan;
 pub mod sprite;
 #[cfg(all(feature = "project-sprite", feature = "jobs"))]
 pub mod sprite_jobs;
+#[cfg(feature = "mutants")]
+pub mod sprite_mutants;
 #[cfg(feature = "subthreads")]
 pub mod threads;
 #[cfg(feature = "project-sprite")]
@@ -123,7 +126,7 @@ pub struct Projects {
     pub agent: String,
     /// The MCP token of the agent.
     token: String,
-    /// The San Mateo remote, for the draft PRs.
+    /// The San Mateo remote, for the PRs.
     pub api: Arc<dyn ProviderApi>,
     /// The values of the house keys. A branch that holds one is refused.
     pub secrets: Arc<Vec<String>>,
@@ -355,9 +358,14 @@ impl Projects {
     /// The git of the checkout of `project` that this conversation writes.
     fn git(&self, project: &Project) -> Git {
         #[cfg(feature = "subthreads")]
-        if !project.sprite {
+        if !project.sprite || self.owns(project) {
             let (work_tree, meta_dir) = self.place(project);
-            return self.git_at(project, work_tree, meta_dir);
+            let git = self.git_at(project, work_tree, meta_dir);
+            #[cfg(feature = "project-sprite")]
+            if self.owns(project) {
+                return git.of_seat(self.seat());
+            }
+            return git;
         }
         self.shared_git(project)
     }
@@ -722,6 +730,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
             "repo": project.repo,
             "base": project.base,
             "unattended": project.unattended,
+        "ready_prs": project.ready_prs,
             "checked_out": false,
         }));
     }
@@ -774,6 +783,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         "repo": project.repo,
         "base": base,
         "unattended": project.unattended,
+        "ready_prs": project.ready_prs,
         "sprite": project.sprite,
         "checked_out": true,
         "head": head.trim(),
@@ -894,25 +904,16 @@ fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Clones or fetches `project`, then moves a clean checkout.
-async fn sync(
+/// Fetches the base of `project`, and the branch of `topic` when it exists.
+/// Returns the ref where a sync moves the checkout, and a note when the topic
+/// has no branch yet.
+async fn fetch_target(
     projects: &Projects,
     project: &Project,
+    git: &Git,
     topic: Option<&str>,
-    discard: bool,
-    sprite: bool,
-) -> Result<Value, AgentError> {
-    #[cfg(feature = "subthreads")]
-    let refs = projects.refs(project).await;
-    let git = projects.shared_git(project);
-    std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
-    if !git.exists() {
-        if let Some(parent) = git.meta_dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| refuse(e.to_string()))?;
-        }
-        git.ok(&["init", "-q"], false).await.map_err(refuse)?;
-    }
-    let base = remote_base(&git, project).await?;
+) -> Result<(String, Option<String>), AgentError> {
+    let base = remote_base(git, project).await?;
     let base_spec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
     git.ok(&["fetch", "-q", "--no-tags", &git.url, &base_spec], true)
         .await
@@ -939,9 +940,53 @@ async fn sync(
             }
         }
     }
+    Ok((target, note))
+}
+
+/// Clones or fetches `project`, then moves a clean checkout.
+async fn sync(
+    projects: &Projects,
+    project: &Project,
+    topic: Option<&str>,
+    discard: bool,
+    sprite: bool,
+) -> Result<Value, AgentError> {
+    #[cfg(feature = "subthreads")]
+    let refs = projects.refs(project).await;
+    let git = projects.shared_git(project);
+    std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
+    if !git.exists() {
+        if let Some(parent) = git.meta_dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| refuse(e.to_string()))?;
+        }
+        git.ok(&["init", "-q"], false).await.map_err(refuse)?;
+    }
+    let (target, note) = fetch_target(projects, project, &git, topic).await?;
     #[cfg(feature = "project-sprite")]
     if sprite {
-        let moved = sprite::sync(projects, project, &git, &target, discard).await?;
+        // The send of a thread gives the refs back while it runs. This lock
+        // keeps the git folder until the marks stand: a drop from the main
+        // chat takes it first.
+        #[cfg(feature = "subthreads")]
+        let _writes = if projects.owns(project) {
+            projects.checkout(project).await
+        } else {
+            None
+        };
+        #[cfg(feature = "subthreads")]
+        let git = if projects.owns(project) {
+            let own = projects.git(project);
+            projects
+                .link(project, &own)
+                .map_err(|e| refuse(e.to_string()))?;
+            own
+        } else {
+            git
+        };
+        #[cfg(feature = "subthreads")]
+        let moved = sprite::sync(projects, project, &git, &target, discard, refs).await?;
+        #[cfg(not(feature = "subthreads"))]
+        let moved = sprite::sync(projects, project, &git, &target, discard, None).await?;
         return Ok(moved_to(
             state(projects, project).await?,
             moved.map(|_| target),
@@ -1158,7 +1203,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "propose_branch",
         told(projects, "Commit every change of a project checkout and push it through zerg to your branch \
          `lg/<you>/<topic>`. Push the same topic again to add commits. Nothing merges; open a \
-         draft PR with open_pr. A branch never changes .github/, and never holds a secret. \
+         PR with open_pr. A branch never changes .github/, and never holds a secret. \
          You cannot have the topic `a` and the topic `a/b` at the same time."),
         json!({
             "type": "object",
@@ -1258,7 +1303,7 @@ async fn push_branch(
         "files_total": changes.len(),
         "files_cut": changes.len() > MAX_LISTED_FILES,
         "stat": cut(&stat, MAX_DIFF_CHARS),
-        "next": "open a draft PR with open_pr, or push more commits to the same topic",
+        "next": "open a PR with open_pr, or push more commits to the same topic",
     });
     if !committed {
         answer["note"] = json!(
@@ -1277,9 +1322,6 @@ async fn push_branch(
             .await
         {
             answer["mutant_gate"] = gate;
-            answer["next"] = json!(
-                "wait for the mutant gate (project_status), then open a draft PR with open_pr"
-            );
         }
     }
     Ok(answer)
@@ -1569,13 +1611,15 @@ async fn check_tree(
     })
 }
 
-/// `open_pr`: a draft PR from a branch of the agent.
+/// `open_pr`: a PR from a branch of the agent.
 fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::new(
         "open_pr",
-        "Open a draft PR from a branch that you pushed with propose_branch into the base branch \
-         of the project. The PR is always a draft: the owner reviews, marks it ready and merges. \
+        "Open a PR from a branch that you pushed with propose_branch into the base branch \
+         of the project. The PR opens as a draft, or ready for review when project_status \
+         shows `ready_prs` for the project. The owner chooses which, and only the owner merges. A rule of \
+         the repository on drafts does not hold the PR back: open it as it comes, and say so. \
          Open one PR per branch.",
         json!({
             "type": "object",
@@ -1600,7 +1644,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 if projects.holds_secret(&[topic, title, body]) {
                     return Err(refuse("the PR text holds the value of a house key"));
                 }
-                draft_pr(&projects, &project, topic, title, body).await
+                gated_pr(&projects, &project, topic, title, body).await
             }
         },
     )
@@ -1609,8 +1653,8 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the draft PR of `topic`, unless the mutant gate holds it.
-async fn draft_pr(
+/// Opens the PR of `topic`, unless the mutant gate found no gain.
+async fn gated_pr(
     projects: &Projects,
     project: &Project,
     topic: &str,
@@ -1632,11 +1676,13 @@ async fn draft_pr(
     {
         match projects.pr_gate_of(project, &branch, head.trim()).await? {
             gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
-            gate::PrGate::Open(None) => post_pr(projects, project, &branch, title, body).await,
-            gate::PrGate::Open(Some((id, verdict))) => {
-                let body = format!("{body}\n\n{}", redact(projects, &verdict));
+            gate::PrGate::Open { run, says } => {
+                let body = says.map_or_else(
+                    || body.to_owned(),
+                    |says| format!("{body}\n\n{}", redact(projects, &says)),
+                );
                 let opened = post_pr(projects, project, &branch, title, &body).await?;
-                if let Some(url) = opened["url"].as_str() {
+                if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
                     projects.gate_opened(id, url);
                 }
                 Ok(opened)
@@ -1696,7 +1742,8 @@ fn error_detail(error: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Sends `POST /pulls` for a draft PR of `branch` into the base.
+/// Sends `POST /pulls` for a PR of `branch` into the base, as a draft
+/// unless the project has `ready_prs`.
 async fn post_pr(
     projects: &Projects,
     project: &Project,
@@ -1710,7 +1757,7 @@ async fn post_pr(
         "body": body,
         "head": branch,
         "base": base,
-        "draft": true,
+        "draft": !project.ready_prs,
     });
     let answer = projects
         .api
@@ -1735,7 +1782,7 @@ async fn post_pr(
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
         return Err(refuse(format!(
-            "the draft PR was not opened ({})",
+            "the PR was not opened ({})",
             github_why(projects, answer.status, &answer.body)
         )));
     }
@@ -1743,7 +1790,7 @@ async fn post_pr(
         "number": doc["number"],
         "url": doc["html_url"],
         "branch": branch,
-        "draft": true,
+        "draft": !project.ready_prs,
     }))
 }
 

@@ -179,7 +179,11 @@ async fn a_drop_waits_for_a_write_in_the_checkout_of_a_thread() {
 #[cfg(feature = "mutants")]
 #[tokio::test]
 async fn the_gate_builds_the_arms_of_a_thread_without_a_main_checkout() {
-    let (rig, stores, _wake) = super::super::gate::tests::gated(true);
+    use littleguy_stores::mutant_runs::NewMutantRun;
+
+    use crate::projects::gate::{old_commit, tests::gated_with};
+
+    let (rig, stores, _wake, _zerg) = gated_with(true, false, &[("a.rs", "// a\n")]).await;
     let holds = Arc::new(Holds::default());
     let third = Chat::at(&rig, &holds, 3);
     third.ok("project_sync", json!({})).await;
@@ -187,17 +191,34 @@ async fn the_gate_builds_the_arms_of_a_thread_without_a_main_checkout() {
         {"path": "tests/new.rs", "create": "#[test]\nfn new() {}\n"},
     ]});
     third.ok("project_edit", edits).await;
-    let pushed = third.push("two").await.unwrap();
-    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    third.push("two").await.unwrap();
+    let read = |args: &[&str]| {
+        let args = [&["--git-dir", ".git/app"], args].concat();
+        sh_git(&rig.dir, &args).trim_end().to_owned()
+    };
+    let new = NewMutantRun {
+        project: String::from("app"),
+        branch: String::from("lg/mark/two"),
+        head: read(&["rev-parse", "refs/remotes/origin/lg/mark/two"]),
+        fork: read(&["rev-parse", "refs/remotes/origin/main"]),
+        files: Vec::new(),
+        tests: vec![String::from("tests/new.rs")],
+    };
+    let id = stores.queue_mutant_run(&new, 1).unwrap();
     let run = stores.mutant_run(id).unwrap().unwrap();
-    let project = rig.projects.config.project("app").unwrap().clone();
-    let root = rig.dir.join(".mutants-test");
-    let (new, _) = rig
-        .projects
-        .build_arms(&project, &run, &root)
-        .await
-        .unwrap();
-    assert!(new.join("tests/new.rs").is_file());
+    let project = rig.projects.config.project("app").unwrap();
+    let git = rig.projects.shared_git(project);
+    let old = old_commit(&git, &run).await.unwrap();
+    let files = |commit: &str| read(&["ls-tree", "-r", "--name-only", commit]);
+    assert!(files(&run.head).lines().any(|path| path == "tests/new.rs"));
+    // The old arm holds an added test file as an empty one.
+    assert_eq!(
+        read(&["show", &format!("{}:tests/new.rs", run.head)])
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(read(&["show", &format!("{old}:tests/new.rs")]), "");
 }
 
 /// A branch belongs to the project, so each conversation opens its PR, also

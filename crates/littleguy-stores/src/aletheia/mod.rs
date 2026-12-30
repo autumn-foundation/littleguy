@@ -104,6 +104,7 @@ use self::rebuild::Read;
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
 pub use self::research::{Grade, Learned, Unchecked};
 use self::step::{At, MoveStep, named, stopped};
+use crate::held_lock::HeldLock;
 use crate::memory_undo::{self, Rule};
 pub use littleguy_core::recall_window::Window;
 
@@ -219,7 +220,7 @@ pub struct AletheiaStores {
     /// The lock file of the directory. It is held while the store is open.
     /// The open keeps a second handle, so a failed start does not let go
     /// of the lock while a move of the directory runs.
-    _lock: Option<Arc<std::fs::File>>,
+    _lock: Option<Arc<HeldLock>>,
 }
 
 impl std::fmt::Debug for AletheiaStores {
@@ -351,10 +352,18 @@ async fn open_ready(mut config: AletheiaDbConfig) -> Result<AletheiaDb, Aletheia
 /// The plugin gives this error the same kind as a change of the settings
 /// of the temporal vector index. So only the text tells them apart.
 fn is_locked(error: &AletheiaDbError) -> bool {
-    error.kind() == DbErrorKind::FailedPrecondition
-        && error
-            .to_string()
-            .contains("another handle has the database")
+    error.kind() == DbErrorKind::FailedPrecondition && says_locked(&error.to_string())
+}
+
+/// What the text of an open error says when another handle has the
+/// directory open.
+const LOCKED: &str = "another handle has the database";
+
+/// True when the text of an open error says that another handle has the
+/// directory open. A durable fleet gives the error as text only.
+#[must_use]
+pub fn says_locked(error: &str) -> bool {
+    error.contains(LOCKED)
 }
 
 /// The settings of the memory directory on a durable fleet.
@@ -425,8 +434,7 @@ impl AletheiaStores {
             .truncate(false)
             .write(true)
             .open(&lock_path)?;
-        lock.try_lock()
-            .map_err(|_| OpenError::Locked(lock_path.clone()))?;
+        let lock = HeldLock::try_alone(lock).map_err(|_| OpenError::Locked(lock_path.clone()))?;
         let lock = Arc::new(lock);
         // A killed daemon can leave the folders of its copies.
         #[cfg(feature = "explore-copy")]
@@ -465,7 +473,7 @@ impl AletheiaStores {
     async fn start(
         path: String,
         embedder: Arc<dyn Embedder>,
-        lock: Option<Arc<std::fs::File>>,
+        lock: Option<Arc<HeldLock>>,
         history: usize,
     ) -> Result<Self, OpenError> {
         let on_disk = path != IN_MEMORY;
@@ -488,15 +496,25 @@ impl AletheiaStores {
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                open_ready(config).await
+                open_ready(config.clone()).await
             }
             opened => opened,
         };
         let db = match opened {
             Ok(db) => db,
             Err(error) if on_disk => {
-                let other = Self::other_dimensions(Path::new(&path), &embedder).await;
-                return Err(other.unwrap_or(OpenError::Db(error)));
+                let dir = Path::new(&path);
+                if let Some(other) = Self::other_dimensions(dir, &embedder).await {
+                    return Err(other);
+                }
+                // The engine refuses its own index files. They are derived
+                // data too: the open fills the index from the nodes.
+                if error.kind() != DbErrorKind::InvalidInput {
+                    return Err(OpenError::Db(error));
+                }
+                tracing::warn!(%error, "the memory opens again without its vector index files");
+                Self::set_index_aside(dir)?;
+                open_ready(config).await.map_err(OpenError::Db)?
             }
             Err(error) => return Err(error.into()),
         };
@@ -606,12 +624,37 @@ impl AletheiaStores {
         forget_history(&dir.to_string_lossy())
     }
 
+    /// Moves the vector index files and the record of the temporal vector
+    /// index out of the closed directory `dir`, to a folder beside it. Both
+    /// are derived data, so the next open fills them again from the nodes
+    /// and their history. No other file of the memory changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another handle has the database open, or when a
+    /// file is there and does not move.
+    pub fn set_index_aside(dir: &Path) -> std::io::Result<()> {
+        index::set_aside(dir)
+    }
+
+    /// Moves the vector index files of the closed directory `dir` out of it
+    /// when the last save did not end. [`open`](Self::open) does this
+    /// itself. Call it before a durable fleet opens the directory. A directory
+    /// that another handle has open stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a file does not read or does not move.
+    pub fn drop_unordered(dir: &Path) -> std::io::Result<()> {
+        index::drop_unordered(dir)
+    }
+
     /// The store on the open database `db`, after its checks.
     async fn assemble(
         db: AletheiaDb,
         dir: Option<PathBuf>,
         embedder: Arc<dyn Embedder>,
-        lock: Option<Arc<std::fs::File>>,
+        lock: Option<Arc<HeldLock>>,
         history: usize,
         open_millis: u64,
     ) -> Result<Self, OpenError> {

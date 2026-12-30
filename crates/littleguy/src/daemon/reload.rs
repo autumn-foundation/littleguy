@@ -711,8 +711,10 @@ impl Kit {
             if let Some(jobs) = self.jobs_of(config, waker) {
                 let places = crate::jobs::Places {
                     sandbox: config.jobs.is_some(),
+                    alerts: self.job_alerts(config),
                     #[cfg(feature = "project-sprite")]
                     projects: self.sprite_projects.clone(),
+                    waker: self.thread_bell(),
                 };
                 tools = tools.with(crate::jobs::tools(&jobs, &places));
             }
@@ -907,7 +909,11 @@ impl Kit {
         // Each conversation has a checkout of its own.
         #[cfg(feature = "subthreads")]
         let projects = projects
-            .map(|projects| projects.with_seat(self.seat_number(), Arc::clone(&self.holds)));
+            .map(|projects| projects.with_seat(self.seat_number(), Arc::clone(&self.holds)))
+            .map(|projects| {
+                let own = self.seat.as_ref().and_then(|seat| seat.project.clone());
+                projects.with_own_sprite(own)
+            });
         // `no_change_needed` keeps its verdicts in the store (ADR
         // `no-change-is-a-pass`). Without the store, the tool is not offered.
         let projects = projects.map(|projects| match self.stores() {
@@ -923,9 +929,9 @@ impl Kit {
         projects.map(Arc::new)
     }
 
-    /// Gives `projects` the mutant gate when `[projects.mutants]` is on and
-    /// `[sandbox]` runs on the `host` backend. Only that backend binds the
-    /// arm folder read-write today. Sends the runner the new settings.
+    /// Gives `projects` the mutant gate when `[projects.mutants]` is on.
+    /// Sends the runner the new settings. Each run goes to the project
+    /// Sprite of its project (ADR `mutants-run-in-shards`).
     #[cfg(feature = "mutants")]
     fn with_mutant_gate(
         &mut self,
@@ -937,16 +943,15 @@ impl Kit {
             .as_ref()
             .is_some_and(|section| section.mutants.on);
         let mut settings = None;
-        let projects = match (projects, mutant_sandbox(config)) {
-            (Some(projects), Some(sandbox)) if on => match self.stores() {
+        let projects = match projects {
+            Some(projects) if on => match self.stores() {
                 Ok(stores) => {
+                    let alert = self.mutant_alert(config, &stores);
                     let projects = Arc::new(projects.with_gate(self.mutants.gate(stores)));
                     settings = Some(crate::mutants::Settings {
                         projects: Arc::clone(&projects),
-                        tool: Arc::new(crate::mutants::CargoMutants {
-                            sandbox: sandbox.clone(),
-                            secrets: config.secret_vars(),
-                        }),
+                        steps: crate::projects::sprite_mutants::steps(Arc::clone(&projects)),
+                        alert,
                     });
                     Some(projects)
                 }
@@ -955,15 +960,49 @@ impl Kit {
                     Some(Arc::new(projects))
                 }
             },
-            (Some(projects), None) if on => {
-                tracing::info!("the mutant gate is off: it runs only on the host backend");
-                Some(Arc::new(projects))
-            }
-            (projects, _) => projects.map(Arc::new),
+            projects => projects.map(Arc::new),
         };
         self.mutants.update(settings);
         self.projects.clone_from(&projects);
         projects
+    }
+
+    /// What tells the agent that a mutant run ended: a wake that is due now,
+    /// in `stores`. `None` when `config` keeps no wakes.
+    #[cfg(all(feature = "mutants", feature = "followups"))]
+    fn mutant_alert(
+        &self,
+        config: &Config,
+        stores: &Arc<SqliteStores>,
+    ) -> Option<crate::mutants::Alert> {
+        if !config.tools.plans {
+            return None;
+        }
+        let stores = Arc::clone(stores);
+        let links = self.wake_links.clone();
+        Some(Arc::new(move |key: &str, text: &str| {
+            let now = jiff::Timestamp::now().as_millisecond();
+            match stores.add_due_wake(key, text, now) {
+                Ok(_) => links
+                    .changed
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+                Err(error) => tracing::warn!(%error, "the end of a mutant run booked no wake"),
+            }
+        }))
+    }
+
+    /// A build without follow-ups keeps no wakes.
+    #[cfg(all(feature = "mutants", not(feature = "followups")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with follow-ups reads the wake links"
+    )]
+    const fn mutant_alert(
+        &self,
+        _config: &Config,
+        _stores: &Arc<SqliteStores>,
+    ) -> Option<crate::mutants::Alert> {
+        None
     }
 
     /// Points the folder of the checkouts at `[projects] dir`, from the
@@ -1017,6 +1056,30 @@ impl Kit {
         })))
     }
 
+    /// The bell of the jobs of this side thread. The main chat uses the
+    /// one of the registry.
+    #[cfg(all(feature = "jobs", feature = "subthreads"))]
+    fn thread_bell(&self) -> Option<Arc<dyn crate::jobs::Waker>> {
+        self.seat.as_ref().map(|seat| Arc::clone(&seat.job_waker))
+    }
+
+    /// A build without side threads has the main chat only.
+    #[cfg(all(feature = "jobs", not(feature = "subthreads")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with side threads reads the seat"
+    )]
+    fn thread_bell(&self) -> Option<Arc<dyn crate::jobs::Waker>> {
+        None
+    }
+
+    /// Whether the end of a job wakes this conversation. A side thread has a
+    /// bell of its own, and the main chat hears through a booked wake.
+    #[cfg(feature = "jobs")]
+    const fn job_alerts(&self, config: &Config) -> bool {
+        self.is_seated() || (cfg!(feature = "followups") && config.tools.plans)
+    }
+
     /// Whether a project has a project Sprite, where a job runs with no
     /// `[jobs]` section.
     #[cfg(feature = "jobs")]
@@ -1052,12 +1115,14 @@ impl Kit {
                 return None;
             }
         }
-        if let Some(jobs) = &self.jobs {
+        if let Some(jobs) = self.jobs.clone() {
             // The registry belongs to the main chat, so its waker stays.
             if !self.is_seated() {
                 jobs.set_waker(waker);
+                #[cfg(feature = "project-sprite")]
+                self.resume_jobs(&jobs);
             }
-            return Some(Arc::clone(jobs));
+            return Some(jobs);
         }
         let running = config
             .jobs
@@ -1068,8 +1133,75 @@ impl Kit {
             waker,
             true,
         ));
+        #[cfg(feature = "project-sprite")]
+        self.resume_jobs(&jobs);
         self.jobs = Some(Arc::clone(&jobs));
         Some(jobs)
+    }
+
+    /// Keeps the jobs on project Sprites in the store, and follows the ones
+    /// that an older daemon left there. This needs no `[tools] plans`: only
+    /// the wake at the end of a job does.
+    #[cfg(all(feature = "jobs", feature = "project-sprite"))]
+    fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
+        // The main chat keeps and follows the jobs of each side thread.
+        if self.sprite_projects.is_none() || self.is_seated() {
+            return;
+        }
+        if !jobs.is_kept() {
+            match self.stores() {
+                Ok(stores) => jobs.keep_in(stores),
+                Err(error) => {
+                    tracing::warn!(%error, "a restart will lose the running jobs");
+                    return;
+                }
+            }
+        }
+        // A command that opens the daemon with no async runtime runs no job.
+        if let Some(projects) = &self.sprite_projects
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            crate::projects::sprite_jobs::resume(jobs, projects, |seat| self.starter_of(seat));
+        }
+    }
+
+    /// The conversation at `seat`, which started a job before a restart.
+    #[cfg(all(feature = "jobs", feature = "project-sprite", feature = "subthreads"))]
+    fn starter_of(&self, seat: u64) -> crate::projects::sprite_jobs::Starter {
+        let thread = u32::try_from(seat)
+            .ok()
+            .and_then(|seat| littleguy_core::SubthreadId::new(seat).ok());
+        let (Some(id), Some(stores)) = (thread, &self.stores) else {
+            return crate::projects::sprite_jobs::Starter::default();
+        };
+        let thread = stores.subthread(id).unwrap_or_else(|error| {
+            tracing::warn!(%error, %id, "the side thread of a job was not read");
+            None
+        });
+        // The bell of a thread queues a message there, so it needs no
+        // follow-ups.
+        let waker = self.thread_host.clone().map(|host| {
+            let bell = super::subthreads::JobBell::new(host, stores, id);
+            Arc::new(bell) as Arc<dyn crate::jobs::Waker>
+        });
+        crate::projects::sprite_jobs::Starter {
+            own: thread.and_then(|thread| thread.project),
+            waker,
+        }
+    }
+
+    /// A build without side threads has the main chat only.
+    #[cfg(all(
+        feature = "jobs",
+        feature = "project-sprite",
+        not(feature = "subthreads")
+    ))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with side threads reads the seat"
+    )]
+    fn starter_of(&self, _seat: u64) -> crate::projects::sprite_jobs::Starter {
+        crate::projects::sprite_jobs::Starter::default()
     }
 
     /// The saved scripts of `config`, when it has a `[scripts]` section and
@@ -1197,6 +1329,15 @@ impl Kit {
             preapproved: Arc::clone(self.untrusted.preapproved()),
             #[cfg(feature = "project-sprite")]
             projects: self.sprite_projects.clone(),
+            #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+            background: self
+                .jobs
+                .clone()
+                .map(|jobs| crate::projects::sprite_jobs::Background {
+                    jobs,
+                    alerts: self.job_alerts(config),
+                    waker: self.thread_bell(),
+                }),
             live: Arc::clone(&self.live),
         }
     }
@@ -1434,16 +1575,6 @@ impl Kit {
             refine,
         })
     }
-}
-
-/// The `[sandbox]` that the mutant runner runs on: only one on the `host`
-/// backend. The other backends cannot bind the arm folder read-write yet.
-#[cfg(feature = "mutants")]
-pub(super) fn mutant_sandbox(config: &Config) -> Option<&littleguy_core::SandboxConfig> {
-    config
-        .sandbox
-        .as_ref()
-        .filter(|sandbox| matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. }))
 }
 
 /// Whether the gate of `config` asks whether a message is a task with

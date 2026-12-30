@@ -19,8 +19,8 @@
 //! booleans per failure. The inventory measures and does not fail the run.
 //!
 //! It also starts `lg serve` on each `toml` block of the README, as
-//! written ([`blocks`]). A block that stops the daemon with no next step
-//! fails the run.
+//! written ([`blocks`]), and sets each variable that an error asks for. A
+//! block that stops the daemon with no next step fails the run.
 
 mod blocks;
 
@@ -38,6 +38,11 @@ pub struct OnrampArgs {
     /// How many fresh runs of each journey.
     #[arg(long, default_value_t = 1)]
     pub runs: u32,
+    /// Build the `lg` of the README config blocks with these features too,
+    /// for example `full`. The default build stops at a missing feature, so
+    /// it does not reach the errors behind it.
+    #[arg(long)]
+    pub features: Option<String>,
 }
 
 /// One command of a README block.
@@ -633,7 +638,7 @@ pub fn run(root: &Path, args: &OnrampArgs) -> Result<()> {
         }
     }
     let (errors, full) = inventory(root, &mut log)?;
-    let (config_blocks, stuck) = blocks::run(root, &readme, &mut log)?;
+    let (config_blocks, stuck) = blocks::run(root, &readme, args.features.as_deref(), &mut log)?;
     let target = root.join("target").join("onramp");
     fs::create_dir_all(&target)?;
     let path = target.join("onramp.log");

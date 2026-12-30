@@ -62,7 +62,8 @@ of `lg`, on Linux and macOS, behind the `host-code` feature:
   `[chat_relay]`, the bucket keys and the fleet token of `[durability]`,
   the `key_env` of `[memory.embeddings]`, the `env` list and the
   `bearer_env` of each `[[mcp.server]]`, the bearer and the client
-  secrets of `[san_mateo]`, and the bearer of `[telemetry]`. A name of
+  secrets of `[san_mateo]`, the token of the git proxy, the bearer of
+  `[telemetry]`, and the `key_env` of `[gate]`. A name of
   the config can end in anything, such as `bearer_env = "ZERG_MCP"`, so
   the ends alone would miss it. Then `PATH` (the `path` of the owner
   before the `PATH` of `lg`), `PWD`, `[sandbox.env]` and the variables of

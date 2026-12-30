@@ -74,8 +74,10 @@ mod digest;
 pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
+pub mod held_lock;
 pub mod kept_answers;
 mod kept_connection;
+pub mod kept_jobs;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -98,6 +100,7 @@ pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
 pub mod runtime_reads;
+pub mod runtime_start;
 pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;
@@ -142,7 +145,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 49;
+pub const SCHEMA_VERSION: i64 = 53;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -209,7 +212,8 @@ CREATE TABLE IF NOT EXISTS subthreads (
     attended   INTEGER NOT NULL DEFAULT 1,
     owes       INTEGER NOT NULL DEFAULT 0,
     stopping   INTEGER NOT NULL DEFAULT 0,
-    base       TEXT
+    base       TEXT,
+    project    TEXT
 );
 CREATE TABLE IF NOT EXISTS subthread_asks (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -597,6 +601,16 @@ CREATE TABLE IF NOT EXISTS mutant_runs (
     opened_by  TEXT,
     tries      INTEGER NOT NULL DEFAULT 0
 );
+-- Version 50 (ADR `background-jobs`): the running jobs on project Sprites.
+CREATE TABLE IF NOT EXISTS kept_jobs (
+    id         TEXT PRIMARY KEY,
+    call       TEXT NOT NULL,
+    run        TEXT NOT NULL,
+    project    TEXT NOT NULL,
+    runtime    TEXT NOT NULL,
+    seat       INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL
+);
 -- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
 CREATE TABLE IF NOT EXISTS verdicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -617,6 +631,11 @@ CREATE TABLE IF NOT EXISTS mutant_gate_fired (
 );
 CREATE TABLE IF NOT EXISTS mutant_run_starts (
     started_ms INTEGER NOT NULL
+);
+-- Version 50 (ADR `mutants-run-in-shards`): where a mutant run is.
+CREATE TABLE IF NOT EXISTS mutant_progress (
+    run_id     INTEGER PRIMARY KEY,
+    progress   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -866,6 +885,8 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
+/// `kept_jobs` is not copied for that reason too. A move then loses the
+/// alert of a job that runs at that moment.
 /// `note_marks` and `note_priors` are not copied. A prior only serves the
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
@@ -1966,6 +1987,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // improves, and whether a trial loaded it. A run on the prompt has none.
     ("prompt_runs", "skill", "TEXT"),
     ("prompt_trials", "skill_load", "TEXT"),
+    // Version 53 (ADR `a-thread-with-its-own-sprite`): the project where the
+    // thread has a project Sprite of its own. An old thread has none.
+    ("subthreads", "project", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

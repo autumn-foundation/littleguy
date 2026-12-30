@@ -215,6 +215,11 @@ pub enum Request {
         /// The name. A thread with no name takes it from its first message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// The project where the thread has a project Sprite of its own,
+        /// which zerg makes for it (ADR `a-thread-with-its-own-sprite`).
+        /// Without it, the thread works as any other one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Give a side thread another name. Only the owner may.
     SubthreadRename {
@@ -922,7 +927,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
-    /// Open the branch of the mutant run `id` as a draft PR, though the
+    /// Open the branch of the mutant run `id` as a PR, though the
     /// gate found no gain. Only the newest run of a branch opens, and only
     /// when it ended `no_gain`. Only the owner may.
     OpenMutantBranch {
@@ -2540,6 +2545,9 @@ pub struct SubthreadEntry {
     pub phase: SubthreadPhase,
     /// Who opened it.
     pub opener: SubthreadOpener,
+    /// The project where it has a project Sprite of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// When it was opened, in epoch milliseconds.
     pub created_ms: i64,
     /// When it last changed, in epoch milliseconds.
@@ -3604,7 +3612,7 @@ pub enum Response {
         /// How many runs ended `no_gain`.
         fired: u32,
     },
-    /// The owner opened the branch of a mutant run as a draft PR.
+    /// The owner opened the branch of a mutant run as a PR.
     MutantBranchOpened {
         /// The run.
         id: i64,
@@ -4769,6 +4777,12 @@ mod tests {
             Request::SubthreadOpen {
                 key: String::from("k-1"),
                 title: None,
+                project: None,
+            },
+            Request::SubthreadOpen {
+                key: String::from("k-2"),
+                title: None,
+                project: Some(String::from("app")),
             },
             Request::SubthreadRename {
                 thread: SubthreadId::new(3).unwrap(),
@@ -4802,6 +4816,7 @@ mod tests {
             title: None,
             phase: SubthreadPhase::Waiting,
             opener: SubthreadOpener::Owner,
+            project: None,
             created_ms: 10,
             active_ms: 20,
             step: None,

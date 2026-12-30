@@ -135,7 +135,8 @@ conversation in the same file waits for the first one, whatever `lg` does.
   its files on its own Sprite, which has one work tree. There one conversation
   writes at a time: the first write of a turn takes it, `run_code` too, and
   another conversation gets an error that names the holder. The end of the
-  turn lets go, or the end of the last job that it left there. Worktrees there need a change in zerg first.
+  turn lets go, or the end of the last job that it left there. A thread with a Sprite of its own shares
+  nothing (see the amendment below).
 
 ## Consequences
 
@@ -160,7 +161,14 @@ conversation in the same file waits for the first one, whatever `lg` does.
 - An approver on Slack or Discord gets the notice of a request of a thread
   since ADR `a-side-thread-asks-in-the-chat`. The pages, `lg approvals` and
   the zerg inbox show it too.
-- A call of a thread that waits for a connect goes on when the owner decides
-  it, not when the account connects.
+- A call of a thread that waits for a connect goes on once the account
+  connects, since ADR `a-side-thread-goes-on-after-a-connect`.
 - The diary, the history and the rhythm read the main chat only. The spend
   counts the threads.
+
+## Amendment: a project Sprite and wakes for a thread
+
+2026-12-28. A thread can have a project Sprite of its own, and then it shares
+no work tree. The end of a job and a failed check now wake the thread that did
+the work. Read
+[ADR: A side thread can have a project Sprite of its own](a-thread-with-its-own-sprite.md).

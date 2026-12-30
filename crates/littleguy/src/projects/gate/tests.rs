@@ -1,5 +1,6 @@
 //! The mutant gate of the project tools, on the rig of the project tests.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use littleguy_stores::SqliteStores;
@@ -7,8 +8,10 @@ use littleguy_stores::mutant_runs::{MutantEnding, MutantRun, Opener, RunState};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::{Gate, PrGate, pr_gate};
-use crate::projects::tests::{Rig, rig_with};
+use super::{Gate, PrGate, old_commit, pr_gate};
+use crate::projects::sprite::tests::{Fake, TOKEN};
+use crate::projects::tests::{Rig, rig_with, sh_git};
+use crate::projects::zerg::Zerg;
 
 pub const BASE_TEST: &str = "use super::*;\n#[test]\nfn adds() { assert_eq!(add(1, 1), 2); }\n";
 
@@ -38,35 +41,37 @@ fn run(state: RunState, verdict: Option<&str>) -> MutantRun {
     }
 }
 
+/// What the PR body says of run 4, whose PR opens.
+fn says(gate: PrGate) -> String {
+    let PrGate::Open {
+        run: Some(4),
+        says: Some(line),
+    } = gate
+    else {
+        panic!("{gate:?} does not open run 4");
+    };
+    line
+}
+
 #[test]
 fn open_pr_follows_the_verdict_of_the_head() {
     let head = "0123456789abcdef";
-    assert_eq!(pr_gate(None, head), PrGate::Open(None));
+    assert_eq!(pr_gate(None, head), PrGate::PLAIN);
     // A run of another head does not bind the branch.
     assert_eq!(
         pr_gate(Some(&run(RunState::Queued, None)), "other"),
-        PrGate::Open(None)
+        PrGate::PLAIN
     );
     assert_eq!(
         pr_gate(Some(&run(RunState::Superseded, None)), head),
-        PrGate::Open(None)
+        PrGate::PLAIN
     );
+    // A run that still measures holds nothing up.
     for state in [RunState::Queued, RunState::Running] {
-        let PrGate::Refuse(why) = pr_gate(Some(&run(state, None)), head) else {
-            panic!("{state:?} opens");
-        };
-        assert!(why.contains("the mutant gate is measuring"), "{why}");
+        let line = says(pr_gate(Some(&run(state, None)), head));
+        assert!(line.contains("still measuring"), "{line}");
     }
-    let mut capped = run(RunState::Queued, None);
-    capped.note = String::from("waits for the daily cap of mutant runs");
-    let PrGate::Refuse(why) = pr_gate(Some(&capped), head) else {
-        panic!("a capped run opens");
-    };
-    assert!(why.contains("daily cap"), "{why}");
-    let PrGate::Open(Some((4, line))) = pr_gate(Some(&run(RunState::Done, Some("gain"))), head)
-    else {
-        panic!("a gain does not open");
-    };
+    let line = says(pr_gate(Some(&run(RunState::Done, Some("gain"))), head));
     assert!(line.starts_with("Mutant gate: gain."), "{line}");
     assert!(line.contains("6 mutants counted"), "{line}");
     let PrGate::Refuse(why) = pr_gate(Some(&run(RunState::Done, Some("no_gain"))), head) else {
@@ -75,25 +80,20 @@ fn open_pr_follows_the_verdict_of_the_head() {
     assert!(why.contains("no gain"), "{why}");
     assert!(why.contains("replace > with =="), "{why}");
     assert!(why.contains("anyway"), "{why}");
-    let PrGate::Open(Some((_, line))) =
-        pr_gate(Some(&run(RunState::Done, Some("unmeasured"))), head)
-    else {
-        panic!("unmeasured does not open");
-    };
+    let line = says(pr_gate(
+        Some(&run(RunState::Done, Some("unmeasured"))),
+        head,
+    ));
     assert!(line.contains("unmeasured"), "{line}");
     assert!(line.contains("cargo-mutants"), "{line}");
 }
 
-/// A rig whose base holds `src/calc.rs` and its tests, with the gate on.
-pub fn gated(on: bool) -> (Rig, Arc<SqliteStores>, Arc<Notify>) {
-    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-    let wake = Arc::new(Notify::new());
-    let gate = Gate {
-        stores: Arc::clone(&stores),
-        wake: Arc::clone(&wake),
-    };
-    let rig = rig_with(
-        false,
+/// A rig whose base holds `src/calc.rs` and its tests, on a project Sprite
+/// of a fake zerg. `on` turns the gate on.
+pub async fn gated(on: bool) -> (Rig, Arc<SqliteStores>, Arc<Notify>, Fake) {
+    gated_with(
+        on,
+        true,
         &[
             ("Cargo.toml", "[package]\nname = \"app\"\n"),
             (
@@ -102,19 +102,47 @@ pub fn gated(on: bool) -> (Rig, Arc<SqliteStores>, Arc<Notify>) {
             ),
             ("src/calc/tests.rs", BASE_TEST),
         ],
-        |mut config| {
-            config.mutants.on = on;
-            config
-        },
-        |projects| projects.with_gate(gate),
-    );
-    (rig, stores, wake)
+    )
+    .await
 }
 
-pub async fn push(rig: &Rig, topic: &str, files: &[(&str, &str)]) -> Value {
+/// [`gated`] with the files of `seed`. `sprite` says whether the project
+/// has a project Sprite.
+pub async fn gated_with(
+    on: bool,
+    sprite: bool,
+    seed: &[(&str, &str)],
+) -> (Rig, Arc<SqliteStores>, Arc<Notify>, Fake) {
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    let wake = Arc::new(Notify::new());
+    let gate = Gate {
+        stores: Arc::clone(&stores),
+        wake: Arc::clone(&wake),
+    };
+    let fake = Fake::start(&tempfile::tempdir().unwrap().keep()).await;
+    let zerg = Zerg::at(&fake.base, String::from(TOKEN)).unwrap();
+    let rig = rig_with(
+        false,
+        seed,
+        |mut config| {
+            config.mutants.on = on;
+            config.projects[0].sprite = sprite;
+            config
+        },
+        |projects| projects.with_gate(gate).with_zerg(zerg),
+    );
+    (rig, stores, wake, fake)
+}
+
+pub async fn push(rig: &Rig, fake: &Fake, topic: &str, files: &[(&str, &str)]) -> Value {
+    push_in(rig, &fake.tree(), topic, files).await
+}
+
+/// Pushes `files` of the work tree `tree`.
+async fn push_in(rig: &Rig, tree: &Path, topic: &str, files: &[(&str, &str)]) -> Value {
     rig.ok("project_sync", json!({"project": "app"})).await;
     for (path, text) in files {
-        let path = rig.checkout().join(path);
+        let path = tree.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
@@ -148,10 +176,11 @@ fn finish(stores: &SqliteStores, id: i64, verdict: &str) {
 }
 
 #[tokio::test]
-async fn a_push_that_changes_tests_queues_a_run_and_open_pr_waits() {
-    let (rig, stores, wake) = gated(true);
+async fn a_push_that_changes_tests_queues_a_run_and_a_no_gain_holds_the_pr() {
+    let (rig, stores, wake, fake) = gated(true).await;
     let pushed = push(
         &rig,
+        &fake,
         "calc",
         &[(
             "src/calc/tests.rs",
@@ -171,9 +200,6 @@ async fn a_push_that_changes_tests_queues_a_run_and_open_pr_waits() {
     assert_eq!(queued.head, pushed["commit"].as_str().unwrap());
     assert_eq!(queued.files, vec!["src/calc.rs"]);
     assert_eq!(queued.tests, vec!["src/calc/tests.rs"]);
-    let why = open(&rig, "calc").await.unwrap_err().to_string();
-    assert!(why.contains("the mutant gate is measuring"), "{why}");
-    assert_eq!(rig.api.calls.lock().unwrap().len(), 0);
     // The status shows the run to the agent.
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     assert_eq!(status["mutant_gate"][0]["state"], "queued", "{status}");
@@ -190,10 +216,52 @@ async fn a_push_that_changes_tests_queues_a_run_and_open_pr_waits() {
 }
 
 #[tokio::test]
+async fn open_pr_waits_for_no_run() {
+    let (rig, stores, _wake, fake) = gated(true).await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
+    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    let note = pushed["mutant_gate"]["note"].as_str().unwrap();
+    assert!(note.contains("Do not wait"), "{note}");
+    assert!(
+        pushed["next"].as_str().unwrap().starts_with("open a PR"),
+        "{pushed}"
+    );
+    let opened = open(&rig, "calc").await.unwrap();
+    let calls = rig.api.calls.lock().unwrap().clone();
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    let text = body["body"].as_str().unwrap();
+    assert!(text.contains("still measuring"), "{text}");
+    // The run knows its PR, and it still ends with a verdict.
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert_eq!(run.pr_url.as_deref(), opened["url"].as_str());
+    finish(&stores, id, "no_gain");
+}
+
+#[tokio::test]
+async fn a_project_with_no_sprite_runs_nothing_and_says_so() {
+    let (rig, stores, _wake, _fake) =
+        gated_with(true, false, &[("src/calc.rs", "pub fn a() {}\n")]).await;
+    let tree = rig.checkout();
+    let pushed = push_in(&rig, &tree, "calc", &[("tests/x.rs", "// one\n")]).await;
+    let note = pushed["mutant_gate"]["note"].as_str().unwrap();
+    assert!(note.contains("no Sprite of its own"), "{note}");
+    assert_eq!(stores.mutant_runs(None, 10).unwrap(), Vec::new());
+    open(&rig, "calc").await.unwrap();
+    // A branch with no test change says nothing of the gate.
+    push_in(&rig, &tree, "code", &[("src/calc.rs", "pub fn b() {}\n")]).await;
+    std::fs::remove_file(tree.join("tests/x.rs")).ok();
+    let calls = rig.api.calls.lock().unwrap().clone();
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    let text = body["body"].as_str().unwrap();
+    assert!(text.contains("no Sprite of its own"), "{text}");
+}
+
+#[tokio::test]
 async fn a_gain_opens_the_pr_and_states_the_verdict() {
-    let (rig, stores, _wake) = gated(true);
+    let (rig, stores, _wake, fake) = gated(true).await;
     let pushed = push(
         &rig,
+        &fake,
         "calc",
         &[("tests/more.rs", "#[test]\nfn more() {}\n")],
     )
@@ -221,9 +289,10 @@ async fn a_gain_opens_the_pr_and_states_the_verdict() {
 
 #[tokio::test]
 async fn a_push_with_no_test_change_or_with_the_gate_off_runs_no_gate() {
-    let (rig, stores, _wake) = gated(true);
+    let (rig, stores, _wake, fake) = gated(true).await;
     let pushed = push(
         &rig,
+        &fake,
         "code",
         &[(
             "src/calc.rs",
@@ -235,8 +304,8 @@ async fn a_push_with_no_test_change_or_with_the_gate_off_runs_no_gate() {
     open(&rig, "code").await.unwrap();
     assert_eq!(stores.mutant_runs(None, 10).unwrap(), Vec::new());
 
-    let (rig, stores, _wake) = gated(false);
-    let pushed = push(&rig, "calc", &[("src/calc/tests.rs", "// none\n")]).await;
+    let (rig, stores, _wake, fake) = gated(false).await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// none\n")]).await;
     assert!(pushed.get("mutant_gate").is_none(), "{pushed}");
     open(&rig, "calc").await.unwrap();
     assert_eq!(stores.mutant_runs(None, 10).unwrap(), Vec::new());
@@ -244,10 +313,11 @@ async fn a_push_with_no_test_change_or_with_the_gate_off_runs_no_gate() {
 
 #[tokio::test]
 async fn the_old_arm_puts_back_the_tests_of_the_base() {
-    let (rig, stores, _wake) = gated(true);
+    let (rig, stores, _wake, fake) = gated(true).await;
     let changed = "use super::*;\n#[test]\nfn adds() { assert_eq!(add(2, 3), 5); }\n";
     let pushed = push(
         &rig,
+        &fake,
         "calc",
         &[
             ("src/calc/tests.rs", changed),
@@ -262,14 +332,8 @@ async fn the_old_arm_puts_back_the_tests_of_the_base() {
     .await;
     let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
     let run = stores.mutant_run(id).unwrap().unwrap();
-    let root = rig.dir.join(".mutants-test");
-    let project = rig.projects.config.project("app").unwrap().clone();
-    let (new, old) = rig
-        .projects
-        .build_arms(&project, &run, &root)
-        .await
-        .unwrap();
-    let read = |dir: &std::path::Path, path: &str| std::fs::read_to_string(dir.join(path)).ok();
+    let (new, old) = arms(&rig, &run).await;
+    let read = |commit: &str, path: &str| show(&rig, commit, path);
     // The source is the head in both arms.
     assert_eq!(read(&new, "src/calc.rs"), read(&old, "src/calc.rs"));
     assert!(read(&new, "src/calc.rs").unwrap().contains("a + b + 0"));
@@ -283,15 +347,26 @@ async fn the_old_arm_puts_back_the_tests_of_the_base() {
     // A bench that the branch adds is not in old.
     assert!(read(&new, "benches/speed.rs").is_some());
     assert!(read(&old, "benches/speed.rs").is_none());
-    // The checkout and its index stay as they were.
-    let status = rig.ok("project_status", json!({"project": "app"})).await;
-    assert_eq!(status["changed"], json!([]), "{status}");
+}
+
+/// The commits of the new and the old arm of `run`.
+async fn arms(rig: &Rig, run: &MutantRun) -> (String, String) {
+    let project = rig.projects.config.project("app").unwrap();
+    let git = rig.projects.shared_git(project);
+    (run.head.clone(), old_commit(&git, run).await.unwrap())
+}
+
+/// The file `path` of `commit` in the git folder of the project.
+fn show(rig: &Rig, commit: &str, path: &str) -> Option<String> {
+    let git = |args: &[&str]| sh_git(&rig.dir, &[&["--git-dir", ".git/app"], args].concat());
+    let listed = git(&["ls-tree", "--name-only", commit, path]);
+    (!listed.is_empty()).then(|| git(&["show", &format!("{commit}:{path}")]))
 }
 
 #[tokio::test]
 async fn the_owner_opens_a_no_gain_branch_anyway_once() {
-    let (rig, stores, _wake) = gated(true);
-    let pushed = push(&rig, "calc", &[("src/calc/tests.rs", "// none\n")]).await;
+    let (rig, stores, _wake, fake) = gated(true).await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// none\n")]).await;
     let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
     // A run that still measures does not open.
     let why = rig.projects.open_anyway(id).await.unwrap_err();
@@ -320,11 +395,11 @@ async fn the_owner_opens_a_no_gain_branch_anyway_once() {
 
 #[tokio::test]
 async fn the_owner_cannot_open_a_run_that_a_newer_push_replaces() {
-    let (rig, stores, _wake) = gated(true);
-    let first = push(&rig, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
+    let (rig, stores, _wake, fake) = gated(true).await;
+    let first = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
     let old = first["mutant_gate"]["run"].as_i64().unwrap();
     finish(&stores, old, "no_gain");
-    let second = push(&rig, "calc", &[("src/calc/tests.rs", "// two\n")]).await;
+    let second = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// two\n")]).await;
     let new = second["mutant_gate"]["run"].as_i64().unwrap();
     assert_ne!(old, new);
     let why = rig.projects.open_anyway(old).await.unwrap_err();
@@ -334,9 +409,9 @@ async fn the_owner_cannot_open_a_run_that_a_newer_push_replaces() {
 
 #[tokio::test]
 async fn the_old_arm_brings_back_a_test_that_the_branch_deletes() {
-    let (rig, stores, _wake) = gated(true);
+    let (rig, stores, _wake, fake) = gated(true).await;
     rig.ok("project_sync", json!({"project": "app"})).await;
-    std::fs::remove_file(rig.checkout().join("src/calc/tests.rs")).unwrap();
+    std::fs::remove_file(fake.tree().join("src/calc/tests.rs")).unwrap();
     let pushed = rig
         .ok(
             "propose_branch",
@@ -345,40 +420,18 @@ async fn the_old_arm_brings_back_a_test_that_the_branch_deletes() {
         .await;
     let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
     let run = stores.mutant_run(id).unwrap().unwrap();
-    let root = rig.dir.join(".mutants-drop");
-    let project = rig.projects.config.project("app").unwrap().clone();
-    let (new, old) = rig
-        .projects
-        .build_arms(&project, &run, &root)
-        .await
-        .unwrap();
-    assert!(!new.join("src/calc/tests.rs").exists());
+    let (new, old) = arms(&rig, &run).await;
+    assert_eq!(show(&rig, &new, "src/calc/tests.rs"), None);
     assert_eq!(
-        std::fs::read_to_string(old.join("src/calc/tests.rs")).unwrap(),
-        BASE_TEST
+        show(&rig, &old, "src/calc/tests.rs").as_deref(),
+        Some(BASE_TEST)
     );
 }
 
 #[tokio::test]
-async fn an_arm_needs_a_checkout() {
-    let (rig, stores, _wake) = gated(true);
-    let pushed = push(&rig, "calc", &[("src/calc/tests.rs", "// none\n")]).await;
-    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
-    let run = stores.mutant_run(id).unwrap().unwrap();
-    std::fs::remove_dir_all(rig.dir.join(".git/app")).unwrap();
-    let project = rig.projects.config.project("app").unwrap().clone();
-    let why = rig
-        .projects
-        .build_arm(&project, &run, &rig.dir.join(".m"), super::Arm::New)
-        .await
-        .unwrap_err();
-    assert!(why.contains("is not checked out"), "{why}");
-}
-
-#[tokio::test]
 async fn open_pr_refuses_a_branch_that_moved_after_its_run() {
-    let (rig, stores, _wake) = gated(true);
-    let pushed = push(&rig, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
+    let (rig, stores, _wake, fake) = gated(true).await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
     let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
     finish(&stores, id, "no_gain");
     // The branch moves with no push of the tools, as a fetch of a push
@@ -388,7 +441,7 @@ async fn open_pr_refuses_a_branch_that_moved_after_its_run() {
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .env("GIT_DIR", rig.dir.join(".git/app"))
-            .env("GIT_WORK_TREE", rig.checkout())
+            .env("GIT_WORK_TREE", fake.tree())
             .output()
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
@@ -405,10 +458,10 @@ async fn open_pr_refuses_a_branch_that_moved_after_its_run() {
 
 #[tokio::test]
 async fn the_status_shows_the_newest_run_of_each_branch() {
-    let (rig, _stores, _wake) = gated(true);
-    push(&rig, "a", &[("src/calc/tests.rs", "// one\n")]).await;
-    let second = push(&rig, "a", &[("src/calc/tests.rs", "// two\n")]).await;
-    push(&rig, "b", &[("src/calc/tests.rs", "// three\n")]).await;
+    let (rig, _stores, _wake, fake) = gated(true).await;
+    push(&rig, &fake, "a", &[("src/calc/tests.rs", "// one\n")]).await;
+    let second = push(&rig, &fake, "a", &[("src/calc/tests.rs", "// two\n")]).await;
+    push(&rig, &fake, "b", &[("src/calc/tests.rs", "// three\n")]).await;
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     let runs = status["mutant_gate"].as_array().unwrap();
     assert_eq!(runs.len(), 2, "{status}");

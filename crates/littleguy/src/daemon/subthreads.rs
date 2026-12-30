@@ -41,14 +41,20 @@ use crate::protocol::{
 use crate::subthreads::lookup::MainChat;
 use crate::subthreads::{Files, Seat, name_from, system_tail};
 
+#[cfg(feature = "thread-connects")]
+mod connects;
 mod files;
 #[cfg(feature = "thread-notices")]
 mod notices;
 mod report;
 pub(super) mod tools;
+#[cfg(any(feature = "jobs", feature = "projects"))]
+mod wakes;
 
 #[cfg(feature = "thread-notices")]
 pub(super) use notices::beside as press_beside;
+#[cfg(all(feature = "jobs", any(test, feature = "project-sprite")))]
+pub(super) use wakes::JobBell;
 
 /// The folder of the threads, beside the database of the main chat.
 const FOLDER: &str = "threads";
@@ -133,12 +139,13 @@ pub(super) struct Folders {
     pub(super) skills: Option<PathBuf>,
 }
 
-/// The config of a side thread: the config of the main chat without the
+/// The config of the side thread `id`, which has a project Sprite of its own
+/// for `project`: the config of the main chat without the
 /// parts that act on their own or take messages. Those stay with the main
 /// chat. The approver stays, so a chat service asks for a decision of a
 /// thread. A build without `thread-notices` asks only on the pages and the
 /// command line.
-fn config_for(main: &Config, id: SubthreadId) -> Config {
+fn config_for(main: &Config, id: SubthreadId, project: Option<&str>) -> Config {
     let mut config = main.clone();
     config.brief = None;
     config.heartbeat = None;
@@ -149,7 +156,7 @@ fn config_for(main: &Config, id: SubthreadId) -> Config {
     if !cfg!(feature = "thread-notices") {
         config.approvals.approver = None;
     }
-    config.system.push_str(&system_tail(id));
+    config.system.push_str(&system_tail(id, project));
     config
 }
 
@@ -178,10 +185,19 @@ impl Seed {
     }
 
     /// The daemon of `thread` on its file `db`.
-    fn open(&self, thread: &Subthread, db: &Path, stores: &SqliteStores) -> Result<Daemon> {
-        let config = config_for(&self.view.config, thread.id);
+    fn open(
+        &self,
+        thread: &Subthread,
+        db: &Path,
+        stores: &SqliteStores,
+        host: &Arc<Threads>,
+    ) -> Result<Daemon> {
+        #[cfg(not(feature = "jobs"))]
+        let _ = host;
+        let config = config_for(&self.view.config, thread.id, thread.project.as_deref());
         let seat = Seat {
             id: thread.id,
+            project: thread.project.clone(),
             #[cfg(feature = "refine")]
             home_db: self.view.db.clone(),
             stores: Arc::new(stores.for_subthread(thread.id)),
@@ -194,6 +210,8 @@ impl Seed {
             holds: Arc::clone(&self.seat.holds),
             #[cfg(feature = "jobs")]
             jobs: self.seat.jobs.clone(),
+            #[cfg(feature = "jobs")]
+            job_waker: Arc::new(wakes::JobBell::new(HostLink::to(host), stores, thread.id)),
             #[cfg(feature = "followups")]
             wake_links: self.seat.wake_links.clone(),
             #[cfg(feature = "mutants")]
@@ -377,6 +395,14 @@ type Slot = Arc<tokio::sync::Mutex<Option<Running>>>;
 pub struct HostLink(Arc<OnceLock<Weak<Threads>>>);
 
 impl HostLink {
+    /// The link to `threads`.
+    #[cfg(feature = "jobs")]
+    pub(super) fn to(threads: &Arc<Threads>) -> Self {
+        let link = Self::default();
+        link.set(threads);
+        link
+    }
+
     /// Points the link at `threads`. A second call changes nothing.
     fn set(&self, threads: &Arc<Threads>) {
         let _ = self.0.set(Arc::downgrade(threads));
@@ -412,6 +438,10 @@ pub struct Threads {
     /// The tries of each notice that did not go out.
     #[cfg(feature = "thread-notices")]
     notices: Mutex<BTreeMap<SubthreadId, notices::Tries>>,
+    /// The account that each thread waits for. A restart reads it again
+    /// from the file.
+    #[cfg(feature = "thread-connects")]
+    connects: Mutex<BTreeMap<SubthreadId, connects::Wanted>>,
     /// The profile that the run of each closed thread read last. A daemon
     /// takes it at its open, so a lost close leaves none.
     profiles: Mutex<BTreeMap<SubthreadId, Profile>>,
@@ -442,6 +472,8 @@ impl Default for Threads {
             wakes: Mutex::default(),
             #[cfg(feature = "thread-notices")]
             notices: Mutex::default(),
+            #[cfg(feature = "thread-connects")]
+            connects: Mutex::default(),
             profiles: Mutex::default(),
             settled: tokio::sync::Mutex::default(),
             starts: tokio::sync::Mutex::default(),
@@ -472,10 +504,26 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
             Opener::Owner => SubthreadOpener::Owner,
             Opener::Assistant => SubthreadOpener::Assistant,
         },
+        project: thread.project.clone(),
         created_ms: thread.created_ms,
         active_ms: thread.active_ms,
         step: None,
     }
+}
+
+/// Whether `config` has the project `name` with a project Sprite.
+#[cfg(feature = "project-sprite")]
+fn on_a_sprite(config: &Config, name: &str) -> bool {
+    let projects = config.projects.as_ref();
+    projects
+        .and_then(|projects| projects.project(name))
+        .is_some_and(|project| project.sprite)
+}
+
+/// A build without project Sprites gives none to a thread.
+#[cfg(not(feature = "project-sprite"))]
+const fn on_a_sprite(_: &Config, _: &str) -> bool {
+    false
 }
 
 /// An error answer.
@@ -679,7 +727,18 @@ impl Threads {
     /// Drives each thread when it is due, until the host stops. It runs
     /// beside the loop of the main chat, so a long turn there holds up no
     /// deadline and no notice of a thread.
+    ///
+    /// The look for the accounts can wait for a remote, so it has a clock
+    /// of its own.
     pub(super) async fn wake_forever(self: Arc<Self>) {
+        #[cfg(feature = "thread-connects")]
+        tokio::join!(Arc::clone(&self).watch_connects(), self.wake_on_time());
+        #[cfg(not(feature = "thread-connects"))]
+        self.wake_on_time().await;
+    }
+
+    /// The clock of [`Self::wake_forever`].
+    async fn wake_on_time(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(super::TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -796,10 +855,9 @@ impl Threads {
         let (ready, opened) = oneshot::channel();
         // Boxed, so the future of each caller stays small. The loop holds
         // the Sprite itself, because it lets go while it waits.
-        let task = tokio::spawn(Box::pin(Arc::clone(self).run(
-            id,
-            (tx.downgrade(), rx),
-            ready,
+        let task = tokio::spawn(Box::pin(crate::telemetry::in_session(
+            self.session_of(id),
+            Arc::clone(self).run(id, (tx.downgrade(), rx), ready),
         )));
         let parts = opened.await.context("the side thread did not open")??;
         *running = Some(Running {
@@ -809,6 +867,29 @@ impl Threads {
         });
         drop(running);
         Ok((Handle::on(tx, uid, Arc::clone(&parts.live)), parts))
+    }
+
+    /// The coding session that the thread `id` is: one that has a project
+    /// Sprite of its own. An unknown thread is none, and its open says so.
+    fn session_of(&self, id: SubthreadId) -> Option<crate::telemetry::CodingSession> {
+        let (seed, thread, _) = self.known(id).ok()?;
+        let project = thread.project?;
+        #[cfg(feature = "projects")]
+        let repository = seed
+            .view
+            .config
+            .projects
+            .as_ref()
+            .and_then(|config| config.project(&project))
+            .map(|project| project.repo.clone());
+        #[cfg(not(feature = "projects"))]
+        let repository = None;
+        #[cfg(not(feature = "projects"))]
+        let _ = (seed, project);
+        Some(crate::telemetry::CodingSession {
+            name: format!("session-{}", id.get()),
+            repository,
+        })
     }
 
     /// The loop of the thread `id`: it opens the daemon, says so on
@@ -854,6 +935,8 @@ impl Threads {
             let Sent { job, from, at } = match next {
                 Next::Job(sent) => *sent,
                 Next::Drive => {
+                    #[cfg(feature = "thread-connects")]
+                    Box::pin(self.go_on(&mut daemon, &stores, id)).await;
                     self.settle(&mut daemon, &stores, id).await;
                     continue;
                 }
@@ -903,10 +986,15 @@ impl Threads {
         let Ok(seed) = self.seed() else {
             return;
         };
-        if daemon.waiting.is_some() {
+        let Some(thread) = daemon
+            .kit
+            .seat
+            .as_ref()
+            .filter(|_| daemon.waiting.is_none())
+        else {
             return;
-        }
-        let next = config_for(&seed.view.config, id);
+        };
+        let next = config_for(&seed.view.config, id, thread.project.as_deref());
         if next == daemon.kit.config {
             return;
         }
@@ -1009,7 +1097,7 @@ impl Threads {
     /// Opens the daemon of the thread `id`. The third part ships its file
     /// until it drops.
     async fn open(
-        &self,
+        self: &Arc<Self>,
         id: SubthreadId,
     ) -> Result<(Daemon, Arc<SqliteStores>, Option<Box<dyn Send>>)> {
         let seed = self.seed()?;
@@ -1018,7 +1106,7 @@ impl Threads {
             .subthread(id)?
             .with_context(|| format!("no side thread {id}"))?;
         let db = self.level(&seed, &thread).await?;
-        let mut daemon = seed.open(&thread, &db, &stores)?;
+        let mut daemon = seed.open(&thread, &db, &stores, self)?;
         #[cfg(test)]
         self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let read = self
@@ -1198,7 +1286,12 @@ impl Threads {
         ) {
             return Ok(false);
         }
-        stores.begin_turn(id, ask.attended, true)?;
+        // The main chat asks only its own threads. In a thread of the owner,
+        // the message is a wake of that thread, and the owner reads it there.
+        let owes = stores
+            .subthread(id)?
+            .is_some_and(|thread| thread.opener == Opener::Assistant);
+        stores.begin_turn(id, ask.attended, owes)?;
         daemon.kit.presence.turn.watch(ask.attended);
         if let Some(name) = name_from(&ask.text) {
             stores.name_subthread(id, &name, true)?;
@@ -1240,6 +1333,8 @@ impl Threads {
         }
         #[cfg(feature = "thread-notices")]
         self.mind_notice(daemon, id);
+        #[cfg(feature = "thread-connects")]
+        self.mind_connect(daemon, id);
         daemon.publish();
         let event = if daemon.waiting.is_some() {
             Event::Ask
@@ -1276,7 +1371,11 @@ impl Threads {
         let answer = match request {
             Request::Subthreads => self.listing(),
             Request::SubthreadShow { thread } => self.show(*thread),
-            Request::SubthreadOpen { key, title } => self.open_new(key, title.as_deref()),
+            Request::SubthreadOpen {
+                key,
+                title,
+                project,
+            } => self.open_new(key, title.as_deref(), project.as_deref()),
             Request::SubthreadRename { thread, title } => self.rename(*thread, title),
             Request::SubthreadArchive { thread } => {
                 let answer = self.shift(*thread, Event::Archive);
@@ -1379,14 +1478,21 @@ impl Threads {
         ))
     }
 
-    /// Opens a thread of the owner.
-    fn open_new(&self, key: &str, title: Option<&str>) -> Result<Response> {
-        let stores = self
-            .seed()?
-            .stores(true)?
-            .context("the memory store is off")?;
+    /// Opens a thread of the owner. With `project`, it has a project Sprite
+    /// of its own there, which zerg makes.
+    fn open_new(&self, key: &str, title: Option<&str>, project: Option<&str>) -> Result<Response> {
+        let seed = self.seed()?;
+        if let Some(name) = project
+            && !on_a_sprite(&seed.view.config, name)
+        {
+            return Ok(refused(format!(
+                "`{name}` is not a project with a project Sprite here"
+            )));
+        }
+        let stores = seed.stores(true)?.context("the memory store is off")?;
         let title = title.and_then(name_from);
-        let thread = stores.open_subthread(key, title.as_deref(), Opener::Owner, now_ms())?;
+        let thread =
+            stores.open_subthread(key, title.as_deref(), Opener::Owner, project, now_ms())?;
         Ok(Response::Subthread {
             entry: entry_of(&thread),
         })

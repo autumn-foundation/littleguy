@@ -18,6 +18,7 @@ use smop::prelude::*;
 
 mod answers;
 mod pages;
+mod replica;
 mod threads;
 
 /// A valgrind tool that the harness can run.
@@ -110,6 +111,13 @@ pub struct DaemonArgs {
     /// fills of the vector index of the memory.
     #[arg(long)]
     pub restart: bool,
+    /// Give the owner a replica in a folder, as each agent of zerg has one.
+    /// `lg` then ships its files while it runs, also while it idles. The
+    /// build adds the `durability` feature. The summary prints the cost of
+    /// one ship of the memory. A ship comes every 30 seconds, so add
+    /// `--idle`.
+    #[arg(long)]
+    pub durable: bool,
     /// How many seconds the daemon may take to open its socket. Valgrind
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
@@ -232,15 +240,17 @@ pub const ALLOCATOR_FEATURE: &str = "mimalloc";
 /// features of the crate. DHAT and memcheck replace the allocator of the C
 /// library, so they see no call of mimalloc. Their build keeps each default
 /// feature but the allocator. Callgrind counts any allocator, so its build
-/// is the build that an owner runs.
-pub fn feature_args(tool: Tool, defaults: &[String]) -> Vec<String> {
+/// is the build that an owner runs. Each build adds the features of `more`.
+pub fn feature_args(tool: Tool, defaults: &[String], more: &[&str]) -> Vec<String> {
     match tool {
-        Tool::Callgrind => Vec::new(),
+        Tool::Callgrind if more.is_empty() => Vec::new(),
+        Tool::Callgrind => vec![String::from("--features"), more.join(",")],
         Tool::Dhat | Tool::Memcheck => {
             let kept: Vec<&str> = defaults
                 .iter()
                 .map(String::as_str)
                 .filter(|feature| *feature != ALLOCATOR_FEATURE)
+                .chain(more.iter().copied())
                 .collect();
             vec![
                 String::from("--no-default-features"),
@@ -262,10 +272,12 @@ fn lg_defaults(root: &Path) -> Result<Vec<String>> {
 
 /// Builds `lg` in the `profiling` profile for `tool` and returns its path.
 pub fn build_lg(root: &Path, tool: Tool) -> Result<PathBuf> {
-    let features = match tool {
-        Tool::Callgrind => Vec::new(),
-        Tool::Dhat | Tool::Memcheck => feature_args(tool, &lg_defaults(root)?),
-    };
+    build_lg_with(root, tool, &[])
+}
+
+/// As [`build_lg`], with the features of `more` too.
+fn build_lg_with(root: &Path, tool: Tool, more: &[&str]) -> Result<PathBuf> {
+    let features = feature_args(tool, &lg_defaults(root)?, more);
     sh::cargo()
         .args([
             "build",
@@ -376,7 +388,12 @@ fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<String> {
 /// it, and writes a summary beside the profile.
 pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
-    let lg = build_lg(root, args.tool)?;
+    let more: &[&str] = if args.durable {
+        &[replica::FEATURE]
+    } else {
+        &[]
+    };
+    let lg = build_lg_with(root, args.tool, more)?;
     let out = out_dir(root);
     fs::create_dir_all(&out)?;
     let home = out.join("home");
@@ -388,6 +405,9 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     let mut text = String::from(DAEMON_CONFIG);
     if args.pages > 0 {
         text = pages::at_a_free_port(&text)?;
+    }
+    if args.durable {
+        text.push_str(&replica::section(&home.join("replica")));
     }
     fs::write_string(&config, text)?;
     let socket = home.join("lg.sock");
@@ -811,6 +831,7 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
                 .chain(read_lines(&tree))
                 .chain(pages::lines(&tree, args.pages))
                 .chain(threads::lines(&tree, args.thread))
+                .chain(replica::lines(&tree))
             {
                 let _ = writeln!(head, "{line}");
             }
@@ -941,7 +962,7 @@ mod tests {
     #[test]
     fn callgrind_builds_the_lg_that_an_owner_runs() {
         assert_eq!(
-            feature_args(Tool::Callgrind, &defaults()),
+            feature_args(Tool::Callgrind, &defaults(), &[]),
             Vec::<String>::new()
         );
     }
@@ -950,12 +971,28 @@ mod tests {
     fn dhat_and_memcheck_build_lg_on_the_allocator_of_the_c_library() {
         for tool in [Tool::Dhat, Tool::Memcheck] {
             assert_eq!(
-                feature_args(tool, &defaults()),
+                feature_args(tool, &defaults(), &[]),
                 ["--no-default-features", "--features", "web,skills"],
                 "{}",
                 tool.name()
             );
         }
+    }
+
+    #[test]
+    fn a_build_adds_the_features_that_it_is_asked_for() {
+        assert_eq!(
+            feature_args(Tool::Callgrind, &defaults(), &[replica::FEATURE]),
+            ["--features", "durability"]
+        );
+        assert_eq!(
+            feature_args(Tool::Dhat, &defaults(), &[replica::FEATURE]),
+            [
+                "--no-default-features",
+                "--features",
+                "web,skills,durability"
+            ]
+        );
     }
 
     #[test]

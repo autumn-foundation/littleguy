@@ -193,7 +193,9 @@ where
 }
 
 /// The trace context of the current span, as `traceparent` and
-/// `tracestate`.
+/// `tracestate`, and the coding session of the turn as `baggage`. A server
+/// sees one trace for each message, so the baggage says which messages are
+/// one session.
 pub(super) fn read_context() -> Vec<(String, String)> {
     struct Fields(Vec<(String, String)>);
     impl Injector for Fields {
@@ -204,6 +206,10 @@ pub(super) fn read_context() -> Vec<(String, String)> {
     let cx = tracing::Span::current().context();
     let mut fields = Fields(Vec::new());
     TraceContextPropagator::new().inject_context(&cx, &mut fields);
+    if let Some(session) = super::session_now() {
+        // The name is `session-<number>`, so it needs no encoding.
+        fields.set("baggage", format!("lg.session={session}"));
+    }
     fields.0
 }
 

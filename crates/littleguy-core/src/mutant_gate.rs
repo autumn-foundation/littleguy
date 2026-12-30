@@ -200,10 +200,6 @@ pub const fn verdict(baseline_ok: bool, counted: u32, lost: u32, gained: u32) ->
 /// can come from a test that no arm built. So such a run can show a gain, and
 /// it never holds a branch back.
 #[must_use]
-#[expect(
-    clippy::match_wildcard_for_single_variants,
-    reason = "Verus reads the same match"
-)]
 pub const fn part_verdict(baseline_ok: bool, counted: u32, lost: u32, gained: u32) -> Verdict {
     // mirror-begin part_verdict
     match verdict(baseline_ok, counted, lost, gained) {

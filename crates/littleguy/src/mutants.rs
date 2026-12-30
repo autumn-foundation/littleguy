@@ -756,7 +756,8 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
     let measured = walk(stores, settings, run, &mut progress).await?;
     Ok(match measured {
         Measured::Ended(mut ending) if progress.small => {
-            ending.reason = format!("{SMALL} {}", ending.reason).trim_end().to_owned();
+            let gap = if ending.reason.is_empty() { "" } else { " " };
+            ending.reason = format!("{SMALL}{gap}{}", ending.reason);
             Measured::Ended(ending)
         }
         measured => measured,

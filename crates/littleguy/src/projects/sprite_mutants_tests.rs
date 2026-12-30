@@ -449,7 +449,10 @@ async fn a_list_of_long_names_reads_whole() {
     // A full last page is not the end of the list by itself.
     let line = "n".repeat(super::PAGE_BYTES / 4 - 1);
     std::fs::write(&path, format!("{line}\n").repeat(4)).unwrap();
-    assert_eq!(steps.names(&run.project, "full").await.unwrap(), [&*line; 4]);
+    assert_eq!(
+        steps.names(&run.project, "full").await.unwrap(),
+        [&*line; 4]
+    );
 
     // No page can hold this name, so the read ends and does not turn.
     std::fs::write(&path, "n".repeat(super::PAGE_BYTES + 1)).unwrap();

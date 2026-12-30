@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use super::Projects;
 use super::git::{Git, TempIndex};
 use super::sprite::SYNCED;
-use super::zerg::{JobSeen, RunCall, Zerg, ZergError};
+use super::zerg::{JobSeen, MAX_RUN_STREAM, RunCall, Zerg, ZergError};
 use crate::mutants::{ArmStep, Prepared, Shards, StepError, Steps};
 
 /// The bytes of the bundle in one call. zerg takes 1 MiB of code, and base64
@@ -38,10 +38,11 @@ const CHUNK: usize = 700_000;
 /// The most bytes of a bundle. A branch that adds more is not measured.
 const MAX_BUNDLE: u64 = 64 << 20;
 
-/// The lines of one read of the mutant list. A name has 500 characters at
-/// most, and an answer keeps 256 KiB.
-const PAGE: usize = 500;
-const PAGE_BYTES: usize = 131072;
+/// The bytes of one read of the mutant list. An answer keeps
+/// [`MAX_RUN_STREAM`] bytes, so a page counts bytes and not lines: 500 names
+/// of `autumn-harvest` passed that bound. A letter that the end of a page
+/// cuts comes back up to three bytes long, so a page takes half.
+const PAGE_BYTES: usize = MAX_RUN_STREAM / 2;
 
 /// The most mutants of a list. The sample reads all of them. A cut list
 /// gives a sample of its first files only, so the bound is far over the
@@ -403,30 +404,41 @@ impl SpriteShards {
     }
 
     /// The names of the list that the prepare step wrote.
+    ///
+    /// Each page starts at a line and holds [`PAGE_BYTES`] at most, so its
+    /// end can cut a name. The next page reads that name again.
     async fn names(&self, project: &str, key: &str) -> Result<Vec<String>, StepError> {
         let mut names = Vec::new();
         loop {
             let from = names.len() + 1;
-            let to = (names.len() + PAGE).min(MAX_LISTED);
-            // On the last page, print only the line number of any excess row.
-            // Sampling a prefix would exclude later files from the gate.
-            let stop = if to == MAX_LISTED {
-                format!("{}=;{}q", to + 1, to + 1)
-            } else {
-                format!("{to}q")
-            };
-            let code = format!("{HEAD}sed -n '{from},{to}p;{stop}' -- \"$home/list.txt\"\n");
+            // The redirect fails when the list is gone. A `tail` in a pipe
+            // would hide that, and the list would look empty.
+            let code = format!(
+                "{HEAD}exec <\"$home/list.txt\" || exit 1\n\
+                 tail -n +{from} | head -c {PAGE_BYTES}\n"
+            );
             let page = self
                 .call(project, &format!("{key}:list:{from}"), &code)
                 .await?;
-            let before = names.len();
-            names.extend(page.lines().map(str::to_owned));
+            let last = page.len() < PAGE_BYTES;
+            let end = if last {
+                page.len()
+            } else {
+                page.rfind('\n').map(|at| at + 1).ok_or_else(|| {
+                    StepError::Failed(format!(
+                        "the name of mutant {from} is longer than {PAGE_BYTES} bytes"
+                    ))
+                })?
+            };
+            names.extend(page[..end].lines().map(str::to_owned));
+            // A sample of a prefix would leave the later files out of the
+            // gate.
             if names.len() > MAX_LISTED {
                 return Err(StepError::Refused(format!(
                     "more than {MAX_LISTED} mutants listed; refusing to sample a partial list"
                 )));
             }
-            if names.len() - before < PAGE || names.len() == MAX_LISTED {
+            if last {
                 return Ok(names);
             }
         }

@@ -167,6 +167,22 @@ library changes.
   full build after a restart. It also repairs a folder that an older `lg`
   left damaged, so the first run after the upgrade builds from nothing too.
 
+## Amendment: a page of the list counts bytes
+
+2026-12-30. The list of `autumn-harvest` holds 45,117 mutants in 7.29 MB.
+`lg` read it in pages of 500 lines, and an answer keeps 256 KiB. Page 35 was
+265,163 bytes, so each of the three tries failed with "an answer was too
+long", and the run ended as unmeasured before its first build.
+
+- **A page is 128 KiB.** It starts at a line, and its end can cut a name.
+  `lg` drops the cut name, and the next page reads it whole.
+- **A name longer than a page fails the step,** so a read always ends.
+
+The logs of the first runs with the memory lines came in on the same day.
+With one compiler, the free memory of the project Sprite fell from over 6 GB
+to 866 MB of 8,192 MB in each try. So the memory does run out there, and a
+list that reads does not give `autumn-harvest` a verdict by itself.
+
 ## Amendment: only a run with no gain wakes the agent
 
 2026-12-29. Mark: the littleguy does not need to read the verdict, because

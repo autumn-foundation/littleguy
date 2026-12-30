@@ -59,9 +59,11 @@ async fn an_error_status_is_an_error_and_a_bad_token_is_refused() -> TestResult 
 
     let missing = rest.messages_after("900", "0").await?;
     assert_eq!(missing, Vec::new());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let dead = DiscordRest::new(format!("http://{}", listener.local_addr()?), "token");
-    drop(listener);
+    // The socket holds its port and never listens, so the server of another
+    // test cannot take the port.
+    let silent = tokio::net::TcpSocket::new_v4()?;
+    silent.bind("127.0.0.1:0".parse()?)?;
+    let dead = DiscordRest::new(format!("http://{}", silent.local_addr()?), "token");
     let error = dead.send("1", "x").await.err().ok_or("no error")?;
     assert!(error.to_string().contains("request failed"), "{error}");
     Ok(())

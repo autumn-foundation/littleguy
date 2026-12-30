@@ -9,7 +9,8 @@ use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Outcome;
 use littleguy_core::mutant_plan::ArmReport;
 use littleguy_stores::SqliteStores;
-use littleguy_stores::mutant_runs::{MutantRun, NewMutantRun, RunState};
+use littleguy_stores::mutant_runs::{MAX_TRIES, MutantRun, NewMutantRun, RunState, Start};
+use serde_json::json;
 
 use super::{
     ArmStep, Clock, MAX_STEP_SECS, MIN_STEP_SECS, Pass, Prepared, SHARD, Settings, Shards,
@@ -180,11 +181,12 @@ async fn end_of(steps: &Arc<Fake>) -> MutantRun {
     stores.mutant_run(id).unwrap().unwrap()
 }
 
-#[tokio::test]
-async fn a_run_measures_each_mutant_in_shards_and_wakes_the_agent() {
-    let (rig, stores, id, _zerg) = queued().await;
-    let steps = Fake::new(names(20), ok(gains));
-    let told = Arc::new(Mutex::new(Vec::new()));
+/// The wakes that a run books: the key and the text of each.
+type Told = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The settings of [`setup`], which also keep each wake.
+fn listening(rig: &Rig, steps: &Arc<Fake>) -> (Settings, Told) {
+    let told = Told::default();
     let heard = Arc::clone(&told);
     let settings = Settings {
         alert: Some(Arc::new(move |key: &str, text: &str| {
@@ -193,8 +195,94 @@ async fn a_run_measures_each_mutant_in_shards_and_wakes_the_agent() {
                 .unwrap()
                 .push((key.to_owned(), text.to_owned()));
         })),
-        ..setup(&rig, &steps)
+        ..setup(rig, steps)
     };
+    (settings, told)
+}
+
+#[tokio::test]
+async fn a_run_with_no_gain_wakes_the_agent() {
+    let (rig, stores, id, _zerg) = queued().await;
+    let steps = Fake::new(names(9), ok(misses));
+    let (settings, told) = listening(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0, format!("mutants:{id}"));
+    assert!(told[0].1.contains("found no gain: 9 mutants"), "{told:?}");
+    // No name of the repository goes in the wake.
+    assert!(!told[0].1.contains("replace"), "{told:?}");
+}
+
+/// Opens the PR of the branch while its run waits. GitHub then holds it.
+async fn open_early(rig: &Rig) {
+    let title = json!({"project": "app", "topic": "calc", "title": "Calc", "body": "Why."});
+    rig.call("open_pr", title).await.unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_slice(&rig.api.calls.lock().unwrap()[0].body).unwrap();
+    let pull = json!({"state": "open", "draft": true, "body": sent["body"]});
+    rig.api
+        .answer("/repos/acme/app/pulls/7", 200, pull.to_string());
+}
+
+/// The text of the last call to GitHub, a write to the PR.
+fn pr_text(rig: &Rig) -> String {
+    let last = rig.api.calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.method, "PATCH");
+    String::from_utf8(last.body).unwrap()
+}
+
+/// The PR that opened while the run measured gets the verdict from code.
+#[tokio::test]
+async fn the_end_of_a_run_writes_the_verdict_into_the_open_pr() {
+    let (rig, stores, _id, _zerg) = queued().await;
+    open_early(&rig).await;
+    let steps = Fake::new(names(3), ok(gains));
+    let (settings, told) = listening(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    let text = pr_text(&rig);
+    assert!(text.contains("Mutant gate: gain. 3 mutants"), "{text}");
+    assert!(told.lock().unwrap().is_empty());
+}
+
+/// The store ends a run that stopped too often, with no measure.
+#[tokio::test]
+async fn a_run_that_stopped_too_often_also_tells_its_pr() {
+    let (rig, stores, id, _zerg) = queued().await;
+    open_early(&rig).await;
+    for at in 0..i64::from(MAX_TRIES) {
+        assert_eq!(
+            stores.start_mutant_run(id, at, 100).unwrap(),
+            Start::Started
+        );
+        stores.requeue_running_mutant_runs().unwrap();
+    }
+    let steps = Fake::new(names(3), ok(gains));
+    let settings = setup(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    assert_eq!(steps.kinds().len(), 0);
+    let text = pr_text(&rig);
+    assert!(text.contains("Mutant gate: unmeasured."), "{text}");
+}
+
+#[tokio::test]
+async fn a_run_with_no_verdict_wakes_nobody() {
+    let (rig, stores, id, _zerg) = queued().await;
+    let steps = Fake::new(names(3), |_, _| {
+        Err(StepError::Refused(String::from("zerg refuses")))
+    });
+    let (settings, told) = listening(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+    assert!(told.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_run_measures_each_mutant_in_shards_and_a_gain_wakes_nobody() {
+    let (rig, stores, id, _zerg) = queued().await;
+    let steps = Fake::new(names(20), ok(gains));
+    let (settings, told) = listening(&rig, &steps);
     assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
     assert_eq!(
         steps.kinds(),
@@ -209,12 +297,7 @@ async fn a_run_measures_each_mutant_in_shards_and_wakes_the_agent() {
     let run = stores.mutant_run(id).unwrap().unwrap();
     assert_eq!(run.verdict.as_deref(), Some("gain"));
     assert_eq!((run.counted, run.gained, run.lost), (20, 20, 0));
-    let told = told.lock().unwrap().clone();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].0, format!("mutants:{id}"));
-    assert!(told[0].1.contains("ended: gain. 20 mutants"), "{told:?}");
-    // No name of the repository goes in the wake.
-    assert!(!told[0].1.contains("replace"), "{told:?}");
+    assert!(told.lock().unwrap().is_empty());
     assert_eq!(pass(&stores, &settings, 2_000).await.unwrap(), Pass::Idle);
 }
 

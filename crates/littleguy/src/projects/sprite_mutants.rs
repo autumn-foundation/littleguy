@@ -159,6 +159,11 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 /// own, so the end of the job does not kill it before it did that. A tool
 /// that still runs after two minutes is killed with its whole session.
 ///
+/// `$lines` is each line of a mutant of the shard, as `file:line`. The script
+/// makes a diff of them, because the tool does not apply the names in the
+/// config to each kind of mutant (see [`mutant_plan::lines_of`]). `$small` is
+/// 1 for a build without default features.
+///
 /// A build can take all the memory of the Sprite. The Sprite then answers
 /// nothing and restarts, which also ends the jobs of the agent. So the
 /// script reads the free memory each second, and kills the tool when less
@@ -192,11 +197,22 @@ put "$arm" "$tree" || { echo "the tree of the arm did not check out" >&2; exit 9
 out="$home/out-$arm"
 rm -rf -- "$out" && mkdir -p -- "$out" || exit 1
 printf '%s' "$config" | base64 -d >"$out/run.toml" || exit 1
+printf '%s' "$lines" | base64 -d >"$out/lines" || exit 1
 export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$home/target-$arm"
 export CARGO_BUILD_JOBS="$jobs" RUST_TEST_THREADS="$threads"
 [ "$jobs" -gt 1 ] || export CARGO_INCREMENTAL=0
 cd -- "$home/$arm" || exit 1
+only=()
+if [ -s "$out/lines" ]; then
+  while IFS= read -r at; do
+    file=${at%:*} line=${at##*:}
+    printf -- '--- a/%s\n+++ b/%s\n@@ -%d,0 +%d,1 @@\n+%s\n' \
+      "$file" "$file" $((line - 1)) "$line" "$(sed -n "${line}p" -- "$file")"
+  done <"$out/lines" >"$out/only.diff"
+  only=(--in-diff "$out/only.diff")
+fi
+[ "$small" -eq 0 ] || only+=(--no-default-features)
 waited=0
 memory
 while [ "$free" -lt $((total / 4)) ] && [ "$waited" -lt 600 ]; do
@@ -208,7 +224,7 @@ done
 rm -f -- "$home/whole-$arm" && sync -- "$home"
 (
   trap - INT
-  exec setsid cargo mutants --in-place --no-shuffle --baseline run --config "$out/run.toml" --output "$out"
+  exec setsid cargo mutants --in-place --no-shuffle --baseline run "${only[@]}" --config "$out/run.toml" --output "$out"
 ) >"$out/run.log" 2>&1 9>&- &
 tool=$!
 late=
@@ -494,14 +510,23 @@ impl SpriteShards {
     ) -> Result<ArmReport, StepError> {
         let project = self.project(run)?;
         let config = STANDARD.encode(mutant_plan::tool_config(&run.files, Some(step.names)));
+        let lines = mutant_plan::lines_of(step.names)
+            .unwrap_or_default()
+            .iter()
+            .fold(String::new(), |mut text, (file, line)| {
+                let _ = writeln!(text, "{file}:{line}");
+                text
+            });
         let code = format!(
-            "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} \
-             meminfo={} config={config}\n{HEAD}{ARM}",
+            "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} small={} \
+             lines={} meminfo={} config={config}\n{HEAD}{ARM}",
             step.arm.name(),
             commit(step.tree)?,
             step.limit_secs,
             if step.frugal { 1 } else { 2 },
             if step.frugal { 1 } else { 4 },
+            u8::from(step.small),
+            STANDARD.encode(lines),
             self.meminfo,
         );
         let seen = self

@@ -494,4 +494,46 @@ async fn a_small_step_builds_without_default_features() {
         .map(|line| line.contains(" --no-default-features "))
         .collect();
     assert_eq!(small, [false, true], "{flags}");
+    // The diff names the line of each mutant of the shard, and no other.
+    assert!(flags.lines().all(|line| line.contains(" --in-diff ")));
+    let diff = std::fs::read_to_string(folder(&fake).join("out-new/only.diff")).unwrap();
+    let shown: Vec<&str> = diff.lines().filter(|line| line.starts_with("+ ")).collect();
+    assert_eq!(shown, ["+    a + b", "+    a > 10"], "{diff}");
+}
+
+/// The real tool runs each mutant that deletes a field, unless a diff leaves
+/// it out. Each shard would run all of them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_real_tool_runs_only_the_mutants_of_the_shard() {
+    if !host_has_cargo_mutants() {
+        eprintln!("this host has no cargo-mutants, so the real run is not measured here");
+        return;
+    }
+    let point = "#[derive(Default)]\npub struct P {\n    pub x: i32,\n    pub y: i32,\n}\n\n\
+                 pub fn at() -> P {\n    P {\n        x: 1,\n        y: 2,\n        \
+                 ..P::default()\n    }\n}\n\n";
+    let (rig, stores, _run, fake) = branch(BIG_TEST, true).await;
+    let code = format!("{point}{CALC}");
+    let files = [
+        ("src/calc.rs", code.as_str()),
+        ("src/calc/tests.rs", BIG_TEST),
+    ];
+    let pushed = push(&rig, &fake, "point", &files).await;
+    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    let steps = shards(&rig);
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    let field = |name: &&String| name.contains("delete field");
+    assert_eq!(ready.names.iter().filter(field).count(), 2);
+    let names: Vec<String> = ready.names.iter().filter(field).take(1).cloned().collect();
+    let step = ArmStep {
+        arm: Arm::New,
+        tree: &run.head,
+        names: &names,
+        limit_secs: 60,
+        frugal: false,
+        small: false,
+    };
+    let report = steps.arm(&run, "k:1", step, &|| true).await.unwrap();
+    assert_eq!(report.mutants.keys().collect::<Vec<_>>(), [&names[0]]);
 }

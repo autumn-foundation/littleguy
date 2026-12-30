@@ -64,6 +64,11 @@ const MAX_BASELINE_FAILURES: u32 = 2;
 /// step may wait for the lock of its folder first.
 const MAX_STEP_SECS: u64 = 12_000;
 
+/// What a verdict says first when both arms built without default features.
+const SMALL: &str = "Built without default features, because the whole build needs more memory \
+                     than the project Sprite has. Code behind a default feature, such as \
+                     database code, was not measured.";
+
 /// The shortest step, in seconds, near the end of the time of a run.
 const MIN_STEP_SECS: u64 = 600;
 
@@ -473,7 +478,11 @@ impl Progress {
             "measured {} of {} mutants",
             self.picked.saturating_sub(self.left.len()),
             self.picked
-        )
+        ) + if self.small {
+            " without default features"
+        } else {
+            ""
+        }
     }
 
     /// Whether the arm that runs next has no step behind it. That step
@@ -533,7 +542,12 @@ impl Progress {
 /// The end of a run with the outcomes of `progress`. `stopped` says why the
 /// run ended before its last shard.
 fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
-    let compared = mutant_plan::compare(&progress.old_report, &progress.new);
+    let compare = if progress.small {
+        mutant_plan::compare_part
+    } else {
+        mutant_plan::compare
+    };
+    let compared = compare(&progress.old_report, &progress.new);
     let judged = compared.judgement;
     // A mutant that did not run could show the gain, so a cut run rejects
     // no branch for the lack of one. A lost kill still does. The counts and
@@ -552,6 +566,9 @@ fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
             "{ran} of {} mutants ran, and none of them shows a gain: {why}",
             progress.picked
         );
+        (Verdict::Unmeasured, reason)
+    } else if progress.small && judged.verdict == Verdict::Unmeasured {
+        let reason = format!("{ran} mutants ran, and none of them shows a gain that counts");
         (Verdict::Unmeasured, reason)
     } else {
         (judged.verdict, String::new())
@@ -686,6 +703,11 @@ impl Progress {
                 self.frugal = true;
                 return Ok(why);
             }
+            // Only before an arm is built, so no run mixes two builds.
+            StepError::Memory(why) if !self.small && !self.new.baseline_ok => {
+                self.small = true;
+                return Ok(why);
+            }
             StepError::Unwatched(why) if self.unwatched < MAX_UNWATCHED => {
                 self.unwatched += 1;
                 return Ok(why);
@@ -727,8 +749,27 @@ impl Progress {
     }
 }
 
-/// Runs the steps of `run` from its saved progress, and judges it.
+/// Runs the steps of `run` from its saved progress, and judges it. A run of
+/// the small build says so first, since a long reason is cut at its end.
 async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) -> Result<Measured> {
+    let mut progress = saved(stores, run.id)?;
+    let measured = walk(stores, settings, run, &mut progress).await?;
+    Ok(match measured {
+        Measured::Ended(mut ending) if progress.small => {
+            ending.reason = format!("{SMALL} {}", ending.reason).trim_end().to_owned();
+            Measured::Ended(ending)
+        }
+        measured => measured,
+    })
+}
+
+/// Runs the steps of `run` from `progress` to its end.
+async fn walk(
+    stores: &SqliteStores,
+    settings: &Settings,
+    run: &MutantRun,
+    progress: &mut Progress,
+) -> Result<Measured> {
     if let Some(why) = unfit(settings, run) {
         return Ok(unmeasured(why));
     }
@@ -737,23 +778,22 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
         arm_secs: config.timeout_secs,
     };
     let max = usize::try_from(config.max_mutants).unwrap_or(usize::MAX);
-    let mut progress = saved(stores, run.id)?;
     let alive = || still_runs(stores, run.id);
     let save = |progress: &Progress, advanced: bool| -> Result<bool> {
         let text = serde_json::to_string(progress)?;
         Ok(stores.save_mutant_progress(run.id, &text, &progress.note(), advanced)?)
     };
     loop {
-        let next = next_step(&progress, clock);
+        let next = next_step(progress, clock);
         if matches!(next, Next::Done) {
-            return Ok(ending(&progress, None));
+            return Ok(ending(progress, None));
         }
         // A prepare builds new commits, so each try is a step of its own.
         if matches!(next, Next::Prepare) && progress.began_ms.is_some() {
             progress.end_step(true, now_ms());
         }
         progress.began_ms.get_or_insert_with(now_ms);
-        if !save(&progress, false)? {
+        if !save(progress, false)? {
             return Ok(Measured::Superseded);
         }
         let first = matches!(next, Next::Prepare) || progress.is_first();
@@ -765,7 +805,7 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
         let did = take_step(
             settings,
             run,
-            &progress,
+            progress,
             next,
             &key,
             begun.limit_secs,
@@ -792,7 +832,7 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
                 Err(end) => return Ok(end),
             },
         }
-        if !save(&progress, advanced)? {
+        if !save(progress, advanced)? {
             return Ok(Measured::Superseded);
         }
     }

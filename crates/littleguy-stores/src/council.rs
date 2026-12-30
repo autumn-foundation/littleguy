@@ -101,10 +101,44 @@ pub struct Decision {
     pub at_ms: i64,
 }
 
+/// The oldest proposal that the council may decide.
+///
+/// A `CROSS JOIN` reads its left side first in SQLite: the proposals that
+/// wait, by the index of their status. With a plain join, SQLite walks
+/// every mark of the kind, and the store keeps each mark for good.
+const NEXT: &str = "SELECT kind, id, title, text, tainted FROM ( \
+      SELECT 'goal' AS kind, g.id, g.title, g.why AS text, g.created_ms, m.tainted \
+      FROM goals g CROSS JOIN council_marks m ON m.kind = 'goal' AND m.item = g.id \
+      WHERE ?1 AND g.status = 'proposed' AND m.decided = 0 \
+        AND (m.tainted = 0 OR ?4) \
+      UNION ALL \
+      SELECT 'skill', d.id, d.name, d.description || char(10) || char(10) || d.body, \
+             d.created_ms, m.tainted \
+      FROM skill_drafts d CROSS JOIN council_marks m ON m.kind = 'skill' AND m.item = d.id \
+      WHERE ?2 AND d.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
+        AND (SELECT r.state FROM skill_eval_runs r WHERE r.draft = d.id \
+             AND r.state <> 'superseded' ORDER BY r.id DESC LIMIT 1) IN ('gain', 'off') \
+        AND COALESCE((SELECT v.verdict FROM skill_vets v WHERE v.subject = 'skill' \
+             AND v.draft = d.id ORDER BY v.id DESC LIMIT 1), '') <> 'flag' \
+      UNION ALL \
+      SELECT 'script', s.id, s.name, \
+             'runtime: ' || s.runtime || char(10) || s.description \
+             || char(10) || 'usage: ' \
+             || CASE WHEN s.usage = '' THEN 'not declared' ELSE s.usage END \
+             || char(10) || char(10) || s.code, s.created_ms, m.tainted \
+      FROM script_drafts s CROSS JOIN council_marks m ON m.kind = 'script' AND m.item = s.id \
+      WHERE ?3 AND s.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
+        AND (NOT ?5 OR COALESCE(s.vet_verdict, 'flag') <> 'flag') \
+    ) ORDER BY created_ms, kind, id LIMIT 1";
+
 impl SqliteStores {
     /// Marks each waiting proposal that has no mark. It is tainted when
     /// `tainted` holds, or when it is older than `started_ms`. Returns how
     /// many it marked.
+    ///
+    /// The daemon calls this at each tick, which is once a second. So each
+    /// statement looks up the mark of a waiting proposal by its key. A list
+    /// of the marks would grow with each decision (ADR `sql-profiling`).
     ///
     /// # Errors
     ///
@@ -115,21 +149,24 @@ impl SqliteStores {
                 "INSERT INTO council_marks (kind, item, tainted) \
                  SELECT 'goal', id, (?2 OR created_ms < ?1) FROM goals \
                  WHERE status = 'proposed' \
-                 AND id NOT IN (SELECT item FROM council_marks WHERE kind = 'goal')",
+                 AND NOT EXISTS (SELECT 1 FROM council_marks AS m \
+                                 WHERE m.kind = 'goal' AND m.item = goals.id)",
                 params![started_ms, tainted],
             )?;
             let skills = tx.execute(
                 "INSERT INTO council_marks (kind, item, tainted) \
                  SELECT 'skill', id, (?2 OR created_ms < ?1) FROM skill_drafts \
                  WHERE status = 'draft' \
-                 AND id NOT IN (SELECT item FROM council_marks WHERE kind = 'skill')",
+                 AND NOT EXISTS (SELECT 1 FROM council_marks AS m \
+                                 WHERE m.kind = 'skill' AND m.item = skill_drafts.id)",
                 params![started_ms, tainted],
             )?;
             let scripts = tx.execute(
                 "INSERT INTO council_marks (kind, item, tainted) \
                  SELECT 'script', id, (?2 OR created_ms < ?1) FROM script_drafts \
                  WHERE status = 'draft' \
-                 AND id NOT IN (SELECT item FROM council_marks WHERE kind = 'script')",
+                 AND NOT EXISTS (SELECT 1 FROM council_marks AS m \
+                                 WHERE m.kind = 'script' AND m.item = script_drafts.id)",
                 params![started_ms, tainted],
             )?;
             Ok(goals + skills + scripts)
@@ -146,30 +183,7 @@ impl SqliteStores {
     pub fn next_for_council(&self, kinds: CouncilKinds) -> Result<Option<Proposal>, AgentError> {
         self.read(|conn| {
             conn.query_row(
-                "SELECT kind, id, title, text, tainted FROM ( \
-                   SELECT 'goal' AS kind, g.id, g.title, g.why AS text, g.created_ms, m.tainted \
-                   FROM goals g JOIN council_marks m ON m.kind = 'goal' AND m.item = g.id \
-                   WHERE ?1 AND g.status = 'proposed' AND m.decided = 0 \
-                     AND (m.tainted = 0 OR ?4) \
-                   UNION ALL \
-                   SELECT 'skill', d.id, d.name, d.description || char(10) || char(10) || d.body, \
-                          d.created_ms, m.tainted \
-                   FROM skill_drafts d JOIN council_marks m ON m.kind = 'skill' AND m.item = d.id \
-                   WHERE ?2 AND d.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
-                     AND (SELECT r.state FROM skill_eval_runs r WHERE r.draft = d.id \
-                          AND r.state <> 'superseded' ORDER BY r.id DESC LIMIT 1) IN ('gain', 'off') \
-                     AND COALESCE((SELECT v.verdict FROM skill_vets v WHERE v.subject = 'skill' \
-                          AND v.draft = d.id ORDER BY v.id DESC LIMIT 1), '') <> 'flag' \
-                   UNION ALL \
-                   SELECT 'script', s.id, s.name, \
-                          'runtime: ' || s.runtime || char(10) || s.description \
-                          || char(10) || 'usage: ' \
-                          || CASE WHEN s.usage = '' THEN 'not declared' ELSE s.usage END \
-                          || char(10) || char(10) || s.code, s.created_ms, m.tainted \
-                   FROM script_drafts s JOIN council_marks m ON m.kind = 'script' AND m.item = s.id \
-                   WHERE ?3 AND s.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
-                     AND (NOT ?5 OR COALESCE(s.vet_verdict, 'flag') <> 'flag') \
-                 ) ORDER BY created_ms, kind, id LIMIT 1",
+                NEXT,
                 params![
                     kinds.goals,
                     kinds.skills,
@@ -263,6 +277,10 @@ impl SqliteStores {
         })
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "scripts")]
+mod same_marks;
 
 #[cfg(test)]
 mod tests {

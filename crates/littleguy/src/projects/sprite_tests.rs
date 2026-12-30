@@ -196,6 +196,10 @@ async fn json_answer(socket: &mut TcpStream, status: u16, value: &Value) {
 }
 
 /// Plain git in `dir`, with its status, stdout and stderr.
+///
+/// From version 2.47, a fetch leaves a clean-up of the packs behind in the
+/// background. It writes in `.git` while a restore removes the tree, so
+/// the restore fails with "Directory not empty". The clean-up is off here.
 fn git(dir: &Path, args: &[&str]) -> (bool, Vec<u8>, String) {
     let output = std::process::Command::new("git")
         .args([
@@ -203,6 +207,8 @@ fn git(dir: &Path, args: &[&str]) -> (bool, Vec<u8>, String) {
             "core.hooksPath=/dev/null",
             "-c",
             "core.symlinks=false",
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .current_dir(dir)

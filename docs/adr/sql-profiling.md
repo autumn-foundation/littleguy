@@ -181,6 +181,15 @@ schema version. Four reads change:
   takes both prefixes, newest first, and stops at the cap. `cargo xtask
   profile sql --turns 3200` measures it in its last messages phase, and
   `docs/sql-profiles/last-messages/` keeps the counters.
+- **The marks of the council.** A daemon with a council marks the new
+  proposals at each tick, which is once a second, and at each message. Then
+  the tick looks for a proposal to decide. The store keeps the mark of each
+  proposal for good. The look walked every mark of each kind. The marks
+  listed them too, for a kind with a proposal that waits. So each quiet
+  second read every past decision. Now both start from the proposals that
+  wait, and look up each mark by its key. `cargo xtask profile sql
+  --council 365` measures the quiet ticks and the messages, and
+  `docs/sql-profiles/council-marks/` keeps the counters.
 
 ## Consequences
 

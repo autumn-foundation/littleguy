@@ -76,18 +76,6 @@ impl ThreadModel {
     }
 }
 
-/// Whether the name and the effort of the main chat fill those that a choice
-/// does not name. `same` says that the choice is on the provider of the main
-/// chat, and `named` that it names a model.
-///
-/// They fit the model of the main chat only.
-#[must_use]
-pub const fn from_main(same: bool, named: bool) -> bool {
-    // mirror-begin from_main
-    same && !named
-    // mirror-end from_main
-}
-
 /// Where the calls of a thread go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -118,6 +106,18 @@ pub const fn route(same: bool, relay: bool, routed: bool) -> Route {
         Route::Own
     }
     // mirror-end route
+}
+
+/// Whether the name and the effort of the main chat fill those that a choice
+/// does not name. `same` says that the choice is on the provider of the main
+/// chat, and `named` that it names a model.
+///
+/// They fit the model of the main chat only.
+#[must_use]
+pub const fn from_main(same: bool, named: bool) -> bool {
+    // mirror-begin from_main
+    same && !named
+    // mirror-end from_main
 }
 
 #[cfg(test)]

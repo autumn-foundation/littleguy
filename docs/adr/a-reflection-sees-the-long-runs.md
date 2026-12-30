@@ -20,6 +20,8 @@ The prompt of a reflection lists the longest runs behind its passes.
   of one op. The daemon finds the turn in the transcript that ended with
   that answer, and counts its tool calls. The newest match wins, and one
   turn matches one episode. A turn that left the window is left out.
+  The engine cuts the answer of an episode at 1,000 bytes, so a longer
+  answer matches by its start.
 - **It lists the three longest, with five tool calls or more.** The list
   names the count, each tool with its count, and the start of the answer.
   The answer is the assistant's own text. The message that asked is not in

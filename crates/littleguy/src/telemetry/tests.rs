@@ -212,6 +212,44 @@ mod otel {
             .map(|kv| kv.value.clone())
     }
 
+    #[cfg(feature = "council")]
+    #[test]
+    fn a_council_and_a_refine_run_hold_their_model_calls() {
+        let spans = spans_of(|| {
+            let model = SpannedModel::wrap(Arc::new(Fixed), "anthropic");
+            let council = council_span("skill", 3);
+            block_on(async { model.chat(&request()).await }.instrument(council.clone())).unwrap();
+            council_decided(&council, "skill", "escalated", 1);
+            let refine = refine_span();
+            block_on(async { model.chat(&request()).await }.instrument(refine.clone())).unwrap();
+            refine_ended(&refine, "kept");
+        });
+        for (name, outcome) in [("council", "escalated"), ("refine propose", "kept")] {
+            let span = named(&spans, name);
+            assert_eq!(attribute(span, "lg.outcome"), Some(Value::from(outcome)));
+            let calls = spans
+                .iter()
+                .filter(|call| call.parent_span_id == span.span_context.span_id());
+            assert_eq!(calls.count(), 1, "one model call in {name}");
+        }
+        let council = named(&spans, "council");
+        assert_eq!(
+            attribute(council, "lg.proposal"),
+            Some(Value::from("skill"))
+        );
+        assert_eq!(attribute(council, "lg.accepts"), Some(Value::I64(1)));
+    }
+
+    #[cfg(feature = "reflection")]
+    #[test]
+    fn the_plan_of_a_reflection_counts_what_it_reads() {
+        let spans = spans_of(|| reflection_planned(2, 7, 3));
+        let plan = named(&spans, "reflection");
+        for (key, n) in [("lg.passes", 2), ("lg.facts", 7), ("lg.long_runs", 3)] {
+            assert_eq!(attribute(plan, key), Some(Value::I64(n)), "{key}");
+        }
+    }
+
     #[test]
     fn a_job_is_a_child_of_the_span_that_sent_it() {
         let spans = spans_of(|| {

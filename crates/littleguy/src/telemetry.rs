@@ -107,6 +107,72 @@ pub fn job_span(from: &tracing::Span, kind: &'static str) -> tracing::Span {
     ))
 }
 
+/// A count as an `i64`. The layer writes an unsigned number as text.
+#[cfg(any(feature = "council", feature = "reflection"))]
+fn whole(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+/// The span of the votes on one proposal of `kind` (ADR
+/// `telemetry-of-the-learning-loop`). The model calls are its children.
+#[cfg(feature = "council")]
+#[must_use]
+pub fn council_span(kind: &'static str, members: u32) -> tracing::Span {
+    tracing::info_span!(
+        "council",
+        lg.proposal = kind,
+        lg.members = i64::from(members),
+        lg.accepts = Empty,
+        lg.outcome = Empty,
+    )
+}
+
+/// Ends the `span` of one decision, and counts it.
+#[cfg(feature = "council")]
+pub fn council_decided(
+    span: &tracing::Span,
+    kind: &'static str,
+    outcome: &'static str,
+    accepts: usize,
+) {
+    span.record("lg.accepts", whole(accepts));
+    span.record("lg.outcome", outcome);
+    metrics::council_decision(kind, outcome);
+}
+
+/// The span of one refine run. The model calls are its children.
+#[cfg(feature = "refine")]
+#[must_use]
+pub fn refine_span() -> tracing::Span {
+    tracing::info_span!(
+        "refine",
+        otel.name = "refine propose",
+        lg.attempts = Empty,
+        lg.outcome = Empty,
+    )
+}
+
+/// Ends the `span` of one refine run, and counts it.
+#[cfg(feature = "refine")]
+pub fn refine_ended(span: &tracing::Span, outcome: &'static str) {
+    span.record("lg.outcome", outcome);
+    metrics::refine_run(outcome);
+}
+
+/// Records the plan of one reflection on `passes`, with the count of their
+/// facts and of the long runs in its prompt. The model call comes in a
+/// later tick, so the span marks the plan only.
+#[cfg(feature = "reflection")]
+pub fn reflection_planned(passes: usize, facts: usize, long_runs: usize) {
+    tracing::info_span!(
+        "reflection",
+        lg.passes = whole(passes),
+        lg.facts = whole(facts),
+        lg.long_runs = whole(long_runs),
+    )
+    .in_scope(|| metrics::reflection("planned"));
+}
+
 /// The times of one job of the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTimes {
@@ -510,6 +576,14 @@ impl Tool for SpannedTool {
 pub mod metrics {
     #[cfg(feature = "otel")]
     pub use super::otel::{job, model_call, priced, tool_call};
+    #[cfg(all(feature = "otel", feature = "refine"))]
+    pub use super::signals::learning::refine_run;
+    #[cfg(all(feature = "otel", feature = "reflection"))]
+    pub use super::signals::learning::reflection;
+    #[cfg(all(feature = "otel", feature = "skills"))]
+    pub use super::signals::learning::skill_proposal;
+    #[cfg(all(feature = "otel", feature = "council"))]
+    pub use super::signals::learning::{council_decision, council_vote};
     #[cfg(all(feature = "otel", feature = "durability"))]
     pub use super::signals::replicas::{Freshness, replica_event, replica_ship, watch_replica};
     #[cfg(all(feature = "otel", feature = "disk"))]
@@ -554,6 +628,26 @@ pub mod metrics {
 
         /// Records one `load_skill` call. This build has no meter.
         pub const fn skill_load(_: &str) {}
+
+        /// Records one decision of the council. This build has no meter.
+        #[cfg(feature = "council")]
+        pub const fn council_decision(_: &'static str, _: &'static str) {}
+
+        /// Records one vote of the council. This build has no meter.
+        #[cfg(feature = "council")]
+        pub const fn council_vote(_: &'static str, _: &'static str) {}
+
+        /// Records the end of one refine run. This build has no meter.
+        #[cfg(feature = "refine")]
+        pub const fn refine_run(_: &'static str) {}
+
+        /// Records a step of a reflection. This build has no meter.
+        #[cfg(feature = "reflection")]
+        pub const fn reflection(_: &'static str) {}
+
+        /// Records one `propose_skill` call. This build has no meter.
+        #[cfg(feature = "skills")]
+        pub const fn skill_proposal(_: &'static str) {}
 
         /// Sets the skills of the folder. This build has no meter.
         #[cfg(feature = "skills")]

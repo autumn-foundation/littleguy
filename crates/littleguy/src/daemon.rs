@@ -1319,6 +1319,58 @@ struct Planned {
     prompt: String,
     /// The clean-up in the tick, if any.
     room: Option<Room>,
+    /// The key of each pass that the tick covers. The daemon marks them
+    /// once the tick ran, so an error or a restart before it loses none
+    /// (ADR `a-reflection-is-not-lost`).
+    keys: Vec<String>,
+    /// Whether it reflects on a pass. A clean-up alone does not.
+    reflects: bool,
+}
+
+/// The consolidation passes that no reflection covered yet.
+#[cfg(feature = "reflection")]
+#[derive(Debug, Default)]
+struct Unseen {
+    /// What each pass did, newest first.
+    passes: Vec<crate::reflection::Pass>,
+    /// The key of each pass, in the same order.
+    keys: Vec<String>,
+}
+
+/// Whether one of `passes` sent a fact or an edit.
+#[cfg(feature = "reflection")]
+fn learned(passes: &[crate::reflection::Pass]) -> bool {
+    passes
+        .iter()
+        .any(|pass| !(pass.facts.is_empty() && pass.edits.is_empty()))
+}
+
+/// The longest runs behind `passes` in the transcript of `state` (ADR
+/// `a-reflection-sees-the-long-runs`). A state that does not read gives
+/// none, so the reflection still goes out.
+#[cfg(feature = "reflection")]
+fn runs_behind(
+    passes: &[crate::reflection::Pass],
+    state: autumn_harvest_sqlite::SqliteResult<Option<autumn_harvest_agent::AgentState>>,
+) -> Vec<crate::reflection::LongRun> {
+    match state {
+        Ok(state) => state.map_or_else(Vec::new, |state| {
+            crate::reflection::long_runs(passes, &state.transcript)
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "the transcript does not read, so the reflection lists no runs");
+            Vec::new()
+        }
+    }
+}
+
+/// Marks each key of `keys` in `stores`.
+#[cfg(feature = "reflection")]
+fn mark_all(stores: &SqliteStores, keys: &[String]) -> Result<()> {
+    for key in keys {
+        stores.mark_sent(key)?;
+    }
+    Ok(())
 }
 
 /// Whether a tick keeps its progress notes: compaction is on (ADR 0043).
@@ -3892,39 +3944,10 @@ impl Daemon {
         let Some(stores) = self.kit.stores.clone() else {
             return Ok(());
         };
-        let filter = autumn_harvest_sqlite::ExecutionFilter {
-            workflow_name: Some(String::from(
-                autumn_harvest_agent::consolidate::CONSOLIDATE_WORKFLOW_NAME,
-            )),
-            states: vec![String::from("COMPLETED")],
-            started_after: Some(now - PASS_LOOK_BACK),
-            limit: Some(10),
-            ..autumn_harvest_sqlite::ExecutionFilter::default()
-        };
-        let mut newest = None;
-        let mut passes = Vec::new();
-        for pass in self.rt.list_executions(&filter)?.executions {
-            let autumn_harvest_sqlite::Stored::Value(id) = pass.exec_id else {
-                continue;
-            };
-            let key = format!("{}{id}", crate::wake::REFLECT_KEY);
-            if stores.was_sent(&key)? {
-                continue;
-            }
-            stores.mark_sent(&key)?;
-            // A pass that cannot be read counts as one that wrote nothing.
-            let done = crate::reflection::read_pass(&self.rt, &id).unwrap_or_default();
-            if !done.marked && done.episodes > 0 {
-                tracing::warn!(pass = %id, stop = %done.stop, episodes = done.episodes,
-                    "a consolidation pass ended without a mark, so its episodes wait for the next pass");
-            } else if done.facts.is_empty() {
-                tracing::warn!(pass = %id, stop = %done.stop, episodes = done.episodes,
-                    "a consolidation pass sent no facts, so no reflection follows");
-            }
-            passes.push(done);
-            // The listing is newest first. One reflection covers them all.
-            newest.get_or_insert(id);
-        }
+        self.note_failed_passes(&stores, now)?;
+        let Unseen { passes, keys } = self.unseen_passes(&stores, now)?;
+        // The listing is newest first. One reflection covers them all.
+        let newest = passes.first().map(|pass| pass.exec.clone());
         // A clean-up that waits for its tick stays in the next plan.
         #[cfg(feature = "memory-cleanup")]
         let fresh = self.room(&passes, &stores).await?;
@@ -3936,15 +3959,25 @@ impl Daemon {
         });
         #[cfg(not(feature = "memory-cleanup"))]
         let room: Option<Room> = None;
+        // The state query replays the run, so it needs a pass with facts and
+        // a tool for a skill.
+        let runs = if reflect && self.kit.config.refine.is_some() && learned(&passes) {
+            let state = sqlite::state(&self.rt, self.routing.assistant()).await;
+            runs_behind(&passes, state)
+        } else {
+            Vec::new()
+        };
         let reflection = if reflect {
             crate::reflection::prompt_with(
                 &passes,
+                &runs,
                 room.as_ref().map(|room| room.inside.as_str()),
                 self.kit.config.refine.is_some(),
             )
         } else {
             None
         };
+        let reflects = reflection.is_some();
         // Only a clean-up may write the memory blocks.
         let (pass, prompt) = match (reflection, room.as_ref(), newest) {
             (Some(prompt), _, Some(pass)) => (pass, prompt),
@@ -3961,13 +3994,135 @@ impl Daemon {
                     seen_ms: now.as_millisecond(),
                     outcome: crate::reflection::skipped(&passes),
                 })?;
-                return Ok(());
+                crate::telemetry::metrics::reflection("nothing_learned");
+                return mark_all(&stores, &keys);
             }
-            _ => return Ok(()),
+            _ => return mark_all(&stores, &keys),
         };
-        tracing::info!(%pass, "the assistant reflects on its memory");
-        self.plan(Planned { pass, prompt, room });
+        if reflects {
+            let facts = passes.iter().map(|pass| pass.facts.len()).sum();
+            crate::telemetry::reflection_planned(passes.len(), facts, runs.len());
+        }
+        tracing::info!(%pass, passes = passes.len(), long_runs = runs.len(),
+            "the assistant reflects on its memory");
+        self.plan(Planned {
+            pass,
+            prompt,
+            room,
+            keys,
+            reflects,
+        });
         Ok(())
+    }
+
+    /// The runs of the consolidation workflow since the look-back of `now`
+    /// that ended in `state`, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read.
+    #[cfg(feature = "reflection")]
+    fn passes_in(&self, state: &str, now: Timestamp) -> Result<Vec<String>> {
+        // One state for each list: the engine seeks one state on its index,
+        // and walks the table for more.
+        let filter = autumn_harvest_sqlite::ExecutionFilter {
+            workflow_name: Some(String::from(
+                autumn_harvest_agent::consolidate::CONSOLIDATE_WORKFLOW_NAME,
+            )),
+            states: vec![String::from(state)],
+            started_after: Some(now - PASS_LOOK_BACK),
+            limit: Some(10),
+            ..autumn_harvest_sqlite::ExecutionFilter::default()
+        };
+        Ok(self
+            .rt
+            .list_executions(&filter)?
+            .executions
+            .into_iter()
+            .filter_map(|pass| match pass.exec_id {
+                autumn_harvest_sqlite::Stored::Value(id) => Some(id),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Logs each pass that failed, once. It wrote no fact and marked no
+    /// episode, so no reflection follows and the next pass reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or the store cannot read.
+    #[cfg(feature = "reflection")]
+    fn note_failed_passes(&self, stores: &SqliteStores, now: Timestamp) -> Result<()> {
+        for id in self.passes_in("FAILED", now)? {
+            let key = format!("{}{id}", crate::wake::REFLECT_KEY);
+            if stores.was_sent(&key)? {
+                continue;
+            }
+            let error = crate::reflection::failure_of(&self.rt, &id);
+            tracing::warn!(pass = %id, %error,
+                "a consolidation pass failed, so its episodes wait for the next pass and no reflection follows");
+            #[cfg(feature = "self-debug")]
+            stores.record_tick(&littleguy_stores::tick_log::Tick {
+                kind: String::from("reflection"),
+                due_ms: now.as_millisecond(),
+                seen_ms: now.as_millisecond(),
+                outcome: String::from(crate::reflection::FAILED),
+            })?;
+            crate::telemetry::metrics::reflection("pass_failed");
+            stores.mark_sent(&key)?;
+        }
+        Ok(())
+    }
+
+    /// The passes that completed and that no reflection covered. A planned
+    /// reflection that waits covers its passes. With a pass that it does
+    /// not cover, the next plan covers them all, so it replaces the plan
+    /// that waits and loses no fact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or the store cannot read.
+    #[cfg(feature = "reflection")]
+    fn unseen_passes(&self, stores: &SqliteStores, now: Timestamp) -> Result<Unseen> {
+        let mut open = Vec::new();
+        for id in self.passes_in("COMPLETED", now)? {
+            let key = format!("{}{id}", crate::wake::REFLECT_KEY);
+            if !stores.was_sent(&key)? {
+                open.push((id, key));
+            }
+        }
+        let waits = self.planned_waits().map_or_else(Vec::new, |plan| plan.keys);
+        let mut unseen = Unseen::default();
+        let mut fresh = false;
+        for (id, key) in open {
+            // A pass that does not read keeps its place, so a busy database
+            // loses no reflection. It is not fresh, so it moves no plan.
+            let done = match crate::reflection::read_pass(&self.rt, &id) {
+                Ok(done) => done,
+                Err(error) => {
+                    tracing::warn!(pass = %id, error = %format!("{error:#}"),
+                        "a consolidation pass does not read, so a later look tries again");
+                    continue;
+                }
+            };
+            fresh |= !waits.contains(&key);
+            unseen.passes.push(done);
+            unseen.keys.push(key);
+        }
+        if !fresh {
+            return Ok(Unseen::default());
+        }
+        for done in &unseen.passes {
+            if !done.marked && done.episodes > 0 {
+                tracing::warn!(pass = %done.exec, stop = %done.stop, episodes = done.episodes,
+                    "a consolidation pass ended without a mark, so its episodes wait for the next pass");
+            } else if done.facts.is_empty() {
+                tracing::warn!(pass = %done.exec, stop = %done.stop, episodes = done.episodes,
+                    "a consolidation pass sent no facts, so no reflection follows");
+            }
+        }
+        Ok(unseen)
     }
 
     /// Plans `planned` as the next wake.
@@ -3985,30 +4140,39 @@ impl Daemon {
         self.planned = Some(planned);
     }
 
-    /// Marks the keys of the clean-up that the daemon planned, once its
-    /// tick ran. The daemon calls it in the same tick as the drive that
-    /// ran it, so a restart never plans a clean-up that ran. A restart
-    /// before the tick forgets the plan, so the next look plans the
-    /// clean-up again.
+    /// Marks the passes and the clean-up of the planned tick, once it ran.
+    /// The daemon calls it in the same tick as the drive that ran it, so a
+    /// restart plans no tick that ran. A restart before the tick forgets
+    /// the plan and no key, so the next look plans it again.
     ///
     /// # Errors
     ///
-    /// Returns an error when the store cannot write.
+    /// Returns an error when the store cannot write. The plan then stays,
+    /// so the next call marks its keys.
     #[cfg(feature = "reflection")]
     fn mark_ran(&mut self) -> Result<()> {
         let Some(stores) = self.kit.stores.as_ref() else {
             return Ok(());
         };
         let pending = &self.kit.pending_pass;
-        let Some(planned) = self.planned.take_if(|planned| !pending.is(&planned.pass)) else {
+        let Some(planned) = self
+            .planned
+            .as_ref()
+            .filter(|planned| !pending.is(&planned.pass))
+        else {
             return Ok(());
         };
-        if let Some(room) = planned.room {
+        mark_all(stores, &planned.keys)?;
+        if let Some(room) = &planned.room {
             stores.mark_sent(&room.key)?;
             if let Some(bare) = &room.bare {
                 stores.mark_sent(bare)?;
             }
         }
+        if planned.reflects {
+            crate::telemetry::metrics::reflection("ran");
+        }
+        self.planned = None;
         Ok(())
     }
 
@@ -14492,6 +14656,8 @@ mod tests {
     #[cfg(unix)]
     mod private_files;
     mod prompt_lint;
+    #[cfg(feature = "reflection")]
+    mod reflections;
     #[cfg(feature = "camel")]
     mod replies;
     mod reruns;

@@ -25,6 +25,7 @@ use littleguy_core::{CouncilAccepts, CouncilConfig, CouncilSplit};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::council::{CouncilKinds, Outcome, Proposal, ProposalKind};
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 
 use super::Daemon;
 
@@ -46,6 +47,22 @@ const COUNCIL_SYSTEM: &str = "You sit on a council that decides the proposals of
 struct Vote {
     accept: bool,
     reason: String,
+    /// The model call failed, so the member did not vote. It still counts
+    /// as a decline.
+    failed: bool,
+}
+
+impl Vote {
+    /// The word of the vote in the metrics.
+    const fn word(&self) -> &'static str {
+        if self.failed {
+            "failed"
+        } else if self.accept {
+            "accept"
+        } else {
+            "decline"
+        }
+    }
 }
 
 /// The vote in the answer `text`: the first JSON object in it. An answer
@@ -64,10 +81,12 @@ fn vote_in(text: &str) -> Vote {
                 .unwrap_or("no reason given")
                 .trim()
                 .to_owned(),
+            failed: false,
         },
         _ => Vote {
             accept: false,
             reason: String::from("the answer did not parse"),
+            failed: false,
         },
     }
 }
@@ -173,7 +192,11 @@ async fn votes(
         for member in 0..members {
             let model = Arc::clone(&model);
             let brief = brief.to_owned();
-            set.spawn(async move { (member, ask_member(model.as_ref(), &brief, member).await) });
+            // A new task has no span, so its call joins this one.
+            set.spawn(
+                async move { (member, ask_member(model.as_ref(), &brief, member).await) }
+                    .in_current_span(),
+            );
         }
         let mut votes: Vec<(u32, Vote)> = set.join_all().await;
         votes.sort_by_key(|(member, _)| *member);
@@ -216,6 +239,7 @@ async fn ask_member(model: &dyn AgentModel, brief: &str, member: u32) -> Vote {
         Err(error) => Vote {
             accept: false,
             reason: format!("the model call failed: {error}"),
+            failed: true,
         },
     }
 }
@@ -323,6 +347,7 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| self.kit.config.system.clone());
         let brief = brief(&charter, &open_work(&stores, &loaded), &proposal);
+        let span = crate::telemetry::council_span(proposal.kind.as_str(), council.members);
         let votes = votes(
             self.kit.council_model.as_ref(),
             #[cfg(feature = "batch")]
@@ -330,7 +355,11 @@ impl Daemon {
             &brief,
             council.members,
         )
+        .instrument(span.clone())
         .await;
+        for vote in &votes {
+            crate::telemetry::metrics::council_vote(proposal.kind.as_str(), vote.word());
+        }
         let outcome = outcome(&votes, council.split);
         let now = (self.clock)();
         let reasons: Vec<&str> = votes
@@ -352,6 +381,8 @@ impl Daemon {
             &Value::Array(record).to_string(),
             now.as_millisecond(),
         )?;
+        let accepts = votes.iter().filter(|vote| vote.accept).count();
+        crate::telemetry::council_decided(&span, proposal.kind.as_str(), outcome.as_str(), accepts);
         tracing::info!(
             kind = proposal.kind.as_str(),
             id = proposal.id,
@@ -532,7 +563,8 @@ mod tests {
             vote_in("Sure. {\"accept\": true, \"reason\": \"Fits.\"} Done."),
             Vote {
                 accept: true,
-                reason: String::from("Fits.")
+                reason: String::from("Fits."),
+                failed: false,
             }
         );
         assert!(!vote_in("yes").accept);
@@ -543,10 +575,12 @@ mod tests {
         let yes = || Vote {
             accept: true,
             reason: String::new(),
+            failed: false,
         };
         let no = || Vote {
             accept: false,
             reason: String::new(),
+            failed: false,
         };
         assert!(carried(&[yes(), yes(), no()]));
         assert!(!carried(&[yes(), no()]), "a tie is not more than half");

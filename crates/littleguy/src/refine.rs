@@ -26,6 +26,7 @@ use autumn_harvest_agent::{
     SqliteConnector, SqliteOverlayStore, StoredOverlay,
 };
 use littleguy_core::{ASSISTANT_KIND, RefineConfig, RefineDimension};
+use tracing::Instrument as _;
 
 use crate::protocol::{ExpectedPointer, OverlayEntry};
 
@@ -329,6 +330,20 @@ impl Refine {
     /// Returns an error when the model fails, when no attempt gives a valid
     /// overlay, or when the store fails.
     pub async fn propose(&self, transcript: &[ChatMessage]) -> Result<Proposal> {
+        let span = crate::telemetry::refine_span();
+        let proposed = self.proposed(transcript).instrument(span.clone()).await;
+        let outcome = match &proposed {
+            Ok(Proposal::Stored { .. }) => "stored",
+            Ok(Proposal::Kept) => "kept",
+            Err(_) => "failed",
+        };
+        crate::telemetry::refine_ended(&span, outcome);
+        tracing::info!(outcome, "a refine run ended");
+        proposed
+    }
+
+    /// The steps of [`Self::propose`], inside its span.
+    async fn proposed(&self, transcript: &[ChatMessage]) -> Result<Proposal> {
         if transcript.is_empty() {
             bail!("the assistant has no transcript yet: talk to it first");
         }
@@ -351,6 +366,7 @@ impl Refine {
         };
         let mut rejection: Option<String> = None;
         for attempt in 1..=MAX_ATTEMPTS {
+            tracing::Span::current().record("lg.attempts", i64::from(attempt));
             let reply = {
                 let mut context =
                     ProposeContext::new(dimension, &evidence, &profile, &ceilings, &current);

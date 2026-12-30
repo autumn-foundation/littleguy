@@ -1444,41 +1444,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
             let stores = Arc::clone(&draft);
             let shelf = shelf.clone();
             async move {
-                let name = text(&input, "name")?.trim();
-                let merge = merge_ask(&input["merge"])?;
-                near_name(&stores, &shelf, name, &checked_names(&input, merge.as_ref()))?;
-                // A retried call answers with the draft that it stored,
-                // before any check that depends on the drafts that wait now.
-                if let Some(stored) = stores.skill_draft_by_key(&call_key(&ctx))? {
-                    return Ok(stored_answer(&stored));
-                }
-                let scope = parsed_scope(&input, shelf.mode())?;
-                let hypothesis = text(&input, "null_hypothesis")?;
-                let evals = checked_evals(
-                    hypothesis,
-                    &input["evals"],
-                    littleguy_core::skill_gate::draft_refusal,
-                )?;
-                let record = drafted_record(&stores, &shelf, &input["record"], merge.as_ref())?;
-                let trace = crate::skill_consolidate::plain_trace(
-                    shelf.run_tools(ctx.run_id.as_str()),
-                );
-                let body = script_sections(&stores, text(&input, "body")?)?;
-                let drafted = Drafted {
-                    key: call_key(&ctx),
-                    name,
-                    description: text(&input, "description")?,
-                    body: &body,
-                    hypothesis,
-                    evals: &evals,
-                    record: &record,
-                    trace: &trace,
-                    scope,
-                };
-                merge.map_or_else(
-                    || propose_one(&stores, &shelf, &drafted),
-                    |merge| propose_merge(&stores, &shelf, &drafted, &merge),
-                )
+                let drafted = draft_skill(&stores, &shelf, &input, &ctx);
+                let outcome = if drafted.is_ok() { "drafted" } else { "refused" };
+                crate::telemetry::metrics::skill_proposal(outcome);
+                drafted
             }
         },
     )
@@ -1487,6 +1456,49 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
     // and its key. A call that a restart starts again would then miss its
     // key and write over the later draft, so the engine refuses it.
     .shared()
+}
+
+/// The draft of one `propose_skill` call.
+#[cfg(feature = "skills")]
+fn draft_skill(
+    stores: &Arc<SqliteStores>,
+    shelf: &SkillsDir,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<Value, AgentError> {
+    let name = text(input, "name")?.trim();
+    let merge = merge_ask(&input["merge"])?;
+    near_name(stores, shelf, name, &checked_names(input, merge.as_ref()))?;
+    // A retried call answers with the draft that it stored,
+    // before any check that depends on the drafts that wait now.
+    if let Some(stored) = stores.skill_draft_by_key(&call_key(ctx))? {
+        return Ok(stored_answer(&stored));
+    }
+    let scope = parsed_scope(input, shelf.mode())?;
+    let hypothesis = text(input, "null_hypothesis")?;
+    let evals = checked_evals(
+        hypothesis,
+        &input["evals"],
+        littleguy_core::skill_gate::draft_refusal,
+    )?;
+    let record = drafted_record(stores, shelf, &input["record"], merge.as_ref())?;
+    let trace = crate::skill_consolidate::plain_trace(shelf.run_tools(ctx.run_id.as_str()));
+    let body = script_sections(stores, text(input, "body")?)?;
+    let drafted = Drafted {
+        key: call_key(ctx),
+        name,
+        description: text(input, "description")?,
+        body: &body,
+        hypothesis,
+        evals: &evals,
+        record: &record,
+        trace: &trace,
+        scope,
+    };
+    merge.map_or_else(
+        || propose_one(stores, shelf, &drafted),
+        |merge| propose_merge(stores, shelf, &drafted, &merge),
+    )
 }
 
 /// `body` with the `## Script <name>` section of each script that it

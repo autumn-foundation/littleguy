@@ -9,6 +9,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Meter};
 
+#[cfg(any(feature = "refine", feature = "reflection"))]
+pub mod learning;
 #[cfg(feature = "durability")]
 pub mod replicas;
 pub mod saturation;
@@ -18,6 +20,8 @@ static LOOP_ERRORS: OnceLock<Counter<u64>> = OnceLock::new();
 
 /// Starts the signals on `meter`.
 pub(super) fn start(meter: &Meter) {
+    #[cfg(any(feature = "refine", feature = "reflection"))]
+    learning::start(meter);
     skills::start(meter);
     #[cfg(feature = "durability")]
     replicas::start(meter);

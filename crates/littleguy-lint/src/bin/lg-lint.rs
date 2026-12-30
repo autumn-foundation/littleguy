@@ -1,11 +1,17 @@
 //! `lg-lint`: the linter of agent prompts on the command line.
 
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use littleguy_lint::{Diagnostic, Kind, PromptBundle, Severity, compare, lint};
+
+/// The exit status when the reader of the output is gone, as in
+/// `lg-lint check . | head -1`. It is the one that `lg` uses: 128 and the
+/// number of SIGPIPE.
+const READER_GONE: u8 = 141;
 
 /// Find structure, cache and safety bugs in agent prompts. It calls no
 /// model.
@@ -45,7 +51,8 @@ enum Command {
 #[derive(Debug, Args)]
 struct CheckArgs {
     /// Files or folders. A folder gives each `SKILL.md`, `AGENTS.md` and
-    /// `CLAUDE.md` in it. A `.json` file is a bundle.
+    /// `CLAUDE.md` in it, with the `skills` of a hidden folder such as
+    /// `.claude`. A `.json` file is a bundle.
     #[arg(required = true)]
     paths: Vec<PathBuf>,
     /// Read each text file as this kind, whatever its name says.
@@ -83,17 +90,20 @@ fn kind_of(path: &Path) -> Option<Kind> {
 }
 
 /// Adds the prompt files under `dir` to `files`, in name order. It skips
-/// hidden folders and `target`, and follows no link.
-fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+/// `target`, and follows no link. A hidden folder, such as `.claude`, gives
+/// its own files and its `skills` folder: the rest can hold a whole copy of
+/// the repository, such as `.claude/worktrees`. A folder that the command
+/// line names is never hidden.
+fn walk(dir: &Path, is_hidden: bool, files: &mut Vec<PathBuf>) -> Result<()> {
     let entries = std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
     let mut entries = entries.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let (path, kind) = (entry.path(), entry.file_type()?);
         let name = entry.file_name();
-        let is_skipped = name.to_string_lossy().starts_with('.') || name == "target";
+        let is_skipped = name == "target" || (is_hidden && name != "skills");
         if kind.is_dir() && !is_skipped {
-            walk(&path, files)?;
+            walk(&path, name.to_string_lossy().starts_with('.'), files)?;
         } else if kind.is_file() && kind_of(&path).is_some() {
             files.push(path);
         }
@@ -114,7 +124,7 @@ fn check(args: &CheckArgs) -> Result<Vec<Diagnostic>> {
     let mut files = Vec::new();
     for path in &args.paths {
         if path.is_dir() {
-            walk(path, &mut files)?;
+            walk(path, false, &mut files)?;
         } else {
             files.push(path.clone());
         }
@@ -139,18 +149,18 @@ fn check(args: &CheckArgs) -> Result<Vec<Diagnostic>> {
     Ok(found)
 }
 
-fn print(format: Format, found: &[Diagnostic]) -> Result<()> {
-    match format {
-        Format::Json => println!("{}", serde_json::to_string_pretty(found)?),
+/// What the command prints for `found`.
+fn render(format: Format, found: &[Diagnostic]) -> Result<String> {
+    Ok(match format {
+        Format::Json => format!("{}\n", serde_json::to_string_pretty(found)?),
         Format::Text => {
-            for finding in found {
-                println!("{finding}");
-            }
             let errors = errors(found);
-            println!("{errors} errors, {} warnings", found.len() - errors);
+            let total = format!("{errors} errors, {} warnings\n", found.len() - errors);
+            let mut lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+            lines.push(total);
+            lines.join("\n")
         }
-    }
-    Ok(())
+    })
 }
 
 fn errors(found: &[Diagnostic]) -> usize {
@@ -173,6 +183,13 @@ fn main() -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
-    print(cli.format, &found)?;
+    let mut out = std::io::stdout().lock();
+    let text = render(cli.format, &found)?;
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => {
+            return Ok(ExitCode::from(READER_GONE));
+        }
+        written => written.context("writing the output")?,
+    }
     Ok(ExitCode::from(u8::from(errors(&found) > 0)))
 }

@@ -44,7 +44,8 @@ A wake is a row in `memory.db`, and littleguy controls each write to it.
   the chain since the owner last wrote. An undo of a cancel with no room
   gives `Conflict`. `formal/verus/src/wake_undo.rs` proves it.
 - **The timer follows.** An undo tells the daemon to plan again, as a call
-  does.
+  does. The arm of a due wake stays, and its tick then asks no model (ADR
+  `an-undone-wake-asks-no-model`).
 - **A refusal is `Refused`.** Each mistake that the tool finds changed
   nothing, and now says so. The model reads the text and can fix the
   call. Issue #656 has the same cause in `note`, and is not fixed here.

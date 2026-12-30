@@ -132,6 +132,7 @@ async fn an_undo_of_an_empty_cancel_changes_nothing() {
     let rig = Rig::new();
     let (answer, token) = rig.run(json!({"action": "cancel", "wake": 7}), "c0").await;
     assert_eq!(answer["cancelled"], false);
+    assert_eq!(answer["reason"], "there is no wake with this id");
     assert_eq!(rig.undo(&token).await, CompensationStatus::AlreadyRestored);
     assert_eq!(rig.waiting(), Vec::<String>::new());
 }
@@ -142,6 +143,41 @@ async fn an_undo_after_the_wake_ran_conflicts() {
     let (_, token) = rig.run(book(10), "c0").await;
     rig.stores.finish_wakes(i64::MAX).unwrap();
     assert_eq!(rig.undo(&token).await, CompensationStatus::Conflict);
+}
+
+/// A model reads why nothing was cancelled, so it can tell a wake that ran
+/// from one that never was (issue #689).
+#[tokio::test]
+async fn a_cancel_of_a_wake_that_ended_says_why() {
+    let rig = Rig::new();
+    let (booked, _) = rig.run(book(10), "c0").await;
+    let cancel = json!({"action": "cancel", "wake": booked["wake"]});
+    let (gone, _) = rig.run(cancel.clone(), "c1").await;
+    assert_eq!(gone.get("reason"), None, "it cancelled the wake");
+    let (again, _) = rig.run(cancel, "c2").await;
+    assert_eq!(again["reason"], "the wake was cancelled before");
+
+    let due = rig.stores.add_due_wake("fleet:1", "x", 0).unwrap();
+    let cancel = json!({"action": "cancel", "wake": due});
+    let (answer, _) = rig.run(cancel.clone(), "c3").await;
+    assert_eq!(answer["cancelled"], false);
+    assert_eq!(answer["reason"], "the wake is due, so it runs now or next");
+    rig.stores.finish_wakes(0).unwrap();
+    let (answer, _) = rig.run(cancel, "c4").await;
+    assert_eq!(answer["reason"], "the wake ran already");
+}
+
+/// JSON Schema counts `10.0` as an integer, and some models write it so
+/// (issue #689). A fraction stays a refusal.
+#[tokio::test]
+async fn a_whole_number_may_have_a_zero_fraction() {
+    let rig = Rig::new();
+    let input = json!({"action": "book", "in_minutes": 10.0, "about": "check CI"});
+    rig.run(input, "c0").await;
+    assert_eq!(rig.waiting(), ["check CI"]);
+    let half = json!({"action": "book", "in_minutes": 10.5, "about": "x"});
+    let error = rig.tool.execute(half, &ctx("c1")).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Refused);
 }
 
 /// Each mistake of the model is a refusal, so `enforce` knows that nothing

@@ -50,6 +50,21 @@ pub struct PendingWake {
     pub about: String,
 }
 
+/// What a cancel did, or why it cancelled nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancel {
+    /// This call cancelled the wake.
+    Cancelled,
+    /// The wake is due, so its tick runs now or next.
+    Due,
+    /// A tick ran after the wake.
+    Ran,
+    /// An earlier call cancelled the wake, or the owner took it back.
+    Before,
+    /// No wake has this id.
+    Unknown,
+}
+
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
@@ -255,30 +270,41 @@ impl SqliteStores {
     }
 
     /// Cancels the wake `id` for the call `key`, as [`Self::cancel_wake`]
-    /// does, and keeps the key. A retried call finds its own cancel, so it
-    /// gives the same answer. Only [`Self::undo_cancel`] of this call books
+    /// does, and keeps the key. It says why it cancelled nothing. A retried
+    /// call finds its own cancel, so it gives the same answer. Only [`Self::undo_cancel`] of this call books
     /// the wake again.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn cancel_wake_for(&self, key: &str, id: i64, now_ms: i64) -> Result<bool, AgentError> {
+    pub fn cancel_wake_for(&self, key: &str, id: i64, now_ms: i64) -> Result<Cancel, AgentError> {
         self.write(|tx| {
-            let mine: Option<bool> = tx
+            let row: Option<(String, i64, bool)> = tx
                 .query_row(
-                    "SELECT cancelled_by IS ?2 FROM wakes WHERE id = ?1",
+                    "SELECT status, at_ms, cancelled_by IS ?2 FROM wakes WHERE id = ?1",
                     params![id, key],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if mine == Some(true) {
-                return Ok(true);
+            let Some((status, at_ms, mine)) = row else {
+                return Ok(Cancel::Unknown);
+            };
+            if mine {
+                return Ok(Cancel::Cancelled);
             }
-            Ok(tx.execute(
-                "UPDATE wakes SET status = 'cancelled', cancelled_by = ?3 \
-                 WHERE id = ?1 AND status = 'pending' AND at_ms > ?2",
-                params![id, now_ms, key],
-            )? == 1)
+            Ok(match held_of(Some(&status)) {
+                Held::Pending if at_ms > now_ms => {
+                    tx.execute(
+                        "UPDATE wakes SET status = 'cancelled', cancelled_by = ?2 WHERE id = ?1",
+                        params![id, key],
+                    )?;
+                    Cancel::Cancelled
+                }
+                Held::Pending => Cancel::Due,
+                Held::Cancelled => Cancel::Before,
+                Held::Done => Cancel::Ran,
+                Held::Gone => Cancel::Unknown,
+            })
         })
     }
 
@@ -367,6 +393,23 @@ impl SqliteStores {
                 params![until_ms],
             )?)
         })
+    }
+
+    /// Whether a wake that is due at or before `until_ms` still waits. This
+    /// is the precheck of each follow-up tick, and it reads the wakes that
+    /// [`Self::finish_wakes`] ends after that tick.
+    ///
+    /// A failed read answers `true`, so the tick runs and no wake is lost.
+    #[must_use]
+    pub fn wake_waits(&self, until_ms: i64) -> bool {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM wakes WHERE status = 'pending' AND at_ms <= ?1)",
+                params![until_ms],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap_or(true)
     }
 
     /// The id and the time of the wake that the call `key` booked, if
@@ -801,18 +844,27 @@ mod tests {
         let stores = stores();
         let id = stores.add_wake("b1", 5 * MINUTE, "x", 0).unwrap();
         let before = stores.pending_wakes().unwrap();
-        assert!(stores.cancel_wake_for("c1", id, 0).unwrap());
+        assert_eq!(
+            stores.cancel_wake_for("c1", id, 0).unwrap(),
+            Cancel::Cancelled
+        );
         // A retry finds its own cancel, also once the time came. Another
         // call cancels nothing.
-        assert!(stores.cancel_wake_for("c1", id, 9 * MINUTE).unwrap());
-        assert!(!stores.cancel_wake_for("c2", id, 0).unwrap());
+        assert_eq!(
+            stores.cancel_wake_for("c1", id, 9 * MINUTE).unwrap(),
+            Cancel::Cancelled
+        );
+        assert_eq!(stores.cancel_wake_for("c2", id, 0).unwrap(), Cancel::Before);
         assert_eq!(stores.undo_cancel("c2", id).unwrap(), Step::Conflict);
         assert_eq!(stores.pending_wakes().unwrap(), []);
         assert_eq!(stores.undo_cancel("c1", id).unwrap(), Step::Apply);
         assert_eq!(stores.pending_wakes().unwrap(), before);
         assert_eq!(stores.undo_cancel("c1", id).unwrap(), Step::AlreadyRestored);
         // A later cancel stays, whatever an old undo asks.
-        assert!(stores.cancel_wake_for("c3", id, 0).unwrap());
+        assert_eq!(
+            stores.cancel_wake_for("c3", id, 0).unwrap(),
+            Cancel::Cancelled
+        );
         assert_eq!(stores.undo_cancel("c1", id).unwrap(), Step::Conflict);
         assert_eq!(stores.undo_cancel("c1", 99).unwrap(), Step::Conflict);
     }
@@ -828,7 +880,10 @@ mod tests {
                 .add_wake(&format!("c{n}"), 99 * MINUTE, "x", n)
                 .unwrap();
         }
-        assert!(chain.cancel_wake_for("k", first, 0).unwrap());
+        assert_eq!(
+            chain.cancel_wake_for("k", first, 0).unwrap(),
+            Cancel::Cancelled
+        );
         chain.add_wake("more", 99 * MINUTE, "x", 20).unwrap();
         assert_eq!(chain.undo_cancel("k", first).unwrap(), Step::Conflict);
         // A message of the owner starts a new chain, so the place is free.
@@ -838,7 +893,7 @@ mod tests {
         // The list: fleet wakes took each place.
         let list = stores();
         let id = list.add_wake("b", 99 * MINUTE, "x", 0).unwrap();
-        assert!(list.cancel_wake_for("k", id, 0).unwrap());
+        assert_eq!(list.cancel_wake_for("k", id, 0).unwrap(), Cancel::Cancelled);
         for n in 0..MAX_PENDING {
             list.add_due_wake(&format!("f{n}"), "x", 0).unwrap();
         }
@@ -865,7 +920,10 @@ mod tests {
         drop(conn);
         let stores = SqliteStores::open(&path).unwrap();
         assert_eq!(stores.undo_cancel("k", old).unwrap(), Step::Conflict);
-        assert!(stores.cancel_wake_for("k", live, 0).unwrap());
+        assert_eq!(
+            stores.cancel_wake_for("k", live, 0).unwrap(),
+            Cancel::Cancelled
+        );
         assert_eq!(stores.undo_cancel("k", live).unwrap(), Step::Apply);
     }
 
@@ -903,5 +961,35 @@ mod tests {
                 .contains("The next message of the owner starts a new chain"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_cancel_says_why_it_cancelled_nothing() {
+        let stores = stores();
+        let id = stores.add_wake("b1", 5 * MINUTE, "x", 0).unwrap();
+        let cancel = |id, now| stores.cancel_wake_for("c", id, now).unwrap();
+        assert_eq!(cancel(id + 1, 0), Cancel::Unknown);
+        assert_eq!(cancel(id, 5 * MINUTE), Cancel::Due);
+        stores.finish_wakes(5 * MINUTE).unwrap();
+        assert_eq!(cancel(id, 0), Cancel::Ran);
+        let gone = stores.add_wake("b2", 5 * MINUTE, "x", 0).unwrap();
+        stores.undo_booking("b2", gone).unwrap();
+        assert_eq!(cancel(gone, 0), Cancel::Before);
+    }
+
+    /// Issue #688: the precheck of a follow-up reads the wakes that its tick
+    /// ends, and no later one.
+    #[test]
+    fn a_wake_waits_until_its_tick_ends_it_or_an_undo_takes_it() {
+        let stores = stores();
+        assert!(!stores.wake_waits(i64::MAX));
+        let id = stores.add_wake("b1", 5 * MINUTE, "x", 0).unwrap();
+        assert!(!stores.wake_waits(5 * MINUTE - 1));
+        assert!(stores.wake_waits(5 * MINUTE));
+        stores.undo_booking("b1", id).unwrap();
+        assert!(!stores.wake_waits(5 * MINUTE));
+        stores.add_wake("b2", 5 * MINUTE, "x", 0).unwrap();
+        stores.finish_wakes(5 * MINUTE).unwrap();
+        assert!(!stores.wake_waits(5 * MINUTE));
     }
 }

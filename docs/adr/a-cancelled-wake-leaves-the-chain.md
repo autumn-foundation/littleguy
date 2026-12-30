@@ -23,7 +23,8 @@ Issue #132 found two problems:
   chain longer.
 - **A due wake does not cancel.** It ran or runs now. Without this rule,
   each tick cancels its own wake and books the next, and the chain never
-  ends. `cancel` of a due wake answers `"cancelled": false`.
+  ends. `cancel` of a due wake answers `"cancelled": false`, with a
+  `reason` (issue #689).
 - **The refusal says what to do:** "That is the limit of one chain. The
   next message of the owner starts a new chain". It does not ask the
   model to cancel a wake, because a wake can belong to a job or the

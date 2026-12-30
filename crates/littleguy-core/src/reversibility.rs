@@ -192,6 +192,13 @@ impl Tally {
         )
     }
 
+    /// Whether [`PIVOT_LIMIT`] applies: the pivot rule counted a call, and
+    /// some ops ran in shadow. An op in enforce keeps its undo.
+    #[must_use]
+    pub const fn over_counts_pivots(&self) -> bool {
+        self.pivot_asks > 0 && self.shadow_starts > 0
+    }
+
     /// The ops behind the counts, by the mode that they started in, such as
     /// `2 ops in shadow and 3 ops in enforce`.
     #[must_use]
@@ -208,6 +215,12 @@ impl Tally {
 /// The line for counts that no op adds to now, because the mode is `off`.
 pub const OLD_COUNTS: &str =
     "the mode is off: these counts are from earlier ops, and no new call counts";
+
+/// The limit of the count of the pivot rule. A shadow run keeps no undo, so
+/// the engine counts a write as final though its tool can take it back (ADR
+/// `a-note-takes-back-its-own-write`).
+pub const PIVOT_LIMIT: &str = "the pivot asks can be too many: shadow keeps no undo, so it also \
+     counts a call after a write that enforce could take back";
 
 /// A cell as the owner reads it, such as `write, irreversible`.
 #[must_use]

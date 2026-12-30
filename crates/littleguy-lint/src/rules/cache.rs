@@ -6,19 +6,17 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
-
-use super::{Pattern, matches};
+use super::{Pattern, hole, matches};
 use crate::bundle::{Kind, PromptBundle, Stability, Tool};
 use crate::diagnostic::{Diagnostic, Span};
+use crate::prose::without_blocks;
 use crate::rule::Rule;
 
 /// A hole of a template that takes another value on each request.
 static VOLATILE_HOLE: Pattern = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\{\{?|\$\{?|<%=?)\s*(?:now|clock|(?:current_)?(?:date|time|datetime|timestamp)|today|uuid|nonce|request_id|session_id|memory|memories|plan)\s*(?:\}\}?|%>|\b)",
+    hole(
+        "now|clock|(?:current_)?(?:date|time|datetime|timestamp)|today|uuid|nonce|request_id|session_id|memory|memories|plan",
     )
-    .ok()
 });
 
 /// Text that changes and comes before text that does not.
@@ -45,7 +43,8 @@ pub fn order(bundle: &PromptBundle, found: &mut Vec<Diagnostic>) {
         if segment.stability != Stability::Static || segment.kind != Kind::Charter {
             continue;
         }
-        for hole in matches(&VOLATILE_HOLE, &segment.text) {
+        // A hole in a code block can be an example, so it proves nothing.
+        for hole in matches(&VOLATILE_HOLE, &without_blocks(&segment.text)) {
             let has_static_after =
                 index < last_static || !segment.text[hole.end()..].trim().is_empty();
             if has_static_after {
@@ -103,7 +102,21 @@ pub fn drift(first: &PromptBundle, second: &PromptBundle, found: &mut Vec<Diagno
             .iter()
             .find(|other| other.origin == segment.origin);
         let Some(before) = before else { continue };
-        if segment.stability != Stability::Static || before.text == segment.text {
+        if segment.stability != Stability::Static {
+            continue;
+        }
+        if before.role != segment.role {
+            found.push(Diagnostic::new(
+                Rule::Cache001,
+                &segment.origin,
+                Span::of(&segment.text, 0, segment.text.len()),
+                format!(
+                    "this part is static, but its role changed from `{}` to `{}`",
+                    before.role, segment.role
+                ),
+            ));
+        }
+        if before.text == segment.text {
             continue;
         }
         let same = common_prefix(&before.text, &segment.text);

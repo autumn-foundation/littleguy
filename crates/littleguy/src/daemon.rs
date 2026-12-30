@@ -1231,23 +1231,40 @@ const fn tick_concluded(
     None
 }
 
-/// How a tick went, in a few words. `skipped` is the verdict of the
-/// heartbeat precheck, `finished` counts the booked wakes it ended, and
+/// Why the precheck skips a tick of `kind`, or `None` for a kind whose
+/// verdict it does not keep.
+#[cfg(all(
+    feature = "self-debug",
+    any(feature = "heartbeat", feature = "followups")
+))]
+const fn skip_reason(kind: crate::wake::Kind) -> Option<&'static str> {
+    match kind {
+        #[cfg(feature = "heartbeat")]
+        crate::wake::Kind::Heartbeat => Some("no goal due and no idea open"),
+        #[cfg(feature = "followups")]
+        crate::wake::Kind::Followup => Some("no booked wake is due"),
+        crate::wake::Kind::Brief => None,
+        #[cfg(feature = "reflection")]
+        crate::wake::Kind::Reflection => None,
+    }
+}
+
+/// How a tick went, in a few words. `skipped` says why the precheck skipped
+/// it ([`skip_reason`]), `finished` counts the booked wakes it ended, and
 /// `trace` says what it did: its tool calls and its answer (ADR 0028).
 /// `concluded` names the no-change verdicts of the tick, as a success (ADR
 /// `no-change-is-a-pass`).
 #[cfg(feature = "self-debug")]
 fn tick_outcome(
-    skipped: Option<bool>,
+    skipped: Option<&str>,
     finished: usize,
     trace: Option<&crate::trace::TickTrace>,
     concluded: Option<&str>,
 ) -> String {
-    let mut ran = if skipped == Some(true) {
-        String::from("skipped by the precheck: no goal due and no idea open; no model call")
-    } else {
-        trace.map_or_else(|| String::from("ran"), ran_with)
-    };
+    let mut ran = skipped.map_or_else(
+        || trace.map_or_else(|| String::from("ran"), ran_with),
+        |why| format!("skipped by the precheck: {why}; no model call"),
+    );
     if let Some(concluded) = concluded {
         ran = format!("{ran}; {concluded}");
     }
@@ -1269,7 +1286,7 @@ fn log_tick(
     stores: &SqliteStores,
     wake: (Timestamp, crate::wake::Kind),
     now: Timestamp,
-    skipped: Option<bool>,
+    skipped: Option<&str>,
     finished: usize,
     trace: Option<&crate::trace::TickTrace>,
 ) -> Result<()> {
@@ -1967,7 +1984,9 @@ impl Daemon {
                 .unwrap_or_default(),
             #[cfg(all(feature = "followups", not(feature = "subthreads")))]
             wake_links: crate::plans::WakeLinks::default(),
-            #[cfg(feature = "heartbeat")]
+            #[cfg(feature = "followups")]
+            tick_time: Arc::default(),
+            #[cfg(any(feature = "heartbeat", feature = "followups"))]
             verdict: Arc::default(),
             #[cfg(feature = "reflection")]
             pending_pass: Arc::default(),
@@ -3742,12 +3761,11 @@ impl Daemon {
             };
             #[cfg(feature = "self-debug")]
             {
-                #[cfg(feature = "heartbeat")]
-                let skipped = (kind == crate::wake::Kind::Heartbeat)
-                    .then(|| self.kit.verdict.take_skipped())
-                    .flatten();
-                // With no heartbeat there is no precheck to skip a tick.
-                #[cfg(not(feature = "heartbeat"))]
+                #[cfg(any(feature = "heartbeat", feature = "followups"))]
+                let skipped =
+                    skip_reason(kind).filter(|_| self.kit.verdict.take_skipped() == Some(true));
+                // With neither, no precheck skips a tick that the log names.
+                #[cfg(not(any(feature = "heartbeat", feature = "followups")))]
                 let skipped = None;
                 let trace = tick_trace(self.live.traces(), state.as_ref());
                 // A restart forgets the pass of a reflection, so the precheck
@@ -3802,6 +3820,9 @@ impl Daemon {
         )
     )]
     fn name_tick(&self, at_ms: i64, kind: crate::wake::Kind) -> Result<()> {
+        // The precheck of a follow-up looks for wakes up to the same time.
+        #[cfg(feature = "followups")]
+        self.kit.tick_time.set(at_ms);
         #[cfg(feature = "followups")]
         let goal = match self.kit.stores.as_ref() {
             Some(stores) if kind == crate::wake::Kind::Followup => {

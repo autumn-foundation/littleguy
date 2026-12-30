@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::http::{MAX_BODY_BYTES, SseFrames, Text, credential_client, error_kind};
 use crate::openai::cache_key;
+use crate::reasoning::Reasoning;
 
 mod session;
 pub use session::{GRANT_KIND, GRANT_VERSION, Grant, RELAY_TOKEN_VAR, Session, login, models};
@@ -24,6 +25,8 @@ pub struct PlanModel {
     grant: Grant,
     model: String,
     id: String,
+    /// How hard the model thinks. `None` leaves its own default.
+    reasoning: Option<Reasoning>,
     http: Result<reqwest::Client, AgentError>,
 }
 
@@ -35,8 +38,25 @@ impl PlanModel {
             grant: grant.into(),
             model: model.to_owned(),
             id: format!("chatgpt-plan:{model}"),
+            reasoning: None,
             http: credential_client(),
         }
+    }
+
+    /// Ask the model for `effort`.
+    #[must_use]
+    pub const fn reasoning(mut self, effort: Reasoning) -> Self {
+        self.reasoning = Some(effort);
+        self
+    }
+
+    /// The body of one call for `request`.
+    fn body(&self, request: &ChatRequest, key: Option<&str>) -> Value {
+        let mut body = body(request, &self.model, key);
+        if let Some(effort) = self.reasoning {
+            body["reasoning"] = json!({"effort": effort.as_str()});
+        }
+        body
     }
 
     async fn answer(
@@ -45,7 +65,7 @@ impl PlanModel {
         on_delta: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ChatResponse, AgentError> {
         let key = cache_key(&self.model, request);
-        let body = body(request, &self.model, key.as_deref());
+        let body = self.body(request, key.as_deref());
         let (base, token) = self.grant.access().await?;
         let mut call = self
             .http
@@ -455,6 +475,13 @@ mod tests {
             draw: None,
         };
         let key = cache_key("gpt-fixture", &request).unwrap();
+        assert!(model.body(&request, None).get("reasoning").is_none());
+        let thinks = PlanModel::new(Grant::relay("http://r/v1", "t").unwrap(), "gpt-fixture")
+            .reasoning(Reasoning::High);
+        assert_eq!(
+            thinks.body(&request, None)["reasoning"],
+            json!({"effort": "high"})
+        );
         let answer = model.chat(&request).await.unwrap();
         assert!(matches!(&answer.content[0], ContentPart::Text(text) if text == "relayed"));
         let head = server.await.unwrap();

@@ -14,9 +14,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use autumn_harvest_agent::AgentError;
+use autumn_harvest_agent::{AgentError, ErrorKind};
 use littleguy_core::SubthreadId;
 use littleguy_core::subthread::{Event, Phase, step};
+use littleguy_core::thread_model::ThreadModel;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::SqliteStores;
@@ -83,6 +84,9 @@ pub struct Subthread {
     /// The project where it has a project Sprite of its own (ADR
     /// `a-thread-with-its-own-sprite`).
     pub project: Option<String>,
+    /// The model that it asked for. `None` is the one of the main chat (ADR
+    /// `a-thread-picks-its-model`).
+    pub model: Option<ThreadModel>,
     /// When it was opened, in epoch milliseconds.
     pub created_ms: i64,
     /// When it last changed, in epoch milliseconds.
@@ -101,12 +105,25 @@ impl Subthread {
     }
 }
 
-pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms, project";
+pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms, project, model";
 
 pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
     let id: u32 = row.get(0)?;
     let opener: String = row.get(2)?;
     let phase: String = row.get(3)?;
+    // A text that this build cannot read is an error. The model of the main
+    // chat in its place would be a silent change.
+    let model = row
+        .get::<_, Option<String>>(7)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
     Ok(Subthread {
         id: SubthreadId::new(id).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -121,6 +138,7 @@ pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
         created_ms: row.get(4)?,
         active_ms: row.get(5)?,
         project: row.get(6)?,
+        model,
     })
 }
 
@@ -165,7 +183,8 @@ impl SqliteStores {
 
     /// Opens a side thread for the request `key`, and returns it. A second
     /// request with the same key gets the first thread. With `project`, the
-    /// thread has a project Sprite of its own there.
+    /// thread has a project Sprite of its own there. With `model`, it runs on
+    /// that one.
     ///
     /// # Errors
     ///
@@ -175,20 +194,25 @@ impl SqliteStores {
         key: &str,
         title: Option<&str>,
         opener: Opener,
-        project: Option<&str>,
+        (project, model): (Option<&str>, Option<&ThreadModel>),
         now_ms: i64,
     ) -> Result<Subthread, AgentError> {
+        let model = model
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| AgentError::new(ErrorKind::Decode, error.to_string()))?;
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO subthreads (key, title, opener, phase, created_ms, active_ms, project) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) ON CONFLICT (key) DO NOTHING",
+                "INSERT INTO subthreads (key, title, opener, phase, created_ms, active_ms, project, model) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7) ON CONFLICT (key) DO NOTHING",
                 params![
                     key,
                     title,
                     opener.as_str(),
                     phase_text(Phase::Idle),
                     now_ms,
-                    project
+                    project,
+                    model
                 ],
             )?;
             Ok(tx.query_row(
@@ -307,7 +331,7 @@ mod tests {
 
     fn open(stores: &SqliteStores, key: &str) -> Subthread {
         stores
-            .open_subthread(key, None, Opener::Owner, None, 1_000)
+            .open_subthread(key, None, Opener::Owner, (None, None), 1_000)
             .unwrap()
     }
 
@@ -324,6 +348,22 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_keeps_the_model_that_it_asked_for() {
+        let stores = stores();
+        assert_eq!(open(&stores, "k1").model, None);
+        let model = ThreadModel {
+            provider: Some(littleguy_core::ModelProvider::OpenRouter),
+            name: Some(String::from("a/b")),
+            reasoning: Some(littleguy_core::ModelReasoning::High),
+        };
+        let thread = stores
+            .open_subthread("k2", None, Opener::Owner, (None, Some(&model)), 1_000)
+            .unwrap();
+        assert_eq!(thread.model.as_ref(), Some(&model));
+        assert_eq!(stores.subthread(thread.id).unwrap(), Some(thread));
+    }
+
+    #[test]
     fn a_retried_open_gets_the_first_thread() {
         let stores = stores();
         let one = open(&stores, "k1");
@@ -332,7 +372,13 @@ mod tests {
         assert_eq!(one.title, None);
         assert_eq!(
             stores
-                .open_subthread("k1", Some("other"), Opener::Assistant, Some("app"), 2_000)
+                .open_subthread(
+                    "k1",
+                    Some("other"),
+                    Opener::Assistant,
+                    (Some("app"), None),
+                    2_000
+                )
                 .unwrap(),
             one
         );
@@ -346,7 +392,7 @@ mod tests {
     fn a_thread_keeps_the_project_of_its_own_sprite() {
         let stores = stores();
         let own = stores
-            .open_subthread("k1", None, Opener::Owner, Some("app"), 1_000)
+            .open_subthread("k1", None, Opener::Owner, (Some("app"), None), 1_000)
             .unwrap();
         assert_eq!(own.project.as_deref(), Some("app"));
         assert_eq!(stores.subthread(own.id).unwrap(), Some(own));

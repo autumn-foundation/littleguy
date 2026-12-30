@@ -99,7 +99,13 @@ fn of_the_assistant(stores: &SqliteStores, n: u32, now_ms: &mut i64) -> Outcome<
 /// Opens thread `n` as the owner does on the page.
 fn of_the_owner(stores: &SqliteStores, n: u32, now_ms: i64) -> Outcome<SubthreadId> {
     let id = stores
-        .open_subthread(&format!("owner-{n}"), None, Opener::Owner, None, now_ms)?
+        .open_subthread(
+            &format!("owner-{n}"),
+            None,
+            Opener::Owner,
+            (None, None),
+            now_ms,
+        )?
         .id;
     if !n.is_multiple_of(10) {
         stores.name_subthread(id, &format!("My question {n} about the trip"), true)?;

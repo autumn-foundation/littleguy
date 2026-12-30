@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 /// token in the key variable and its relay in the route. If an empty
 /// route fell back to the default host, the token would go to the real
 /// provider. So an empty route stays "", and [`key_route`] refuses it.
-pub const KEY_ROUTES: [&str; 2] = ["LG_CLAUDE_ENDPOINT", "LG_BASE_URL"];
+pub const KEY_ROUTES: [&str; 3] = ["LG_CLAUDE_ENDPOINT", "LG_BASE_URL", "LG_MODEL_RELAY"];
 
 /// The value parser of a key route. It refuses an empty URL.
 ///

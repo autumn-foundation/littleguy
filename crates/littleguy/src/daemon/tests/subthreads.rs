@@ -9,6 +9,7 @@ use autumn_harvest_agent::{
 };
 use littleguy_core::SubthreadId;
 use littleguy_core::subthread::Event;
+use littleguy_core::thread_model::ThreadModel;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::subthreads::Opener;
 use serde_json::json;
@@ -151,6 +152,7 @@ async fn new_thread(handle: &Handle, key: &str) -> SubthreadId {
             key: String::from(key),
             title: None,
             project: None,
+            model: None,
         },
     )
     .await;
@@ -347,6 +349,7 @@ async fn a_daemon_off_the_loop_hosts_no_thread() {
         key: String::from("k-1"),
         title: None,
         project: None,
+        model: None,
     };
     assert!(matches!(
         daemon.handle_request(UID, open).await,
@@ -872,7 +875,7 @@ async fn a_start_brings_a_cut_thread_to_rest() {
     let dir = tempfile::tempdir().unwrap();
     let stores = SqliteStores::open(crate::memory::path_for(&dir.path().join("lg.db"))).unwrap();
     let thread = stores
-        .open_subthread("k-1", Some("Docs"), Opener::Owner, None, 1)
+        .open_subthread("k-1", Some("Docs"), Opener::Owner, (None, None), 1)
         .unwrap();
     stores.move_subthread(thread.id, Event::Start, 2).unwrap();
     drop(stores);
@@ -1211,6 +1214,7 @@ async fn a_thread_with_its_own_sprite_is_a_session() {
             key: String::from("k-1"),
             title: None,
             project: Some(String::from("app")),
+            model: None,
         };
         let Response::Subthread { entry } = ask(&handle, open).await else {
             panic!("the thread opens");
@@ -1301,6 +1305,71 @@ async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
     .await;
 }
 
+/// Gives each choice a model of its own, and knows only one name.
+#[derive(Debug, Default)]
+struct OneModel(Arc<Gated>);
+
+impl crate::subthreads::Models for OneModel {
+    fn build(&self, choice: &ThreadModel) -> anyhow::Result<Arc<dyn AgentModel>> {
+        anyhow::ensure!(choice.name.as_deref() == Some("a/b"), "no key for it");
+        Ok(Arc::clone(&self.0) as _)
+    }
+
+    fn window<'a>(&'a self, _: &'a ThreadModel) -> BoxFuture<'a, Option<crate::window::Window>> {
+        Box::pin(async { None })
+    }
+}
+
+/// ADR `a-thread-picks-its-model`: the thread runs on the model that it
+/// asked for, and the others stay on the one of the main chat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_runs_on_the_model_that_it_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, own) = (Arc::new(Gated::default()), Arc::new(Gated::default()));
+    let extras = Extras {
+        hosts_threads: true,
+        thread_models: Some(Arc::new(OneModel(Arc::clone(&own)))),
+        ..Extras::default()
+    };
+    let db = dir.path().join("lg.db");
+    let model: Arc<dyn AgentModel> = Arc::clone(&main) as _;
+    let daemon = Daemon::open_with(&db, &config(), model, UID, false, extras).unwrap();
+    serving(dir.path(), daemon, |handle| async move {
+        let open = |key: &str, name: &str| Request::SubthreadOpen {
+            key: String::from(key),
+            title: None,
+            project: None,
+            model: Some(ThreadModel {
+                name: Some(String::from(name)),
+                ..ThreadModel::default()
+            }),
+        };
+        let answer = ask(&handle, open("k-1", "a/b")).await;
+        let Response::Subthread { entry } = answer else {
+            panic!("the thread opens: {answer:?}");
+        };
+        let picked = entry.model.and_then(|model| model.name);
+        assert_eq!(picked.as_deref(), Some("a/b"));
+        say(&handle, entry.id, "c-1", "hello").await;
+        assert_eq!(own.sessions.lock().unwrap().len(), 1);
+        assert_eq!(main.sessions.lock().unwrap().len(), 0);
+        let plain = new_thread(&handle, "k-2").await;
+        say(&handle, plain, "c-2", "hello").await;
+        assert_eq!(own.sessions.lock().unwrap().len(), 1);
+        assert_eq!(main.sessions.lock().unwrap().len(), 1);
+        // A model that cannot run opens no thread.
+        for (name, why) in [("c/d", "no key"), ("c d", "model name")] {
+            let answer = ask(&handle, open("k-3", name)).await;
+            assert!(
+                matches!(&answer, Response::Error { message } if message.contains(why)),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(listed(&handle).await.len(), 2);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_gets_its_own_sprite_only_in_a_project_that_has_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -1310,6 +1379,7 @@ async fn a_thread_gets_its_own_sprite_only_in_a_project_that_has_one() {
             key: String::from("k-1"),
             title: None,
             project: Some(String::from("app")),
+            model: None,
         };
         let answer = ask(&handle, open).await;
         assert!(

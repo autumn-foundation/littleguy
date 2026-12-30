@@ -12,7 +12,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use autumn_harvest_agent::{AgentModel, BoxFuture};
 use littleguy_core::SubthreadId;
+use littleguy_core::thread_model::ThreadModel;
 use littleguy_stores::SqliteStores;
 
 #[cfg(feature = "projects")]
@@ -26,6 +28,8 @@ pub struct Seat {
     pub id: SubthreadId,
     /// The project where it has a project Sprite of its own.
     pub project: Option<String>,
+    /// The model that it asked for. `None` is the one of the main chat.
+    pub model: Option<ThreadModel>,
     /// The database path of the main chat. The overlays live beside it.
     #[cfg(feature = "refine")]
     pub home_db: std::path::PathBuf,
@@ -65,6 +69,23 @@ impl std::fmt::Debug for Seat {
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
+}
+
+/// Builds the models that the threads ask for (ADR
+/// `a-thread-picks-its-model`).
+pub trait Models: std::fmt::Debug + Send + Sync {
+    /// The model of `choice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the choice cannot run, such as one with no key.
+    fn build(&self, choice: &ThreadModel) -> anyhow::Result<Arc<dyn AgentModel>>;
+
+    /// The window of the model of `choice`.
+    fn window<'a>(
+        &'a self,
+        choice: &'a ThreadModel,
+    ) -> BoxFuture<'a, Option<crate::window::Window>>;
 }
 
 /// Keeps the runtime files of the threads in the durable store, so a

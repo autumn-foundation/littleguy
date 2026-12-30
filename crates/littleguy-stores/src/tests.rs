@@ -829,7 +829,13 @@ mod shared {
             crate::Source::Held(_) => false,
         };
         let id = main
-            .open_subthread("key", None, crate::subthreads::Opener::Owner, None, 1)
+            .open_subthread(
+                "key",
+                None,
+                crate::subthreads::Opener::Owner,
+                (None, None),
+                1,
+            )
             .unwrap()
             .id;
         let side = main.for_subthread(id);

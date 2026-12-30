@@ -76,10 +76,12 @@ use crate::empty_turn::{NO_ANSWER, is_blank};
 use crate::http::Text;
 pub use crate::prefix::{CacheTtl, MEMORY_HEAD, prefix_blocks, split_snapshot, system_blocks};
 use crate::price::{self, CacheWrites, UsageKey, usage_key};
+use crate::reasoning::Reasoning;
 use crate::recent::Recent;
 use crate::turn_store::Chain;
 
-/// The default model. Only this model gets the effort and the fallback.
+/// The default model. Only this model gets the fallback, and an effort that
+/// the owner did not ask for.
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// The Messages API endpoint.
 pub const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
@@ -91,7 +93,7 @@ pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// The most output of one turn on a current model. The API needs a number,
 /// so a turn that sets none asks for the model's own maximum.
 pub const MAX_OUTPUT_TOKENS: u32 = 128_000;
-/// The effort of the default model.
+/// The effort of the default model, when the owner asks for none.
 pub const EFFORT: &str = "high";
 pub use crate::http::{MAX_BODY_BYTES, SseFrames, error_kind};
 
@@ -103,6 +105,9 @@ pub struct ClaudeModel {
     model: String,
     /// The model and every setting that changes its answers.
     id: String,
+    /// The effort that the owner asked for. `None` sends [`EFFORT`] to the
+    /// default model, and nothing to another one.
+    reasoning: Option<Reasoning>,
     client: crate::http::Http,
     turns: Turns,
     /// How long the provider keeps Tier 0 in its cache.
@@ -159,7 +164,8 @@ impl ClaudeModel {
             api_key: api_key.into(),
             endpoint: ENDPOINT.into(),
             model: DEFAULT_MODEL.into(),
-            id: model_id(DEFAULT_MODEL),
+            id: model_id(DEFAULT_MODEL, None),
+            reasoning: None,
             client,
             turns: Turns::default(),
             ttl: CacheTtl::default(),
@@ -173,7 +179,16 @@ impl ClaudeModel {
     #[must_use]
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
-        self.id = model_id(&self.model);
+        self.id = model_id(&self.model, self.reasoning);
+        self
+    }
+
+    /// Ask the model for `effort`. Claude takes `low` and up: its thinking
+    /// has no off switch on the current models.
+    #[must_use]
+    pub fn reasoning(mut self, effort: Reasoning) -> Self {
+        self.reasoning = Some(effort);
+        self.id = model_id(&self.model, self.reasoning);
         self
     }
 
@@ -211,11 +226,18 @@ impl ClaudeModel {
 }
 
 /// The id of `model` with its settings. A response cache keys on it.
-fn model_id(model: &str) -> String {
+fn model_id(model: &str, reasoning: Option<Reasoning>) -> String {
+    let effort = reasoning.map(Reasoning::as_str);
     if model == DEFAULT_MODEL {
-        format!("{model}+effort={EFFORT}+fallbacks=default")
+        format!(
+            "{model}+effort={}+fallbacks=default",
+            effort.unwrap_or(EFFORT)
+        )
     } else {
-        model.to_string()
+        effort.map_or_else(
+            || model.to_string(),
+            |effort| format!("{model}+effort={effort}"),
+        )
     }
 }
 
@@ -253,6 +275,9 @@ impl ClaudeModel {
         let mut body = request_body(request, &self.model, self.ttl, |before, visible| {
             self.turns.get(before, visible)
         });
+        if let Some(effort) = self.reasoning {
+            body["output_config"] = json!({"effort": effort.as_str()});
+        }
         if self.diagnostics.unwrap_or(self.endpoint == ENDPOINT) {
             let previous =
                 newest_answer_key(request, &self.model).and_then(|key| self.ids.get(&key));
@@ -1590,8 +1615,8 @@ mod tests {
         });
         assert!(body.get("output_config").is_none());
         assert!(body.get("fallbacks").is_none());
-        assert_eq!(model_id("claude-haiku-5-5"), "claude-haiku-5-5");
-        assert!(model_id(DEFAULT_MODEL).contains("effort=high"));
+        assert_eq!(model_id("claude-haiku-5-5", None), "claude-haiku-5-5");
+        assert!(model_id(DEFAULT_MODEL, None).contains("effort=high"));
     }
 
     #[test]

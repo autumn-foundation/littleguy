@@ -55,10 +55,13 @@ that speaks the same API, such as a local one.
 
 A reasoning model writes hidden reasoning before each answer, and that
 output takes time: on a slow turn it can be half of what the model writes.
-`--reasoning` (or `LG_REASONING`) sets how much, for `--model openai` and
-`--model openrouter`: `none`, `minimal`, `low`, `medium` or `high`. Without
-it, the model's own default holds. OpenAI gets `reasoning_effort`, and
-OpenRouter gets its `reasoning` object, where `none` turns reasoning off:
+`--reasoning` (or `LG_REASONING`) sets how much: `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh` or `max`. Without it, the model's own default
+holds. Not every model has every level, and the provider refuses a level
+that its model lacks. Claude starts at `low`, since its thinking has no off
+switch. OpenAI gets `reasoning_effort`, OpenRouter and the ChatGPT plan get a
+`reasoning` object, and Claude gets `output_config.effort`. On OpenRouter,
+`none` turns reasoning off:
 
 ```sh
 cargo run --bin lg -- serve --model openrouter --model-name <vendor>/<model> --reasoning low
@@ -94,10 +97,19 @@ The API key never goes in `lg.toml`. A change applies at the next start of
 [model]
 provider = "openrouter"       # offline, claude, openai, openrouter or chatgpt-plan
 name = "vendor/model"
-reasoning = "low"             # openai and openrouter only
+reasoning = "low"             # none, minimal, low, medium, high, xhigh or max
 tick_name = "vendor/small"    # heartbeat ticks, reflections and memory passes
-tick_reasoning = "low"        # openai and openrouter only
+tick_reasoning = "low"        # the same levels
 ```
+
+A side thread can run on another model than the main chat. The request that
+opens it takes a provider, a model name and a reasoning effort, as a coding
+session of zerg does. A thread on another provider uses the key of that
+provider. When the main chat calls a relay (`LG_BASE_URL` or
+`LG_CLAUDE_ENDPOINT`), set `LG_MODEL_RELAY` to a relay that serves each
+provider under its name, such as `<relay>/openrouter/v1`. Without it, lg
+refuses such a thread, because the key can be a token of the relay
+([ADR](docs/adr/a-thread-picks-its-model.md)).
 
 ### Use a ChatGPT plan
 

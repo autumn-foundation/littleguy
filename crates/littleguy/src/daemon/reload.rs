@@ -234,6 +234,9 @@ pub(super) struct Kit {
     /// The durable copies of the runtime files of the threads.
     #[cfg(feature = "subthreads")]
     pub(super) thread_files: Option<Arc<dyn crate::subthreads::Files>>,
+    /// Builds the model that a side thread asks for.
+    #[cfg(feature = "subthreads")]
+    pub(super) thread_models: Option<Arc<dyn crate::subthreads::Models>>,
     /// The way of the tools of the main chat to its side threads. `None`
     /// in a daemon that runs none, such as that of a side thread.
     #[cfg(feature = "subthreads")]

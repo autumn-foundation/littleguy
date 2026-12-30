@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use littleguy_core::thread_model::ThreadModel;
 use littleguy_core::{MessageId, SubthreadId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
@@ -220,6 +221,10 @@ pub enum Request {
         /// Without it, the thread works as any other one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// The model of the thread. Without it, the thread runs on the one
+        /// of the main chat (ADR `a-thread-picks-its-model`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ThreadModel>,
     },
     /// Give a side thread another name. Only the owner may.
     SubthreadRename {
@@ -2548,6 +2553,10 @@ pub struct SubthreadEntry {
     /// The project where it has a project Sprite of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The model that it asked for. An older lg gives none, and its thread
+    /// runs on the model of the main chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ThreadModel>,
     /// When it was opened, in epoch milliseconds.
     pub created_ms: i64,
     /// When it last changed, in epoch milliseconds.
@@ -4778,11 +4787,17 @@ mod tests {
                 key: String::from("k-1"),
                 title: None,
                 project: None,
+                model: None,
             },
             Request::SubthreadOpen {
                 key: String::from("k-2"),
                 title: None,
                 project: Some(String::from("app")),
+                model: Some(ThreadModel {
+                    provider: Some(littleguy_core::ModelProvider::Claude),
+                    name: Some(String::from("claude-x")),
+                    reasoning: Some(littleguy_core::ModelReasoning::High),
+                }),
             },
             Request::SubthreadRename {
                 thread: SubthreadId::new(3).unwrap(),
@@ -4817,6 +4832,7 @@ mod tests {
             phase: SubthreadPhase::Waiting,
             opener: SubthreadOpener::Owner,
             project: None,
+            model: None,
             created_ms: 10,
             active_ms: 20,
             step: None,

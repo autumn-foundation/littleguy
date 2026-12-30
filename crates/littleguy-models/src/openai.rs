@@ -44,6 +44,7 @@ use crate::empty_turn::{NO_ANSWER, is_blank};
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, Text, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
 use crate::price::{UsageKey, usage_key};
+pub use crate::reasoning::Reasoning;
 use crate::recent::Recent;
 
 mod sticky;
@@ -516,35 +517,6 @@ fn assistant_message(parts: &[ContentPart]) -> Value {
         message["tool_calls"] = json!(calls);
     }
     message
-}
-
-/// How hard a reasoning model thinks before it answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reasoning {
-    /// No reasoning.
-    None,
-    /// The least reasoning that the model offers.
-    Minimal,
-    /// Little reasoning.
-    Low,
-    /// The middle.
-    Medium,
-    /// The most reasoning.
-    High,
-}
-
-impl Reasoning {
-    /// The name of the effort, as the APIs and the flag spell it.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
 }
 
 /// Puts `effort` into `body` in the field of `provider`. OpenAI takes

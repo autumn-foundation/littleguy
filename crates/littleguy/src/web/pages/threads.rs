@@ -185,6 +185,7 @@ pub(super) async fn open(
         key: crate::client::fresh_message_id(),
         title: None,
         project: None,
+        model: None,
     };
     change(&state, &session, &csrf, None, request).await
 }
@@ -512,6 +513,7 @@ mod tests {
             phase: SubthreadPhase::Working,
             opener: crate::protocol::SubthreadOpener::Owner,
             project: None,
+            model: None,
             created_ms: 0,
             active_ms: 0,
             step: Some(SubthreadStep {

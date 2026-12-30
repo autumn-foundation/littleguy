@@ -38,6 +38,7 @@ case "$*" in
   "fetch --locked") exit 0 ;;
   "mutants --list "*) printf '%s\n' "src/calc.rs:2:7: replace + with - in add" "src/calc.rs:6:7: replace > with == in big"; exit 0 ;;
 esac
+flags=$*
 while [ $# -gt 0 ]; do
   case $1 in
     --output) out=$2; shift ;;
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 echo "$CARGO_TARGET_DIR $CARGO_NET_OFFLINE" >>"$out/../seen"
+echo "$flags" >>"$out/../flags"
 echo "$CARGO_BUILD_JOBS $RUST_TEST_THREADS ${CARGO_INCREMENTAL:-}" >>"$out/../width"
 mkdir -p "$out/mutants.out/log"
 if grep -q MUTATED src/calc.rs; then echo "the tree is not clean"; exit 1; fi
@@ -187,6 +189,7 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
         names: &ready.names,
         limit_secs,
         frugal: false,
+        small: false,
     };
     let late = steps
         .arm(&run, "k:1", step(Arm::New, &run.head, 1), &alive)
@@ -238,6 +241,7 @@ async fn a_restart_in_a_build_drops_what_it_built() {
         names: &ready.names,
         limit_secs,
         frugal: false,
+        small: false,
     };
     let home = folder(&fake);
     let built = home.join("target-old/built");
@@ -287,6 +291,7 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
         names: &ready.names,
         limit_secs: 600,
         frugal: false,
+        small: false,
     };
     let stopped = steps.arm(&run, "k:1", step, &alive).await;
     assert_eq!(stopped, Err(StepError::Superseded));
@@ -318,6 +323,7 @@ async fn a_build_that_takes_the_memory_is_ended_first() {
         names: &ready.names,
         limit_secs: 600,
         frugal: true,
+        small: false,
     };
     let width = folder(&fake).join("width");
     let shrink = async {
@@ -346,6 +352,7 @@ async fn a_compiler_that_the_kernel_ended_is_no_failed_test() {
         names: &ready.names,
         limit_secs: 60,
         frugal: false,
+        small: false,
     };
     let ended = steps.arm(&run, "k:1", step, &|| true).await;
     assert!(matches!(ended, Err(StepError::Memory(_))), "{ended:?}");
@@ -462,4 +469,29 @@ async fn a_list_of_long_names_reads_whole() {
     std::fs::remove_file(&path).unwrap();
     let gone = steps.names(&run.project, "gone").await;
     assert!(matches!(gone, Err(StepError::Failed(_))), "{gone:?}");
+}
+
+/// Only a step that asks for the small build leaves the default features out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_step_builds_without_default_features() {
+    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
+    let steps = shards(&rig);
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    for (key, small) in [("k:1", false), ("k:2", true)] {
+        let step = ArmStep {
+            arm: Arm::New,
+            tree: &run.head,
+            names: &ready.names,
+            limit_secs: 60,
+            frugal: true,
+            small,
+        };
+        steps.arm(&run, key, step, &|| true).await.unwrap();
+    }
+    let flags = std::fs::read_to_string(folder(&fake).join("flags")).unwrap();
+    let small: Vec<bool> = flags
+        .lines()
+        .map(|line| line.contains(" --no-default-features "))
+        .collect();
+    assert_eq!(small, [false, true], "{flags}");
 }

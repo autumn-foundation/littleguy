@@ -90,6 +90,9 @@ pub struct ArmStep<'a> {
     /// Whether an earlier step took the memory of the Sprite, so this one
     /// runs one compiler and one test at a time.
     pub frugal: bool,
+    /// Whether the arm builds without default features, because the whole
+    /// build does not fit in the memory of the Sprite.
+    pub small: bool,
 }
 
 /// Why a step gave no report.
@@ -454,6 +457,8 @@ struct Progress {
     /// Whether a step took the memory of the Sprite. Each later step then
     /// runs one compiler and one test at a time.
     frugal: bool,
+    /// Whether both arms build without default features.
+    small: bool,
     /// The seconds of the steps, less the first one of each arm.
     spent_secs: u64,
 }
@@ -848,6 +853,7 @@ async fn take_step(
         names: &names,
         limit_secs,
         frugal: progress.frugal,
+        small: progress.small,
     };
     let report = settings.steps.arm(run, key, step, alive).await?;
     Ok(match arm {

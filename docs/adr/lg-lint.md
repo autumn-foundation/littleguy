@@ -55,6 +55,20 @@ conditions and 40%, are ours. No paper sets them.
   tools first.
 - **Only a proof is an error.** `CACHE001`, `CACHE002`, `SEC001` and
   `TOOL001` are errors, and `lg-lint` exits with 1. The rest are warnings.
+  A template hole counts only when it closes and holds template syntax:
+  `{date}` and `{now:%Y}`, not `{date: string}`, which is an output shape.
+  `CACHE001` reads no hole in a code block, because it can be an example.
+  `SEC001` does: a fence is a common way to wrap outside text, and it does
+  not hold that text. A property is required by its text only when the text
+  has no condition: "Required when `id` is empty" is right to stay out of
+  `required` (issue 679).
+- **`compare` reports an unstable prefix, not each cache miss.** It finds a
+  static part with another text, place or role, and tools in another order
+  or as other bytes. A tool or a part that comes or goes also misses the
+  cache, but it is a real change of the prompt, so `compare` says nothing.
+- **A bundle with another key does not read.** A raw API request holds its
+  prompt in `system` and `messages`. A check that skips them would pass a
+  prompt that nobody read.
 - **`TOOL001` does not ask for a `required` list.** A tool with only
   optional fields needs none. The rule fires when the text says "required"
   and the schema does not, when `required` names no property, when the text
@@ -95,6 +109,11 @@ request, has no error, and neither has the change between two messages.
 So nothing that is left is wrong, but there are only three findings, and
 the rules were tuned on the same texts. This does not show a rate under
 10%. A rule that is wrong on new text goes, or its bound moves.
+
+Two were wrong on new text the same day (issue 679), and both were errors:
+`CACHE001` on an output shape, and `TOOL001` on a condition. The Decision
+has their new bounds. Each one now misses some real bugs, such as "Required.
+Send it when the user asks", because an error needs a proof.
 
 ## Not built
 

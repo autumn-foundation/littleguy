@@ -28,6 +28,19 @@ static OPEN_LIST: Pattern =
 /// A property that its text calls required.
 static REQUIRED: Pattern = LazyLock::new(|| Regex::new(r"(?i)\A\s*\(?required\b").ok());
 
+/// A word that limits a requirement to some calls: a condition anywhere in
+/// the text, or a preposition right after "required". The schema cannot
+/// say "required" for such a property.
+static CONDITIONAL: Pattern = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \b(?:if|when|whenever|unless|except|otherwise|until|depends|depending|optional)\b
+        | \A\s*\(?required\b [\s:,;(\u{2013}\u{2014}-]*
+          (?:only|for|by|with|without|to|on|in|at|from|during|as|once|after|before|while|where|but|no|false)\b",
+    )
+    .ok()
+});
+
 /// A name that the text says is a tool.
 static NAMED: Pattern = LazyLock::new(|| Regex::new(r"(?i)`([a-z]+(?:_[a-z]+)*)`\s+tool\b").ok());
 
@@ -83,7 +96,8 @@ fn object(schema: &Value, path: &str, in_composed: bool, report: &mut impl FnMut
     }
     for (name, property) in properties {
         let description = property["description"].as_str().unwrap_or_default();
-        if !in_composed && is_in(&REQUIRED, description) && !required.contains(name.as_str()) {
+        let is_called_required = is_in(&REQUIRED, description) && !is_in(&CONDITIONAL, description);
+        if !in_composed && is_called_required && !required.contains(name.as_str()) {
             report(format!(
                 "the text says `{path}{name}` is required, but the schema does not"
             ));
@@ -161,4 +175,11 @@ pub fn references(segment: &Segment, tools: &[Tool], found: &mut Vec<Diagnostic>
 
 /// Each pattern of this module, for the test that compiles them.
 #[cfg(test)]
-pub const PATTERNS: &[&Pattern] = &[&CHOICES, &OPEN_LIST, &REQUIRED, &NAMED, &CALLED];
+pub const PATTERNS: &[&Pattern] = &[
+    &CHOICES,
+    &OPEN_LIST,
+    &REQUIRED,
+    &CONDITIONAL,
+    &NAMED,
+    &CALLED,
+];

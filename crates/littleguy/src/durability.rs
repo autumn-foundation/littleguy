@@ -857,7 +857,10 @@ async fn claim_slots(
         .await
         .map_err(|error| anyhow!("the slot ownership did not start: {error}"))?;
     if let Some((_, error)) = report.failed.first() {
-        bail!("zerg did not grant the slots of this host: {error}");
+        bail!(
+            "zerg did not grant the slots of this host at {}: {error}. Check that [durability.ownership] url is the address of your zerg, and that it runs (README.md, Durability)",
+            section.url
+        );
     }
     if !report.waiting.is_empty() {
         bail!(

@@ -457,6 +457,36 @@ async fn a_project_with_ready_prs_opens_its_prs_ready_for_review() {
     assert_eq!(body["draft"], false);
 }
 
+/// zerg opens the PR of a coding session as the session has it, so the
+/// answer of GitHub says if it is a draft.
+#[tokio::test]
+async fn a_pr_that_opened_ready_is_not_called_a_draft() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "own", "message": "Add c"}),
+    )
+    .await;
+    rig.api.answer(
+        "POST /repos/acme/app/pulls",
+        201,
+        serde_json::to_vec(&json!({"number": 8, "draft": false})).unwrap(),
+    );
+    let opened = rig
+        .ok(
+            "open_pr",
+            json!({"project": "app", "topic": "own", "title": "Add c", "body": "b"}),
+        )
+        .await;
+    assert_eq!(opened["draft"], false);
+}
+
 #[tokio::test]
 async fn a_refused_pr_says_the_reason_of_github() {
     let rig = rig(false);

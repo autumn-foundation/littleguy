@@ -1637,7 +1637,8 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "open_pr",
         "Open a PR from a branch that you pushed with propose_branch into the base branch \
          of the project. The PR opens as a draft, or ready for review when project_status \
-         shows `ready_prs` for the project. The owner chooses which, and only the owner merges. A rule of \
+         shows `ready_prs` for the project. A coding session has a pick of its own, so go by \
+         `draft` in the answer. The owner chooses which, and only the owner merges. A rule of \
          the repository on drafts does not hold the PR back: open it as it comes, and say so. \
          Open one PR per branch.",
         json!({
@@ -1768,7 +1769,8 @@ fn error_detail(error: &Value) -> Option<String> {
 }
 
 /// Sends `POST /pulls` for a PR of `branch` into the base, as a draft
-/// unless the project has `ready_prs`.
+/// unless the project has `ready_prs`. zerg can open the PR of a coding
+/// session the other way, so the answer takes `draft` from GitHub.
 async fn post_pr(
     projects: &Projects,
     project: &Project,
@@ -1818,7 +1820,7 @@ async fn post_pr(
         "number": doc["number"],
         "url": doc["html_url"],
         "branch": branch,
-        "draft": !project.ready_prs,
+        "draft": doc["draft"].as_bool().unwrap_or(!project.ready_prs),
     }))
 }
 

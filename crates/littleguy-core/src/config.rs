@@ -1427,6 +1427,29 @@ pub enum ModelProvider {
     ChatgptPlan,
 }
 
+impl ModelProvider {
+    /// Each provider, in the order that a person reads them.
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::OpenAi,
+        Self::OpenRouter,
+        Self::ChatgptPlan,
+        Self::Offline,
+    ];
+
+    /// The word of this provider in `[model]`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Claude => "claude",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::ChatgptPlan => "chatgpt-plan",
+        }
+    }
+}
+
 /// How hard a reasoning model thinks, in `[model]` (ADR 0060).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -1445,6 +1468,33 @@ pub enum ModelReasoning {
     XHigh,
     /// The most. Not every model has it.
     Max,
+}
+
+impl ModelReasoning {
+    /// Each effort, from the least to the most.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    /// The word of this effort in `[model]`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// The models of the agent, from `[model]` (ADR 0060).

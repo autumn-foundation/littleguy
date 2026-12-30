@@ -215,6 +215,19 @@ impl Seed {
             .build(choice)
     }
 
+    /// `choice` as a new thread keeps it, with each part that it leaves out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the choice cannot run here.
+    fn kept(&self, choice: &ThreadModel) -> Result<ThreadModel> {
+        self.build(choice)?;
+        self.models
+            .as_ref()
+            .context("a side thread cannot pick a model here")?
+            .filled(choice)
+    }
+
     /// The model that `thread` asked for, or `None` for the one of the main
     /// chat. A choice that cannot run is an error: the main model in its
     /// place would be a silent change.
@@ -1540,8 +1553,8 @@ impl Threads {
     }
 
     /// Opens a thread of the owner. With `project`, it has a project Sprite
-    /// of its own there, which zerg makes. With `model`, it runs on that one,
-    /// and a model that cannot run opens no thread.
+    /// of its own there, which zerg makes. With `model`, it runs on that one
+    /// for as long as it lives, and a model that cannot run opens no thread.
     fn open_new(
         &self,
         key: &str,
@@ -1561,11 +1574,10 @@ impl Threads {
             Ok(model) => model.flatten(),
             Err(why) => return Ok(refused(why.to_string())),
         };
-        if let Some(choice) = &model
-            && let Err(why) = seed.build(choice)
-        {
-            return Ok(refused(format!("{why:#}")));
-        }
+        let model = match model.map(|choice| seed.kept(&choice)).transpose() {
+            Ok(model) => model,
+            Err(why) => return Ok(refused(format!("{why:#}"))),
+        };
         let stores = seed.stores(true)?.context("the memory store is off")?;
         let title = title.and_then(name_from);
         let thread = stores.open_subthread(

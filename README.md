@@ -102,9 +102,9 @@ tick_name = "vendor/small"    # heartbeat ticks, reflections and memory passes
 tick_reasoning = "low"        # the same levels
 ```
 
-A side thread can run on another model than the main chat. The request that
-opens it takes a provider, a model name and a reasoning effort, as a coding
-session of zerg does. A thread on another provider uses the key of that
+A side thread can run on another model than the main chat. Name a provider, a
+model name and a reasoning effort when you open it, as in
+[Side threads](#side-threads). A thread on another provider uses the key of that
 provider. When the main chat calls a relay (`LG_BASE_URL` or
 `LG_CLAUDE_ENDPOINT`), set `LG_MODEL_RELAY` to a relay that serves each
 provider under its name, such as `<relay>/openrouter/v1`. Without it, lg
@@ -2203,6 +2203,19 @@ lg threads                       # each thread and what it does now
 lg threads show 1                # its turns
 lg threads archive 1             # lg threads restore 1 brings it back
 ```
+
+A thread runs on the model of the main chat, unless you pick another one as it
+opens. On the chat page, the fields are behind **Pick a model**:
+
+```sh
+lg threads new "Hard bug" --provider claude --reasoning max
+lg threads new "Small fixes" --provider openrouter --model-name vendor/small
+```
+
+A part that you leave out comes from the main chat when it fits, or is the
+default. The thread keeps its model for as long as it lives. A model that
+cannot run, such as one with no key, opens no thread
+([ADR](docs/adr/a-new-thread-names-its-model.md)).
 
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat

@@ -7,9 +7,9 @@ use std::time::Duration;
 use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatRequest, ChatResponse, ContentPart, StopReason, TokenUsage,
 };
-use littleguy_core::SubthreadId;
 use littleguy_core::subthread::Event;
 use littleguy_core::thread_model::ThreadModel;
+use littleguy_core::{ModelProvider, SubthreadId};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::subthreads::Opener;
 use serde_json::json;
@@ -1333,6 +1333,13 @@ impl crate::subthreads::Models for OneModel {
         Ok(Arc::clone(&self.0) as _)
     }
 
+    fn filled(&self, choice: &ThreadModel) -> anyhow::Result<ThreadModel> {
+        Ok(ThreadModel {
+            provider: choice.provider.or(Some(ModelProvider::OpenRouter)),
+            ..choice.clone()
+        })
+    }
+
     fn window<'a>(&'a self, _: &'a ThreadModel) -> BoxFuture<'a, Option<crate::window::Window>> {
         Box::pin(async { None })
     }
@@ -1366,8 +1373,9 @@ async fn a_thread_runs_on_the_model_that_it_asked_for() {
         let Response::Subthread { entry } = answer else {
             panic!("the thread opens: {answer:?}");
         };
-        let picked = entry.model.and_then(|model| model.name);
-        assert_eq!(picked.as_deref(), Some("a/b"));
+        // The thread keeps the provider that it did not name (issue 811).
+        let picked = entry.model.as_ref().map(ThreadModel::line);
+        assert_eq!(picked.as_deref(), Some("openrouter a/b"));
         say(&handle, entry.id, "c-1", "hello").await;
         assert_eq!(own.sessions.lock().unwrap().len(), 1);
         assert_eq!(main.sessions.lock().unwrap().len(), 0);

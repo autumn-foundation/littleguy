@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use autumn_harvest_agent::{AgentModel, BoxFuture};
-use littleguy_core::thread_model::{Route, ThreadModel, route};
+use littleguy_core::thread_model::{Route, ThreadModel, from_main, route};
 
 use crate::subthreads::Models;
 use crate::window::Window;
@@ -32,11 +32,37 @@ impl Models for Maker {
         })
     }
 
+    fn filled(&self, choice: &ThreadModel) -> Result<ThreadModel> {
+        Ok(filled(&args_for(&self.args, choice)?))
+    }
+
     fn window<'a>(&'a self, choice: &'a ThreadModel) -> BoxFuture<'a, Option<Window>> {
         Box::pin(async move {
             let args = args_for(&self.args, choice).ok()?;
             model_window(&args, &self.db, &|var| self.keys.get(var)).await
         })
+    }
+}
+
+/// The choice that names each part of `args`, the flags of a thread. No later
+/// change of `[model]` moves it (ADR `a-new-thread-names-its-model`).
+fn filled(args: &ServeArgs) -> ThreadModel {
+    ThreadModel {
+        provider: Some(args.model.into()),
+        name: args
+            .model_name
+            .clone()
+            .or_else(|| default_name(args.model).map(str::to_owned)),
+        reasoning: args.reasoning.map(Into::into),
+    }
+}
+
+/// The model of `provider` when no one names one.
+const fn default_name(provider: ModelChoice) -> Option<&'static str> {
+    match provider {
+        #[cfg(feature = "claude")]
+        ModelChoice::Claude => Some(littleguy_models::claude::DEFAULT_MODEL),
+        _ => None,
     }
 }
 
@@ -56,7 +82,7 @@ fn args_for(main: &ServeArgs, choice: &ThreadModel) -> Result<ServeArgs> {
     let same = provider == main.model;
     let mut args = main.clone();
     args.model = provider;
-    if !same || choice.name.is_some() {
+    if !from_main(same, choice.name.is_some()) {
         args.model_name.clone_from(&choice.name);
         args.reasoning = None;
     }
@@ -145,6 +171,57 @@ mod tests {
         let same = args_for(&main, &choice(Some(ModelProvider::OpenRouter), None)).unwrap();
         assert_eq!(same.model_name.as_deref(), Some("a/b"));
         assert_eq!(same.reasoning, Some(ReasoningChoice::Low));
+    }
+
+    /// Issue 811: a thread with a filled choice runs on it beside each later
+    /// main chat.
+    #[test]
+    fn a_filled_choice_stays_when_the_main_chat_moves() {
+        let mains = [
+            main_chat(&[]),
+            serve_args(&["lg", "serve", "--model", "claude"]),
+            serve_args(&["lg", "serve", "--model", "openai", "--model-name", "gpt-x"]),
+            serve_args(&["lg", "serve"]),
+        ];
+        let high = ThreadModel {
+            reasoning: Some(ModelReasoning::High),
+            ..ThreadModel::default()
+        };
+        for asked in [
+            high,
+            choice(None, Some("c/d")),
+            choice(Some(ModelProvider::OpenRouter), None),
+            choice(Some(ModelProvider::Claude), None),
+        ] {
+            for then in &mains[..3] {
+                let first = args_for(then, &asked).unwrap();
+                let kept = filled(&first);
+                if first.model == ModelChoice::OpenRouter && first.model_name.is_none() {
+                    // No model can run, so no thread opens.
+                    continue;
+                }
+                for later in &mains {
+                    let runs = args_for(later, &kept).unwrap();
+                    assert_eq!(filled(&runs), kept, "{asked:?}");
+                    assert_eq!((runs.model, runs.reasoning), (first.model, first.reasoning));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn a_filled_choice_names_the_default_model_of_claude() {
+        let main = serve_args(&["lg", "serve", "--model", "claude"]);
+        let harder = ThreadModel {
+            reasoning: Some(ModelReasoning::High),
+            ..ThreadModel::default()
+        };
+        let kept = filled(&args_for(&main, &harder).unwrap());
+        assert_eq!(
+            kept.line(),
+            format!("claude {} high", littleguy_models::claude::DEFAULT_MODEL)
+        );
     }
 
     #[test]

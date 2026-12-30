@@ -16,6 +16,10 @@ pub enum ThreadsCommand {
     New {
         /// The name.
         name: Option<String>,
+        /// The model that it runs on.
+        #[cfg(feature = "thread-picker")]
+        #[command(flatten)]
+        model: crate::thread_picker::ModelFlags,
     },
     /// Print the conversation of a side thread.
     Show {
@@ -56,10 +60,17 @@ impl ThreadsCommand {
     pub fn request(command: Option<Self>) -> Request {
         match command {
             None => Request::Subthreads,
-            Some(Self::New { name }) => Request::SubthreadOpen {
+            Some(Self::New {
+                name,
+                #[cfg(feature = "thread-picker")]
+                model,
+            }) => Request::SubthreadOpen {
                 key: client::fresh_message_id(),
                 title: name,
                 project: None,
+                #[cfg(feature = "thread-picker")]
+                model: model.choice(),
+                #[cfg(not(feature = "thread-picker"))]
                 model: None,
             },
             Some(Self::Show { thread }) => beside(Some(thread), Request::History),

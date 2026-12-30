@@ -8,9 +8,12 @@
 //! thread on another provider than the main chat must never send that token
 //! to the provider itself.
 //!
-//! `formal/verus/src/thread_model.rs` proves [`route`]. The body between
-//! the mirror markers matches the proof. `verus_mirror` fails when they
-//! drift.
+//! The kernel [`from_main`] says when the main chat fills the parts that a
+//! choice does not name. A thread keeps the filled choice, so a later change
+//! of `[model]` moves no thread (ADR `a-new-thread-names-its-model`).
+//!
+//! `formal/verus/src/thread_model.rs` proves both. The bodies between the
+//! mirror markers match the proofs. `verus_mirror` fails when they drift.
 
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +62,30 @@ impl ThreadModel {
         let choice = Self { name, ..self };
         Ok((choice != Self::default()).then_some(choice))
     }
+
+    /// The parts that it names, as one line in the words of the config, such
+    /// as `claude claude-opus-5-5 high`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let parts = [
+            self.provider.map(ModelProvider::word),
+            self.name.as_deref(),
+            self.reasoning.map(ModelReasoning::word),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Whether the name and the effort of the main chat fill those that a choice
+/// does not name. `same` says that the choice is on the provider of the main
+/// chat, and `named` that it names a model.
+///
+/// They fit the model of the main chat only.
+#[must_use]
+pub const fn from_main(same: bool, named: bool) -> bool {
+    // mirror-begin from_main
+    same && !named
+    // mirror-end from_main
 }
 
 /// Where the calls of a thread go.
@@ -119,6 +146,39 @@ mod tests {
         for bad in ["", "  ", "a b", "a\nb", &"x".repeat(MAX_NAME_BYTES + 1)] {
             assert_eq!(named(bad).checked(), Err(BadModelName), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_main_chat_fills_a_choice_only_on_its_own_model() {
+        assert!(from_main(true, false));
+        assert!(!from_main(true, true));
+        assert!(!from_main(false, false));
+        assert!(!from_main(false, true));
+    }
+
+    /// The words are those that the config reads, so a person can copy them.
+    #[test]
+    fn each_word_is_the_one_of_the_config() {
+        for provider in ModelProvider::ALL {
+            let wire = serde_json::to_value(provider).unwrap();
+            assert_eq!(wire, provider.word());
+        }
+        for reasoning in ModelReasoning::ALL {
+            let wire = serde_json::to_value(reasoning).unwrap();
+            assert_eq!(wire, reasoning.word());
+        }
+    }
+
+    #[test]
+    fn a_line_holds_the_parts_that_a_choice_names() {
+        let mut choice = ThreadModel {
+            provider: Some(ModelProvider::Claude),
+            name: Some(String::from("claude-opus-5-5")),
+            reasoning: Some(ModelReasoning::High),
+        };
+        assert_eq!(choice.line(), "claude claude-opus-5-5 high");
+        choice.name = None;
+        assert_eq!(choice.line(), "claude high");
     }
 
     /// The stores keep this text and zerg sends it, so its form stays.

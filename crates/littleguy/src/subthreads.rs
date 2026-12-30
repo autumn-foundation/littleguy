@@ -81,6 +81,15 @@ pub trait Models: std::fmt::Debug + Send + Sync {
     /// Returns an error when the choice cannot run, such as one with no key.
     fn build(&self, choice: &ThreadModel) -> anyhow::Result<Arc<dyn AgentModel>>;
 
+    /// `choice` with each part that it leaves out: the one that
+    /// [`build`](Self::build) takes now. A thread keeps it, so a later change
+    /// of `[model]` moves no thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the choice cannot run.
+    fn filled(&self, choice: &ThreadModel) -> anyhow::Result<ThreadModel>;
+
     /// The window of the model of `choice`.
     fn window<'a>(
         &'a self,

@@ -2553,8 +2553,8 @@ pub struct SubthreadEntry {
     /// The project where it has a project Sprite of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// The model that it asked for. An older lg gives none, and its thread
-    /// runs on the model of the main chat.
+    /// The model that it picked, with each part filled. An older lg gives
+    /// none, and its thread runs on the model of the main chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ThreadModel>,
     /// When it was opened, in epoch milliseconds.

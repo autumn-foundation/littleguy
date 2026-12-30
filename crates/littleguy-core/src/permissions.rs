@@ -83,12 +83,14 @@ pub const CODE_TOOLS: [&str; 2] = ["run_code", "start_job"];
 ///
 /// Each names its project in `project` (ADR `coding-in-a-project`). The
 /// checkpoint and the restore of a project Sprite are project writes too
-/// (ADR `a-project-runs-on-its-own-sprite`). `run_code` with `project`
+/// (ADR `a-project-runs-on-its-own-sprite`). An answer to a review of an own
+/// PR is one as well (ADR `an-agent-answers-reviews`). `run_code` with `project`
 /// stays a code call: the tick rule needs the switch of that project.
-pub const PROJECT_TOOLS: [&str; 6] = [
+pub const PROJECT_TOOLS: [&str; 7] = [
     "project_sync",
     "project_edit",
     "propose_branch",
+    "answer_reviews",
     "project_drop",
     "project_checkpoint",
     "project_restore",

@@ -1,7 +1,7 @@
 //! What wakes a side thread besides a message (ADR
 //! `a-thread-with-its-own-sprite`).
 //!
-//! The end of a job, and a failed check on a pushed branch, belong to the
+//! The end of a job, and a failed check or a review of a pushed branch, belong to the
 //! conversation that did the work. So the wake is a message that waits for a
 //! turn of that thread, as one of the main chat does: a row first, then a
 //! poke. A turn that runs takes it at its end, and a restart keeps it.
@@ -24,7 +24,7 @@ use super::HostLink;
 use super::Threads;
 use super::now_ms;
 #[cfg(feature = "projects")]
-use crate::daemon::FailedCheck;
+use crate::daemon::BranchNews;
 
 /// The bell of the jobs of one side thread.
 #[cfg(feature = "jobs")]
@@ -101,16 +101,16 @@ impl Threads {
         Ok(booked)
     }
 
-    /// Wakes the thread that pushed the branch of `check` last. Returns
+    /// Wakes the thread that pushed the branch of `news` last. Returns
     /// whether one did: the wake is the main chat's otherwise.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub(in crate::daemon) async fn wake_for_check(
+    pub(in crate::daemon) async fn wake_for_branch(
         self: &Arc<Self>,
         key: &str,
-        check: &FailedCheck,
+        news: &BranchNews,
     ) -> Result<bool> {
         let seed = self.seed()?;
         let Some(config) = seed.view.config.projects.as_ref() else {
@@ -123,21 +123,45 @@ impl Threads {
         let Some(agent) = agent else {
             return Ok(false);
         };
+        let (repo, branch) = match news {
+            BranchNews::Failed(check) => (&check.repo, &check.branch),
+            BranchNews::Reviewed(review) => (&review.repo, &review.branch),
+        };
         let dir = seed.folders.checkouts.get();
         let pushed =
-            crate::projects::threads::pushed_last(&dir, config, &agent, &check.repo, &check.branch)
-                .await;
+            crate::projects::threads::pushed_last(&dir, config, &agent, repo, branch).await;
         let Some(pushed) = pushed else {
             return Ok(false);
         };
-        let text = format!(
-            "A check failed on your branch of the topic `{}` in the project `{}`. Call \
-             project_checks to see why. Fix it, and push the topic again. When the failure is not \
-             yours to fix, say why.",
-            pushed.topic, pushed.project
-        );
+        let text = news_text(news, &pushed.topic, &pushed.project);
         let stores = seed.stores(true)?.context("the memory store is off")?;
         let booked = self.wake(&stores, pushed.thread, &format!("fleet:{key}"), &text)?;
         Ok(booked.is_some())
+    }
+}
+
+/// The message that `news` of the branch of `topic` in `project` brings to
+/// its thread.
+#[cfg(feature = "projects")]
+fn news_text(news: &BranchNews, topic: &str, project: &str) -> String {
+    match news {
+        BranchNews::Failed(_) => format!(
+            "A check failed on your branch of the topic `{topic}` in the project `{project}`. Call \
+             project_checks to see why. Fix it, and push the topic again. When the failure is not \
+             yours to fix, say why."
+        ),
+        BranchNews::Reviewed(review) if !review.last => format!(
+            "Your PR of the topic `{topic}` in the project `{project}` has a new review. Call \
+             project_reviews to read it. Check each finding against the code. Fix what is right, \
+             and push the topic again. Then answer each thread with answer_reviews: what you \
+             changed, or why you changed nothing."
+        ),
+        BranchNews::Reviewed(_) => format!(
+            "Your PR of the topic `{topic}` in the project `{project}` has one more review, and \
+             the review bots had their rounds. Call project_reviews to read it. Push no more \
+             fixes for it. File each finding that is right and still matters with the issues \
+             tool, and answer each thread with answer_reviews: the issue, or why there is none. \
+             Then tell the owner that the PR waits for them."
+        ),
     }
 }

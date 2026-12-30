@@ -79,10 +79,15 @@ impl Action {
 /// owner signs the call, so this line says which agent wrote it.
 #[must_use]
 pub fn signed(body: &str, agent: &str) -> String {
-    format!(
-        "{}\n\n---\n_Written by the littleguy agent `{agent}`._",
-        body.trim_end()
-    )
+    format!("{}\n\n---\n{}", body.trim_end(), signature(agent))
+}
+
+/// The line that names `agent` in [`signed`]. zerg reads this line too: an
+/// answer to a review needs it, and it wakes no agent (zerg ADR
+/// `reviews-wake-their-agent`). Change it in both repositories.
+#[must_use]
+pub fn signature(agent: &str) -> String {
+    format!("_Written by the littleguy agent `{agent}`._")
 }
 
 /// Whether `title` is one line of text that GitHub takes.
@@ -201,12 +206,12 @@ fn shown_labels(projects: &Projects, issue: &Value) -> Vec<String> {
 /// `text` as the model sees it: the house keys taken out first, then cut
 /// to `max` characters. A key that straddles the cut is still whole when
 /// the redaction looks for it.
-fn shown(projects: &Projects, text: &str, max: usize) -> String {
+pub(super) fn shown(projects: &Projects, text: &str, max: usize) -> String {
     cut(&redact(projects, text), max)
 }
 
 /// One GET of `path` through zerg, as JSON.
-async fn get_json(
+pub(super) async fn get_json(
     projects: &Projects,
     project: &Project,
     path: String,
@@ -223,7 +228,7 @@ async fn get_json(
 }
 
 /// One write of `method` to `path` through zerg.
-async fn write_json(
+pub(super) async fn write_json(
     projects: &Projects,
     project: &Project,
     method: &str,
@@ -754,4 +759,4 @@ async fn triage(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

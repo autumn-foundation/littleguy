@@ -25,6 +25,7 @@ pub mod gate;
 pub mod git;
 pub mod issues;
 pub mod no_change;
+pub mod reviews;
 pub mod secret_scan;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
@@ -2157,6 +2158,8 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
         propose_branch(projects),
         open_pr(projects),
         project_checks(projects),
+        reviews::project_reviews(projects),
+        reviews::answer_reviews(projects),
         project_drop(projects),
         issues::read_issues(projects),
         issues::issues(projects),

@@ -1352,9 +1352,18 @@ async fn a_fleet_wake_books_a_due_wake_and_says_the_next_wake() {
     wake_call(&rig.client, OWNER_TOKEN, checked)
         .await
         .assert_status(200);
+    // So does a review of its PR.
+    let reviewed = r#"{"owner":"mark","wake":"w-7","untrusted_text":"x","review":{"repo":"acme/app","branch":"lg/mark/fix","last":true}}"#;
+    wake_call(&rig.client, OWNER_TOKEN, reviewed)
+        .await
+        .assert_status(200);
     for (bad, status) in [
         (
             r#"{"owner":"mark","wake":"w-6","untrusted_text":"x","check":{"repo":"acme/app"}}"#,
+            400,
+        ),
+        (
+            r#"{"owner":"mark","wake":"w-8","untrusted_text":"x","review":{"repo":"acme/app"}}"#,
             400,
         ),
         (r#"{"owner":"ana","wake":"w-2","untrusted_text":"x"}"#, 404),

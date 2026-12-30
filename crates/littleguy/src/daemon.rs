@@ -5022,6 +5022,31 @@ pub struct FailedCheck {
     pub branch: String,
 }
 
+/// A new review of a PR of the assistant, as zerg names it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewReview {
+    /// The repository, as `owner/name`.
+    pub repo: String,
+    /// The branch of the PR, as `lg/<agent>/<topic>`.
+    pub branch: String,
+    /// Whether the rounds of the review bots are used up. The assistant then
+    /// files what is left as an issue and pushes no more fixes.
+    #[serde(default)]
+    pub last: bool,
+}
+
+/// What a fleet wake says about a branch of the assistant. The side thread
+/// that pushed the branch takes the wake (ADR
+/// `a-thread-with-its-own-sprite`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchNews {
+    /// A check failed on it.
+    Failed(FailedCheck),
+    /// Its PR has a new review (ADR `an-agent-answers-reviews`).
+    Reviewed(NewReview),
+}
+
 /// A client of the job loop inside this process, such as the web pages.
 ///
 /// Each request goes through [`Daemon::handle_request`] as the owner, so the
@@ -5282,9 +5307,8 @@ impl Handle {
     /// tick then runs it. The outer error says the daemon stops. The inner
     /// one says why the wake was not booked.
     ///
-    /// A failed `check` on a branch that a side thread pushed wakes that
-    /// thread instead, beside the main chat (ADR
-    /// `a-thread-with-its-own-sprite`).
+    /// `news` of a branch that a side thread pushed wakes that thread
+    /// instead, beside the main chat (ADR `a-thread-with-its-own-sprite`).
     ///
     /// # Errors
     ///
@@ -5293,20 +5317,20 @@ impl Handle {
         &self,
         key: String,
         note: String,
-        check: Option<FailedCheck>,
+        news: Option<BranchNews>,
     ) -> Result<Result<(), String>> {
         #[cfg(all(feature = "subthreads", feature = "projects"))]
-        if let Some(check) = &check
+        if let Some(news) = &news
             && let Some(threads) = self.reads.as_ref().and_then(|reads| reads.threads())
         {
-            match threads.wake_for_check(&key, check).await {
+            match threads.wake_for_branch(&key, news).await {
                 Ok(true) => return Ok(Ok(())),
                 Ok(false) => {}
                 Err(error) => return Ok(Err(format!("{error:#}"))),
             }
         }
         #[cfg(not(all(feature = "subthreads", feature = "projects")))]
-        drop(check);
+        drop(news);
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Sent::from(Job::FleetWake { key, note, reply }))

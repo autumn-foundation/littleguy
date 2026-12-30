@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use autumn_harvest_agent::{AgentError, BoxFuture, RunId, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, ErrorKind, RunId, Tool, ToolContext, ToolEffect,
+};
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
@@ -226,8 +228,21 @@ impl Rig {
         self.tools.iter().any(|tool| tool.name() == name)
     }
 
+    /// The text of a refusal. The call changed nothing, so its kind says so
+    /// (ADR `a-refused-call-holds-nothing`).
     pub async fn refused(&self, name: &str, input: Value) -> String {
-        self.call(name, input).await.unwrap_err().to_string()
+        self.failed(name, input, ErrorKind::Refused).await
+    }
+
+    /// The text of a failure that may have changed something.
+    pub async fn unsure(&self, name: &str, input: Value) -> String {
+        self.failed(name, input, ErrorKind::Tool).await
+    }
+
+    async fn failed(&self, name: &str, input: Value, kind: ErrorKind) -> String {
+        let error = self.call(name, input).await.unwrap_err();
+        assert_eq!(error.kind(), kind, "{name}: {error}");
+        error.to_string()
     }
 
     pub fn checkout(&self) -> PathBuf {
@@ -482,6 +497,15 @@ async fn a_refused_pr_says_the_reason_of_github() {
     assert!(why.contains("A pull request already exists"), "{why}");
     // The key straddles the cut, and no part of it is left.
     assert!(why.contains("xxx") && !why.contains("sk-"), "{why}");
+    // A gateway that failed may have passed the call on.
+    rig.api.answer("POST /repos/acme/app/pulls", 502, "{}");
+    let lost = rig
+        .unsure(
+            "open_pr",
+            json!({"project": "app", "topic": "again", "title": "Add c", "body": "b"}),
+        )
+        .await;
+    assert!(lost.contains("status 502"), "{lost}");
 }
 
 #[test]
@@ -678,13 +702,14 @@ async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
         .await;
     std::fs::write(rig.checkout().join("two.txt"), "2\n").unwrap();
     rig.lock_remote_branch("lg/mark/b");
-    let refused = rig
-        .refused(
+    // A push that fails can still land, so the outcome is unknown.
+    let failed = rig
+        .unsure(
             "propose_branch",
             json!({"project": "app", "topic": "b", "message": "two"}),
         )
         .await;
-    assert!(refused.contains("HEAD did not move"), "{refused}");
+    assert!(failed.contains("HEAD did not move"), "{failed}");
     assert!(rig.remote_branch("lg/mark/b").is_none());
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     assert_eq!(status["head"], first["commit"]);
@@ -732,7 +757,7 @@ async fn a_push_with_no_new_change_says_that_it_did_not_use_the_message() {
     // A failed push with no new change leaves HEAD where it was.
     rig.lock_remote_branch("lg/mark/c");
     let refused = rig
-        .refused(
+        .unsure(
             "propose_branch",
             json!({"project": "app", "topic": "c", "message": "x"}),
         )
@@ -1378,6 +1403,39 @@ fn a_read_takes_only_its_window() {
     assert!(!more);
 }
 
+/// ADR `a-refused-call-holds-nothing`: a bad call of a project tool changed
+/// nothing, so it holds no later call.
+#[tokio::test]
+async fn a_bad_call_of_a_project_tool_is_a_refusal() {
+    let rig = rig(false);
+    for (tool, input) in [
+        ("project_sync", json!({})),
+        ("project_sync", json!({"project": "gone"})),
+        ("project_sync", json!({"project": "app", "topic": "../x"})),
+        ("project_edit", json!({"project": "app", "edits": []})),
+        (
+            "propose_branch",
+            json!({"project": "app", "topic": "a", "message": "m"}),
+        ),
+        ("open_pr", json!({"project": "app", "topic": "a"})),
+        ("project_drop", json!({"project": "gone"})),
+        ("issues", json!({"action": "open", "project": "app"})),
+        ("answer_reviews", json!({"project": "app", "topic": "a"})),
+    ] {
+        rig.refused(tool, input).await;
+    }
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    for edits in [
+        json!([]),
+        json!([{"path": "src/lib.rs", "old": "nope", "new": "x"}]),
+        json!([{"path": "src/lib.rs/inner.rs", "create": "x"}]),
+        json!([{"path": ".github/x", "create": "x"}]),
+    ] {
+        rig.refused("project_edit", json!({"project": "app", "edits": edits}))
+            .await;
+    }
+}
+
 #[test]
 fn an_edit_batch_writes_all_or_none() {
     use crate::patches::edit::Change;
@@ -1398,7 +1456,8 @@ fn an_edit_batch_writes_all_or_none() {
             change("a/b", Some("y")),
         ],
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(why.contains("folder of"), "{why}");
     assert_eq!(
         std::fs::read_to_string(root.join("keep.txt")).unwrap(),
@@ -1415,7 +1474,8 @@ fn an_edit_batch_writes_all_or_none() {
             change("blocker/inner.txt", Some("2")),
         ],
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(why.contains("blocker/inner.txt"), "{why}");
     assert_eq!(
         std::fs::read_to_string(root.join("keep.txt")).unwrap(),

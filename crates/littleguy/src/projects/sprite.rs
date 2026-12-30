@@ -29,6 +29,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, FnTool, Tool, ToolContext, ToolEffect};
 use littleguy_core::Project;
+use littleguy_core::refusal::{answered, as_refusal, unsure};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use tokio::sync::OwnedMutexGuard;
@@ -96,20 +97,33 @@ pub const WHERE: &str = "A project with a project Sprite keeps its files on a Sp
      process that a run starts stops when the Sprite sleeps. Its network reaches the package \
      registries only. Make a checkpoint before a risky change, so you can go back.";
 
-/// The refusal of a call that zerg refused or did not answer.
+/// The error of a call that zerg refused or did not answer.
+///
+/// zerg gives a 4xx before it changes the project Sprite, so that is a
+/// refusal. After a 5xx or a lost answer, the call may have run.
 pub fn zerg_failed(project: &Project, error: &ZergError) -> AgentError {
-    match error.status() {
-        Some(404) => refuse(format!(
+    let text = match error.status() {
+        Some(404) => format!(
             "zerg has no project Sprite for {}, or it is being removed. Ask the owner to look \
              at the Projects page of zerg",
             project.name
-        )),
-        Some(401) => refuse(format!(
+        ),
+        Some(401) => format!(
             "zerg refused the token of this agent for {}: {error}",
             project.name
-        )),
-        _ => refuse(format!("{}: {error}", project.name)),
+        ),
+        _ => format!("{}: {error}", project.name),
+    };
+    match error {
+        ZergError::Client(_) => refuse(text),
+        ZergError::Refused { status, .. } => answered(*status, text),
+        ZergError::Transport(_) | ZergError::Answer(_) => unsure(text),
     }
+}
+
+/// [`zerg_failed`] for a call that only reads, so its failure is a refusal.
+fn read_failed(project: &Project, error: &ZergError) -> AgentError {
+    as_refusal(zerg_failed(project, error))
 }
 
 impl Projects {
@@ -206,7 +220,7 @@ pub async fn build(projects: &Projects, project: &Project, git: &Git) -> Result<
         .zerg()?
         .changes(&project.name, &base)
         .await
-        .map_err(|e| zerg_failed(project, &e))?;
+        .map_err(|e| read_failed(project, &e))?;
     if changes.cut {
         return Err(refuse(format!(
             "the work tree of {} changes more files than one answer of zerg holds, so lg \
@@ -339,14 +353,14 @@ pub async fn sync(
     match sent {
         Ok(head) => {
             if head != commit {
-                return Err(refuse(format!(
+                return Err(unsure(format!(
                     "zerg checked out {head} on the project Sprite of {}, not {commit}",
                     project.name
                 )));
             }
             point_refs(git, &[(&git.mark(SYNCED), &commit), ("HEAD", &commit)])
                 .await
-                .map_err(refuse)?;
+                .map_err(unsure)?;
             drop(refs);
             Ok(Some(commit))
         }
@@ -378,10 +392,10 @@ async fn whole_file(
                     match exists(zerg, project, path).await {
                         Ok(false) => return Ok(None),
                         Ok(true) => {}
-                        Err(listed) => return Err(zerg_failed(project, &listed)),
+                        Err(listed) => return Err(read_failed(project, &listed)),
                     }
                 }
-                return Err(zerg_failed(project, &error));
+                return Err(read_failed(project, &error));
             }
         };
         if window.size > MAX_EDIT_FILE {
@@ -671,7 +685,7 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                         .unwrap_or_else(|| base.clone());
                     point_refs(&git, &[(&git.mark(SYNCED), &base), ("HEAD", &head)])
                         .await
-                        .map_err(refuse)?;
+                        .map_err(unsure)?;
                     format!("the changes now count from {base}, the checkout of the checkpoint")
                 } else {
                     // lg does not know which commit the checkpoint holds,
@@ -679,7 +693,7 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     if let Some(base) = synced(&git).await {
                         point_refs(&git, &[(&git.mark(LOST), &base)])
                             .await
-                            .map_err(refuse)?;
+                            .map_err(unsure)?;
                     }
                     git.ok(&["update-ref", "-d", &git.mark(SYNCED)], false).await.ok();
                     String::from(
@@ -806,13 +820,14 @@ async fn run(
     let outcome = tokio::select! {
         outcome = zerg.run(&project.name, &call) => outcome,
         () = ctx.cancel.cancelled() => {
-            return Err(refuse("the run was cancelled, so zerg ended it"));
+            return Err(unsure("the run was cancelled, so zerg ended it"));
         }
     };
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) if error.status() == Some(409) => {
-            return Err(refuse(format!(
+            // That run is an earlier try of this call.
+            return Err(unsure(format!(
                 "a run with the key {key} still runs on the project Sprite of {}. Wait, then \
                  call again",
                 project.name

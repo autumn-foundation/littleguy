@@ -404,6 +404,8 @@ async fn the_grant_refuses_each_write_of_a_run_that_no_person_watches() {
                 if WRITES.contains(&tool) {
                     let error = answer.unwrap_err();
                     assert!(error.authorization().is_none(), "{tool} asks for a connect");
+                    // San Mateo checks the grant before it sends the call.
+                    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
                     texts.push((tool, error.to_string()));
                 } else {
                     answer.unwrap_or_else(|e| panic!("{} {tool}: {e}", bench.mode));
@@ -538,7 +540,9 @@ async fn a_child_whose_grant_ended_is_made_again() {
             if bench.mode == "local" {
                 answer.unwrap();
             } else {
-                assert!(answer.unwrap_err().to_string().contains("revoked"));
+                let error = answer.unwrap_err();
+                assert!(error.to_string().contains("revoked"));
+                assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
             }
         }
         bench.connections.stop().await;
@@ -631,6 +635,7 @@ async fn no_caller_sends_a_path_that_leaves_its_integration() {
                     body: Vec::new(),
                 };
                 let refused = api.send_with(call, reach).await.unwrap_err();
+                assert_eq!(refused.kind(), autumn_harvest_agent::ErrorKind::Refused);
                 assert!(
                     refused.to_string().contains(".. segment"),
                     "{}: {refused}",
@@ -762,6 +767,7 @@ async fn no_integration_needs_no_grant() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("no integration"), "{error}");
+    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
     connections.stop().await;
 }
 

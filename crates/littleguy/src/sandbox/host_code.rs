@@ -21,7 +21,8 @@ use autumn_harvest::sandbox::{
     SandboxRuntime,
 };
 use autumn_harvest_agent::sandbox::{SandboxTool, tool_error};
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use littleguy_core::refusal::{as_refusal, refused};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -114,14 +115,17 @@ impl Tool for HostCode {
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
             if let Some(why) = crate::sandbox::empty_call(self.name(), &input, Some(self)) {
-                return Err(AgentError::new(ErrorKind::Tool, why));
+                return Err(refused(why));
             }
-            let request: SandboxRequest = serde_json::from_value(input).map_err(|e| {
-                AgentError::new(
-                    ErrorKind::Tool,
-                    format!("the input is not a valid request: {e}"),
-                )
-            })?;
+            let request: SandboxRequest = serde_json::from_value(input)
+                .map_err(|e| refused(format!("the input is not a valid request: {e}")))?;
+            // The run gives the same error for a request that the policy
+            // denies and for some failures of the code. Only the first one
+            // changed nothing, so the check runs here first.
+            self.runtime
+                .policy()
+                .plan(&request)
+                .map_err(|e| as_refusal(tool_error(&e)))?;
             // The run, the step and the call id form an idempotency key,
             // as the engine tool sets it.
             let mut engine_env = BTreeMap::new();

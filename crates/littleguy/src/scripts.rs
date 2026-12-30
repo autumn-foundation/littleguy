@@ -39,6 +39,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::sandbox::{model_view, tool_error};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
+use littleguy_core::refusal::as_refusal;
 use littleguy_core::script_name::{MAX_SCRIPT_NAME, is_script_name};
 use littleguy_core::script_usage::{self, Usage};
 use littleguy_core::{Config, call_key};
@@ -1098,22 +1099,8 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         move |input, ctx| {
             let scripts = Arc::clone(&propose);
             async move {
-                let draft = ScriptDraft {
-                    id: 0,
-                    name: text(&input, "name")?.to_owned(),
-                    runtime: text(&input, "runtime")?.to_owned(),
-                    description: text(&input, "description")?.to_owned(),
-                    code: text(&input, "code")?.to_owned(),
-                    created_ms: 0,
-                    usage: usage_json(&input["usage"])?,
-                    purpose: text(&input, "purpose")?.to_owned(),
-                };
-                let id = scripts.propose(&call_key(&ctx), &draft)?;
-                Ok(json!({
-                    "script_draft": id,
-                    "name": draft.name.trim(),
-                    "waits": "for the owner, on the Scripts tab",
-                }))
+                // The store writes the draft in one last step.
+                drafted(&scripts, &input, &ctx).map_err(as_refusal)
             }
         },
     )
@@ -1122,6 +1109,26 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
     // and its key. A call that a restart starts again would then miss its
     // key and write over the later draft, so the engine refuses it.
     .shared()
+}
+
+/// The draft of one `propose_script` call.
+fn drafted(scripts: &Scripts, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
+    let draft = ScriptDraft {
+        id: 0,
+        name: text(input, "name")?.to_owned(),
+        runtime: text(input, "runtime")?.to_owned(),
+        description: text(input, "description")?.to_owned(),
+        code: text(input, "code")?.to_owned(),
+        created_ms: 0,
+        usage: usage_json(&input["usage"])?,
+        purpose: text(input, "purpose")?.to_owned(),
+    };
+    let id = scripts.propose(&call_key(ctx), &draft)?;
+    Ok(json!({
+        "script_draft": id,
+        "name": draft.name.trim(),
+        "waits": "for the owner, on the Scripts tab",
+    }))
 }
 
 /// The schema of the `usage` of `propose_script`.

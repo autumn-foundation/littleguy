@@ -1093,10 +1093,10 @@ async fn an_edit_checks_each_file_again_and_undoes_a_half_write() {
     );
 }
 
-/// A cancel while the owner looks at an edit refuses the editor call, so
+/// A cancel while the owner looks at an edit ends the editor call, so
 /// the op does not wait for an answer that never comes.
 #[tokio::test]
-async fn a_cancel_refuses_the_editor_call_that_waits() {
+async fn a_cancel_ends_the_editor_call_that_waits() {
     use crate::wire::{EditorAnswer, EditorOp, FileWrite};
     let dir = tempfile::tempdir().unwrap();
     let script = Script::default()
@@ -1119,7 +1119,13 @@ async fn a_cancel_refuses_the_editor_call_that_waits() {
         .await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "cancelled");
-    assert_eq!(answers(&script), vec![EditorAnswer::Refused]);
+    // The cancel can also come in the middle of a write, so the answer never
+    // says that the owner refused it.
+    let answers = answers(&script);
+    assert!(
+        matches!(&answers[..], [EditorAnswer::Failed { message }] if message.contains("cancelled")),
+        "{answers:?}"
+    );
 }
 
 /// Two paths of one edit that name one file write nothing.

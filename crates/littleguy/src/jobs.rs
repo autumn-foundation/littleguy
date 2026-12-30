@@ -31,7 +31,7 @@ use autumn_harvest::sandbox::{
     SandboxOutcome, SandboxRequest, SandboxRuntime,
 };
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
 use base64::Engine as _;
 use jiff::Timestamp;
 use littleguy_core::call_key;
@@ -281,8 +281,9 @@ fn whole_secs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u64>, 
     }
 }
 
+/// A refusal of a call that changed nothing.
 pub fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 pub fn now_ms() -> i64 {
@@ -387,7 +388,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error when `running` jobs run already, or the
+    /// Returns a refusal when `running` jobs run already, or the
     /// timeout passes the job limit.
     pub fn start(
         self: &Arc<Self>,
@@ -459,7 +460,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error when `running` jobs run already.
+    /// Returns a refusal when `running` jobs run already.
     pub fn enter<F, Fut>(
         self: &Arc<Self>,
         key: &str,
@@ -704,7 +705,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an id that the registry does not hold.
+    /// Returns a refusal for an id that the registry does not hold.
     pub fn status(&self, id: &str) -> Result<Value, AgentError> {
         let mut registry = lock(&self.registry);
         let Some(job) = registry.jobs.get_mut(&JobId::new(id)) else {
@@ -756,7 +757,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an id that the registry does not hold.
+    /// Returns a refusal for an id that the registry does not hold.
     pub async fn wait(&self, id: &str, wait: Duration) -> Result<Value, AgentError> {
         let end = lock(&self.registry)
             .jobs
@@ -778,7 +779,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an id that the registry does not hold.
+    /// Returns a refusal for an id that the registry does not hold.
     pub fn cancel(&self, id: &str) -> Result<bool, AgentError> {
         let found = lock(&self.registry)
             .jobs

@@ -179,7 +179,7 @@ async fn a_bad_name_runtime_or_description_is_refused() {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Tool, "{name} {runtime}");
+        assert_eq!(error.kind(), ErrorKind::Refused, "{name} {runtime}");
     }
     assert_eq!(bench.scripts.stores.script_drafts().unwrap(), []);
 }

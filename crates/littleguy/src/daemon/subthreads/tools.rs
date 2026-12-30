@@ -14,6 +14,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{
     AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect, WorkspaceHandle,
 };
+use littleguy_core::refusal::refused;
 use littleguy_core::subthread::{Event, Phase};
 use littleguy_core::{SubthreadId, call_key, tool_args};
 use littleguy_stores::SqliteStores;
@@ -49,11 +50,6 @@ pub fn tools(main: &Main, files: bool) -> Vec<Arc<dyn Tool>> {
         tools.push(take_files(main));
     }
     tools
-}
-
-/// A refusal of a call that changed nothing.
-fn refused(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Refused, message)
 }
 
 fn failed(error: &anyhow::Error) -> AgentError {
@@ -123,7 +119,7 @@ impl Main {
     fn threads(&self) -> Result<Arc<Threads>, AgentError> {
         self.host
             .get()
-            .ok_or_else(|| AgentError::new(ErrorKind::Tool, "the side threads did not start yet"))
+            .ok_or_else(|| refused("the side threads did not start yet"))
     }
 
     /// The thread that took the message `asked`, or why none did.

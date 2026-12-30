@@ -16,8 +16,9 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
+use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_core::Project;
+use littleguy_core::refusal::{answered, as_unsure, unsure};
 use littleguy_tools::api::ApiCall;
 use serde_json::{Map, Value, json};
 
@@ -256,10 +257,13 @@ pub(super) async fn write_json(
         })
         .await?;
     if !(200..300).contains(&answer.status) {
-        return Err(refuse(format!(
-            "GitHub refused the write ({})",
-            github_why(projects, answer.status, &answer.body)
-        )));
+        return Err(answered(
+            answer.status,
+            format!(
+                "GitHub refused the write ({})",
+                github_why(projects, answer.status, &answer.body)
+            ),
+        ));
     }
     Ok(serde_json::from_slice(&answer.body).unwrap_or(Value::Null))
 }
@@ -744,7 +748,19 @@ async fn triage(
             format!("/repos/{}/issues/{number}", project.repo),
             &Value::Object(patch),
         )
-        .await?
+        .await
+        .map_err(|error| {
+            if note.is_none() {
+                return error;
+            }
+            // The comment of this call is on the issue already.
+            let error = as_unsure(error);
+            if error.kind() == ErrorKind::Tool {
+                unsure(format!("the comment went out, but {}", error.message()))
+            } else {
+                error
+            }
+        })?
     };
     Ok(json!({
         "action": "triage",

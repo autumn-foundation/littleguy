@@ -153,6 +153,7 @@ async fn a_failed_call_is_a_tool_error() {
         .await
         .unwrap_err();
     assert!(bad.to_string().contains("JSON object"));
+    assert_eq!(bad.kind(), autumn_harvest_agent::ErrorKind::Refused);
 }
 
 #[tokio::test]
@@ -507,6 +508,7 @@ async fn a_server_that_does_not_answer_keeps_its_known_tools() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("is not open"), "{error}");
+    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
 }
 
 /// The call of a remembered tool opens the connection by itself.

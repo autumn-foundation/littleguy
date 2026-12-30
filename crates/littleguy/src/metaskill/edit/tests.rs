@@ -97,10 +97,9 @@ async fn an_edit_that_breaks_a_rule_is_refused() {
     let refused = |input: Value, call: &'static str| {
         let tool = Arc::clone(&tool);
         async move {
-            tool.execute(input, &context(call))
-                .await
-                .unwrap_err()
-                .to_string()
+            let error = tool.execute(input, &context(call)).await.unwrap_err();
+            assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
+            error.to_string()
         }
     };
     let error = refused(input("Write a poem", "x"), "c1").await;

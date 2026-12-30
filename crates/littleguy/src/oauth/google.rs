@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind};
+use autumn_harvest_agent::{AgentError, BoxFuture};
 use littleguy_core::grant_reach::Reach;
+use littleguy_core::refusal::refused;
 use littleguy_tools::google::{ApiRequest, ApiResponse, GoogleApi};
 use san_mateo::ProxyRequest;
 
@@ -40,17 +41,12 @@ impl std::fmt::Debug for GoogleProxy {
     }
 }
 
-/// A tool error that the model reads.
-fn tool_error(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
-}
-
 impl GoogleProxy {
     /// Sends `request` with the token of the owner, through the grant for
     /// `reach`.
     async fn call(&self, request: ApiRequest, reach: Reach) -> Result<ApiResponse, AgentError> {
         let callers = self.callers.as_ref().ok_or_else(|| {
-            tool_error(format!(
+            refused(format!(
                 "the config has no integration `{}`",
                 self.integration
             ))
@@ -59,7 +55,7 @@ impl GoogleProxy {
         proxy.params = request.params;
         if let Some(body) = request.body {
             proxy.body = serde_json::to_vec(&body)
-                .map_err(|e| tool_error(format!("the request does not encode: {e}")))?;
+                .map_err(|e| refused(format!("the request does not encode: {e}")))?;
             proxy = proxy.header("content-type", "application/json");
         }
         let answer = callers

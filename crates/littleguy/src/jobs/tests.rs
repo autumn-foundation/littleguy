@@ -6,6 +6,7 @@ use autumn_harvest::sandbox::{
     IsolationLevel, RunStatus, SandboxBackend, SandboxError, SandboxJob, SandboxOutcome,
     SandboxPolicy,
 };
+use autumn_harvest_agent::ErrorKind;
 use tokio::sync::Semaphore;
 
 use super::*;
@@ -207,6 +208,7 @@ async fn the_cap_refuses_a_job_past_it() {
     let f = fixture(1);
     let first = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     let error = f.jobs.start("call-2", job("b"), &[], None).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Refused);
     assert!(
         error.message().contains(first.as_str()),
         "{}",
@@ -244,7 +246,30 @@ async fn an_unknown_id_is_refused() {
         error.message()
     );
     assert!(f.jobs.wait("nope", Duration::from_millis(1)).await.is_err());
-    assert!(f.jobs.cancel("nope").is_err());
+    let error = f.jobs.cancel("nope").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Refused);
+}
+
+/// ADR `a-refused-call-holds-nothing`: a call that starts or stops no job
+/// changed nothing.
+#[tokio::test]
+async fn a_bad_call_of_a_job_tool_is_a_refusal() {
+    let f = fixture(2);
+    let tools = tools(&f.jobs, &in_sandbox());
+    let ctx = ToolContext::new(
+        autumn_harvest_agent::RunId::new("run-1"),
+        String::from("call-1"),
+    );
+    for (tool, input) in [
+        (0, json!({})),
+        (0, json!({"runtime": "cobol", "code": "x"})),
+        (0, json!({"runtime": "sh", "code": "x", "timeout_secs": 0})),
+        (3, json!({})),
+        (3, json!({"job": "nope"})),
+    ] {
+        let error = tools[tool].execute(input.clone(), &ctx).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{input}: {error}");
+    }
 }
 
 #[tokio::test]

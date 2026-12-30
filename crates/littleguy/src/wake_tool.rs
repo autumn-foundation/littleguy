@@ -23,14 +23,15 @@ use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::reversibility::{
     CompensationStatus, Executed, Inverse, Reversibility, UndoToken,
 };
-use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_core::wake_undo::Step;
 use littleguy_core::{call_key, tool_args};
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
-use crate::plans::{WakeLinks, as_refusal, executed};
+use crate::plans::{WakeLinks, executed};
 
 /// The prefix of the target of a wake.
 const TARGET: &str = "wake:";
@@ -44,11 +45,6 @@ const DESCRIPTION: &str = "Book a wake, or cancel one. action=book: you wake on 
     Say what to look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
     heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. A due wake \
     does not cancel.";
-
-/// A refusal of a call that changed nothing.
-fn refused(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Refused, message)
-}
 
 /// An epoch millisecond as RFC 3339, in UTC.
 fn time(ms: i64) -> Value {

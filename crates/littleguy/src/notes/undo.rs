@@ -45,6 +45,7 @@ use autumn_harvest_agent::reversibility::{
 use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
 use littleguy_core::note_undo::{self, Step};
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::notes::{Guarded, GuardedChange, GuardedRestore};
 use serde_json::{Value, json};
@@ -65,21 +66,6 @@ const DESCRIPTION: &str = "Write or delete one of your notes. action=write saves
     are your own, so this works on a heartbeat too, where write_file and delete_file are refused \
     unless the owner lets a heartbeat change the workspace. Fix a note as soon as you learn it is \
     wrong.";
-
-/// A refusal of a call that changed nothing.
-fn refused(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Refused, message)
-}
-
-/// `error` of a write, as a refusal when the call broke a rule. The readers
-/// of the input and the store give `Tool` only before the write.
-fn as_refusal(error: AgentError) -> AgentError {
-    if error.kind() == ErrorKind::Tool {
-        refused(error.message())
-    } else {
-        error
-    }
-}
 
 /// The `note` tool: it writes and deletes notes, and takes back its own
 /// write.

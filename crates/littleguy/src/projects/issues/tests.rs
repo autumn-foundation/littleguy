@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use autumn_harvest_agent::{AgentError, BoxFuture, RunId, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, ErrorKind, RunId, Tool, ToolContext, ToolEffect,
+};
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
@@ -120,8 +122,21 @@ impl Rig {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
+    /// The text of a refusal. The call changed nothing, so its kind says so
+    /// (ADR `a-refused-call-holds-nothing`).
     pub async fn refused(&self, name: &str, input: Value) -> String {
-        self.call(name, input).await.unwrap_err().to_string()
+        self.failed(name, input, ErrorKind::Refused).await
+    }
+
+    /// The text of a failure that may have changed something.
+    pub async fn unsure(&self, name: &str, input: Value) -> String {
+        self.failed(name, input, ErrorKind::Tool).await
+    }
+
+    async fn failed(&self, name: &str, input: Value, kind: ErrorKind) -> String {
+        let error = self.call(name, input).await.unwrap_err();
+        assert_eq!(error.kind(), kind, "{name}: {error}");
+        error.to_string()
     }
 
     pub fn tool(&self, name: &str) -> &Arc<dyn Tool> {
@@ -538,6 +553,44 @@ async fn a_refused_write_says_why() {
         )
         .await;
     assert!(why.contains("status 403"), "{why}");
+    // A gateway that failed may have passed the call on.
+    rig.api
+        .answer("POST", "/repos/acme/app/issues", 502, json!({}));
+    let lost = rig
+        .unsure(
+            "issues",
+            json!({"action": "open", "project": "app", "title": "Crash", "body": "It crashes."}),
+        )
+        .await;
+    assert!(lost.contains("status 502"), "{lost}");
+}
+
+/// A refused change is a refusal, but not after the comment of the same
+/// call went out.
+#[tokio::test]
+async fn a_triage_that_already_commented_is_not_a_refusal() {
+    let rig = rig();
+    rig.api
+        .answer("GET", "/repos/acme/app/issues/8", 200, issue(8, &[]));
+    rig.api.answer(
+        "PATCH",
+        "/repos/acme/app/issues/8",
+        422,
+        json!({"message": "Validation Failed"}),
+    );
+    rig.api.answer(
+        "POST",
+        "/repos/acme/app/issues/8/comments",
+        201,
+        json!({"html_url": "https://github.com/acme/app/issues/8#1"}),
+    );
+    let mut input = json!({"action": "triage", "project": "app", "number": 8, "milestone": 99});
+    let why = rig.refused("issues", input.clone()).await;
+    assert!(why.contains("status 422"), "{why}");
+    input["comment"] = json!("Moved.");
+    let why = rig.unsure("issues", input).await;
+    assert!(why.contains("the comment went out"), "{why}");
+    assert!(why.contains("status 422"), "{why}");
 }
 
 /// Codex review on littleguy#440: a house key that straddles the cut of a

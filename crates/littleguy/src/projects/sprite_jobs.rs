@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ToolContext};
+use littleguy_core::refusal::{as_unsure, unsure};
 use littleguy_core::{Project, call_key};
 use littleguy_stores::kept_jobs::{CallKey, KeptJob, RunKey};
 use serde_json::{Value, json};
@@ -202,10 +203,11 @@ pub(super) async fn run_code_at(
     } = background;
     let id = start_at(jobs, projects, job, ctx, (pace, waker.clone())).await?;
     let view = tokio::select! {
-        view = jobs.wait(id.as_str(), direct) => view?,
+        // The job started, so an id that is gone says nothing of its end.
+        view = jobs.wait(id.as_str(), direct) => view.map_err(as_unsure)?,
         () = ctx.cancel.cancelled() => {
             jobs.cancel(id.as_str()).ok();
-            return Err(refuse("the run was cancelled, so its job stops"));
+            return Err(unsure("the run was cancelled, so its job stops"));
         }
     };
     Ok(told(view, *alerts))
@@ -413,7 +415,7 @@ pub(super) async fn start_at(
         () = ctx.cancel.cancelled() => {
             // The model never hears the id, so nobody would stop the job.
             jobs.cancel(id.as_str()).ok();
-            return Err(refuse("the call was cancelled, so the job stops"));
+            return Err(unsure("the call was cancelled, so the job stops"));
         }
     }
     Ok(id)
@@ -495,7 +497,9 @@ impl Remote {
                 if may_pass(&error) {
                     zerg.stop(&self.project.name, self.key.as_str()).await.ok();
                 }
-                return Err(zerg_failed(&self.project, &error));
+                let error = zerg_failed(&self.project, &error);
+                // An earlier try may have started it.
+                return Err(if tries > 1 { as_unsure(error) } else { error });
             }
             tries += 1;
             tokio::time::sleep(self.pace.first).await;

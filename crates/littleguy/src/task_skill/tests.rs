@@ -125,6 +125,7 @@ async fn the_tool_answers_with_the_skill_and_is_internal() {
         .await
         .unwrap_err();
     assert!(refused.message().contains("`task`"), "{refused}");
+    assert_eq!(refused.kind(), autumn_harvest_agent::ErrorKind::Refused);
 }
 
 #[test]

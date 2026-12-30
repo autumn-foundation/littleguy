@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use autumn_harvest_agent::RunId;
+use autumn_harvest_agent::{ErrorKind, RunId};
 use serde_json::json;
 
 use super::*;
@@ -293,14 +293,16 @@ async fn a_call_that_could_leave_the_provider_is_refused_before_it_goes() {
             json!({"integration": "github", "method": method, "path": "/u"}),
         )
         .await;
-        assert!(refused.is_err(), "api_send refuses the method {method:?}");
+        let refused = refused.expect_err(method);
+        assert_eq!(refused.kind(), ErrorKind::Refused, "{method}");
     }
     let both = run(
         &send,
         json!({"integration": "github", "method": "POST", "path": "/u", "body": {}, "form": {}}),
     )
     .await;
-    assert!(both.is_err(), "a body and a form together are refused");
+    let both = both.expect_err("a body and a form together are refused");
+    assert_eq!(both.kind(), ErrorKind::Refused);
     assert!(fake.calls().is_empty(), "no refused call went out");
 }
 

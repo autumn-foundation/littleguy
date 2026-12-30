@@ -12,9 +12,10 @@
 
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, AuthorizationRequest, ErrorKind};
+use autumn_harvest_agent::{AgentError, AuthorizationRequest};
 use littleguy_core::grant_reach::Reach;
 use littleguy_core::provider_path;
+use littleguy_core::refusal::{refused, unsure};
 use littleguy_stores::san_mateo::SanMateoStore;
 use san_mateo::caller::{GrantCaller, ProviderCaller, needs_connection};
 use san_mateo::service::{GrantCreated, GrantSpec, NarrowSpec};
@@ -337,9 +338,9 @@ impl Callers {
     ///
     /// # Errors
     ///
-    /// Returns a tool error for a path that leaves its integration,
-    /// `authorization_required` with no connection, and a tool
-    /// error for each other refusal.
+    /// Returns a refusal for a path that leaves its integration and for a
+    /// grant that refuses the call, `authorization_required` with no
+    /// connection, and a tool error for each other failure.
     pub async fn send(
         &self,
         reach: Reach,
@@ -348,30 +349,22 @@ impl Callers {
         what: &str,
         place: &str,
     ) -> Result<ProxyResponse, AgentError> {
-        let failed = |error: &Error| {
-            AgentError::new(
-                ErrorKind::Tool,
-                format!("the call did not reach {place}: {error}"),
-            )
-        };
+        let why = |error: &Error| format!("the call did not reach {place}: {error}");
         if !provider_path::stays(&request.endpoint) {
-            return Err(AgentError::new(
-                ErrorKind::Tool,
-                format!(
-                    "the call did not go to {place}: its path has a . or .. segment, a space or \
-                     a control character, so it could leave {place}"
-                ),
-            ));
+            return Err(refused(format!(
+                "the call did not go to {place}: its path has a . or .. segment, a space or \
+                 a control character, so it could leave {place}"
+            )));
         }
         request.purpose = crate::purpose::current();
-        let mut caller = self.caller(reach).await.map_err(|e| failed(&e))?;
+        let mut caller = self.caller(reach).await.map_err(|e| refused(why(&e)))?;
         let mut answer = caller.call(integration, request.clone()).await;
         if let Err(error) = &answer
             && ended(error)
             && let Some(next) = self
                 .replacement(reach, &caller)
                 .await
-                .map_err(|e| failed(&e))?
+                .map_err(|e| refused(why(&e)))?
         {
             caller = next;
             answer = caller.call(integration, request).await;
@@ -390,6 +383,14 @@ impl Callers {
                 AuthorizationRequest::new(integration).reason(missing(integration, what)),
             ));
         }
-        Err(failed(&error))
+        // San Mateo checks the grant before it sends the call. Any other
+        // error can come after the provider took it.
+        Err(
+            if ended(&error) || matches!(error, Error::GrantRefused(_)) {
+                refused(why(&error))
+            } else {
+                unsure(why(&error))
+            },
+        )
     }
 }

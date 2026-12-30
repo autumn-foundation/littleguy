@@ -9,8 +9,9 @@
 
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
 use littleguy_core::metaskill_gate::MAX_KEPT_CASES;
+use littleguy_core::refusal::{as_refusal, refused, unsure};
 use littleguy_core::skill_gate::EvalCase;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::metaskill_edits::{Edit, NewEdit};
@@ -21,12 +22,8 @@ use crate::plans::SkillsDir;
 /// The name of the tool.
 pub const TOOL: &str = "propose_metaskill_edit";
 
-fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message.into())
-}
-
 fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
-    littleguy_core::tool_args::text(input, name).map_err(refuse)
+    littleguy_core::tool_args::text(input, name).map_err(refused)
 }
 
 /// Up to `most` kept cases of the skill evals: the first case
@@ -74,41 +71,41 @@ fn propose(
     input: &Value,
 ) -> Result<Value, AgentError> {
     // A retried call answers with the edit that it stored.
-    if let Some(stored) = stores.metaskill_edit_by_key(key)? {
+    if let Some(stored) = stores.metaskill_edit_by_key(key).map_err(as_refusal)? {
         return Ok(answer(&stored, None));
     }
     let asked = text(input, "section")?;
     let section = littleguy_core::metaskill::heading(asked).ok_or_else(|| {
-        refuse(format!(
+        refused(format!(
             "{asked:?} is not a section of the metaskill: name one of {}",
             littleguy_core::metaskill::SECTIONS.join(", ")
         ))
     })?;
     let body = text(input, "text")?.trim();
     let hypothesis = text(input, "null_hypothesis")?;
-    let own = crate::plans::parsed_evals(hypothesis, &input["evals"])?;
+    let own = crate::plans::parsed_evals(hypothesis, &input["evals"]).map_err(as_refusal)?;
     let in_use = crate::metaskill::load(dir)
-        .map_err(|error| refuse(format!("the metaskill cannot be read: {error:#}")))?;
+        .map_err(|error| refused(format!("the metaskill cannot be read: {error:#}")))?;
     let current = littleguy_core::metaskill::parse(in_use.in_use())
-        .map_err(|problems| refuse(problems.join(" ")))?;
+        .map_err(|problems| refused(problems.join(" ")))?;
     if current
         .iter()
         .any(|found| found.heading == section && found.body == body)
     {
-        return Err(refuse(format!(
+        return Err(refused(format!(
             "the section {section:?} already says that: change its text"
         )));
     }
     let edited = littleguy_core::metaskill::with_section(in_use.in_use(), section, body)
-        .map_err(|problems| refuse(format!("the edit is refused: {}", problems.join(" "))))?;
+        .map_err(|problems| refused(format!("the edit is refused: {}", problems.join(" "))))?;
     let mut cases: Vec<EvalCase> = serde_json::from_str(&own)
-        .map_err(|error| refuse(format!("the evals do not read: {error}")))?;
-    let kept = kept_cases(stores, MAX_KEPT_CASES)?;
+        .map_err(|error| refused(format!("the evals do not read: {error}")))?;
+    let kept = kept_cases(stores, MAX_KEPT_CASES).map_err(as_refusal)?;
     let kept_count = kept.len();
     cases.extend(kept);
     let run_evals = serde_json::to_string(&cases)
-        .map_err(|error| refuse(format!("the evals do not encode: {error}")))?;
-    let id = stores.add_metaskill_edit(&NewEdit {
+        .map_err(|error| refused(format!("the evals do not encode: {error}")))?;
+    let edit = NewEdit {
         key,
         section,
         body,
@@ -118,10 +115,11 @@ fn propose(
         evals: &own,
         run_evals: &run_evals,
         at_ms: jiff::Timestamp::now().as_millisecond(),
-    })?;
+    };
+    let id = stores.add_metaskill_edit(&edit).map_err(as_refusal)?;
     let found = stores
         .metaskill_edit(id)?
-        .ok_or_else(|| refuse("the edit was not kept"))?;
+        .ok_or_else(|| unsure("the edit was not kept"))?;
     Ok(answer(&found, Some(kept_count)))
 }
 
@@ -169,7 +167,7 @@ pub fn tool(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool> {
             async move {
                 let dir = skills
                     .get()
-                    .ok_or_else(|| refuse("the agent has no skills folder"))?;
+                    .ok_or_else(|| refused("the agent has no skills folder"))?;
                 let key = littleguy_core::call_key(&ctx);
                 propose(&stores, &dir, &key, &input)
             }

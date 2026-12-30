@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use autumn_harvest_agent::reversibility::{
     CompensationStatus, Inverse, Reversibility, TargetRef, UndoToken, lint_tool,
 };
-use autumn_harvest_agent::{AuthorizationRequest, RunId};
+use autumn_harvest_agent::{AuthorizationRequest, ErrorKind, RunId};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 

@@ -85,6 +85,7 @@ pub mod subthread;
 pub mod tag_end;
 pub mod tenant_name;
 pub mod tick_calls;
+pub mod thread_model;
 pub mod tick_model;
 pub mod tick_target;
 pub mod undo_reach;

@@ -24,6 +24,7 @@ use autumn_harvest_agent::{
     AGENT_WORKFLOW_NAME, AgentHarness, AgentId, AgentModel, ProfileRead, WorkspaceMount, sqlite,
 };
 use littleguy_core::subthread::{Event, Marks, Phase, keeps_profile, reads_again};
+use littleguy_core::thread_model::ThreadModel;
 use littleguy_core::{ASSISTANT_KIND, Config, SubthreadId};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::runtime_reads::RuntimeReads;
@@ -39,7 +40,7 @@ use crate::protocol::{
     SubthreadPhase,
 };
 use crate::subthreads::lookup::MainChat;
-use crate::subthreads::{Files, Seat, name_from, system_tail};
+use crate::subthreads::{Files, Models, Seat, name_from, system_tail};
 
 #[cfg(feature = "thread-connects")]
 mod connects;
@@ -99,7 +100,12 @@ pub(super) struct Seed {
     pub(super) folders: Folders,
     /// The durable copies of the runtime files of the threads.
     pub(super) files: Option<Arc<dyn Files>>,
+    /// Builds the model that a thread asks for.
+    pub(super) models: Option<Arc<dyn Models>>,
 }
+
+/// The model of a thread that picked one, with its window.
+type OwnModel = (Arc<dyn AgentModel>, Option<crate::window::Window>);
 
 /// The parts of a [`Seat`] that the main daemon owns.
 #[cfg(any(
@@ -140,12 +146,16 @@ pub(super) struct Folders {
 }
 
 /// The config of the side thread `id`, which has a project Sprite of its own
-/// for `project`: the config of the main chat without the
+/// for `project` and asked for `model`: the config of the main chat without the
 /// parts that act on their own or take messages. Those stay with the main
 /// chat. The approver stays, so a chat service asks for a decision of a
 /// thread. A build without `thread-notices` asks only on the pages and the
 /// command line.
-fn config_for(main: &Config, id: SubthreadId, project: Option<&str>) -> Config {
+fn config_for(
+    main: &Config,
+    id: SubthreadId,
+    (project, model): (Option<&str>, Option<&ThreadModel>),
+) -> Config {
     let mut config = main.clone();
     config.brief = None;
     config.heartbeat = None;
@@ -155,6 +165,15 @@ fn config_for(main: &Config, id: SubthreadId, project: Option<&str>) -> Config {
     config.durability = None;
     if !cfg!(feature = "thread-notices") {
         config.approvals.approver = None;
+    }
+    // The daemon has its model already. These keys only say which one runs.
+    if let Some(choice) = model {
+        if choice.provider.is_some() || choice.name.is_some() {
+            config.model.name.clone_from(&choice.name);
+            config.model.reasoning = None;
+        }
+        config.model.provider = choice.provider.or(config.model.provider);
+        config.model.reasoning = choice.reasoning.or(config.model.reasoning);
     }
     config.system.push_str(&system_tail(id, project));
     config
@@ -184,20 +203,55 @@ impl Seed {
             .join(FILE)
     }
 
-    /// The daemon of `thread` on its file `db`.
+    /// The model of `choice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the choice cannot run here.
+    fn build(&self, choice: &ThreadModel) -> Result<Arc<dyn AgentModel>> {
+        self.models
+            .as_ref()
+            .context("a side thread cannot pick a model here")?
+            .build(choice)
+    }
+
+    /// The model that `thread` asked for, or `None` for the one of the main
+    /// chat. A choice that cannot run is an error: the main model in its
+    /// place would be a silent change.
+    async fn own_model(&self, thread: &Subthread) -> Result<Option<OwnModel>> {
+        let Some(choice) = &thread.model else {
+            return Ok(None);
+        };
+        let model = self
+            .build(choice)
+            .with_context(|| format!("the model of side thread {}", thread.id))?;
+        let window = match &self.models {
+            Some(models) => models.window(choice).await,
+            None => None,
+        };
+        Ok(Some((model, window)))
+    }
+
+    /// The daemon of `thread` on its file `db`, on the model `own` or on the
+    /// one of the main chat.
     fn open(
         &self,
-        thread: &Subthread,
+        (thread, own): (&Subthread, Option<OwnModel>),
         db: &Path,
         stores: &SqliteStores,
         host: &Arc<Threads>,
     ) -> Result<Daemon> {
         #[cfg(not(feature = "jobs"))]
         let _ = host;
-        let config = config_for(&self.view.config, thread.id, thread.project.as_deref());
+        let config = config_for(
+            &self.view.config,
+            thread.id,
+            (thread.project.as_deref(), thread.model.as_ref()),
+        );
         let seat = Seat {
             id: thread.id,
             project: thread.project.clone(),
+            model: thread.model.clone(),
             #[cfg(feature = "refine")]
             home_db: self.view.db.clone(),
             stores: Arc::new(stores.for_subthread(thread.id)),
@@ -221,22 +275,22 @@ impl Seed {
             #[cfg(feature = "thread-notices")]
             approver: self.seat.approver.clone(),
         };
-        let extras = Extras {
+        let mut extras = Extras {
             // A file that ships opens with its checkpoint off.
             runtime: self.files.is_some().then(|| db.to_path_buf()),
             seat: Some(seat),
             ..(self.extras)()
         };
-        let daemon = Daemon::open_with(
-            db,
-            &config,
-            Arc::clone(&self.model),
-            self.view.owner_uid,
-            false,
-            extras,
-        )?
-        .finishing_ops()
-        .with_home(self.folders.home.clone());
+        let model = match own {
+            Some((model, window)) => {
+                extras.window = window;
+                model
+            }
+            None => Arc::clone(&self.model),
+        };
+        let daemon = Daemon::open_with(db, &config, model, self.view.owner_uid, false, extras)?
+            .finishing_ops()
+            .with_home(self.folders.home.clone());
         Ok(self.with_folders(daemon))
     }
 
@@ -505,6 +559,7 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
             Opener::Assistant => SubthreadOpener::Assistant,
         },
         project: thread.project.clone(),
+        model: thread.model.clone(),
         created_ms: thread.created_ms,
         active_ms: thread.active_ms,
         step: None,
@@ -994,7 +1049,11 @@ impl Threads {
         else {
             return;
         };
-        let next = config_for(&seed.view.config, id, thread.project.as_deref());
+        let next = config_for(
+            &seed.view.config,
+            id,
+            (thread.project.as_deref(), thread.model.as_ref()),
+        );
         if next == daemon.kit.config {
             return;
         }
@@ -1105,8 +1164,9 @@ impl Threads {
         let thread = stores
             .subthread(id)?
             .with_context(|| format!("no side thread {id}"))?;
+        let own = seed.own_model(&thread).await?;
         let db = self.level(&seed, &thread).await?;
-        let mut daemon = seed.open(&thread, &db, &stores, self)?;
+        let mut daemon = seed.open((&thread, own), &db, &stores, self)?;
         #[cfg(test)]
         self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let read = self
@@ -1375,7 +1435,8 @@ impl Threads {
                 key,
                 title,
                 project,
-            } => self.open_new(key, title.as_deref(), project.as_deref()),
+                model,
+            } => self.open_new(key, title.as_deref(), project.as_deref(), model.clone()),
             Request::SubthreadRename { thread, title } => self.rename(*thread, title),
             Request::SubthreadArchive { thread } => {
                 let answer = self.shift(*thread, Event::Archive);
@@ -1479,8 +1540,15 @@ impl Threads {
     }
 
     /// Opens a thread of the owner. With `project`, it has a project Sprite
-    /// of its own there, which zerg makes.
-    fn open_new(&self, key: &str, title: Option<&str>, project: Option<&str>) -> Result<Response> {
+    /// of its own there, which zerg makes. With `model`, it runs on that one,
+    /// and a model that cannot run opens no thread.
+    fn open_new(
+        &self,
+        key: &str,
+        title: Option<&str>,
+        project: Option<&str>,
+        model: Option<ThreadModel>,
+    ) -> Result<Response> {
         let seed = self.seed()?;
         if let Some(name) = project
             && !on_a_sprite(&seed.view.config, name)
@@ -1489,10 +1557,24 @@ impl Threads {
                 "`{name}` is not a project with a project Sprite here"
             )));
         }
+        let model = match model.map(ThreadModel::checked).transpose() {
+            Ok(model) => model.flatten(),
+            Err(why) => return Ok(refused(why.to_string())),
+        };
+        if let Some(choice) = &model
+            && let Err(why) = seed.build(choice)
+        {
+            return Ok(refused(format!("{why:#}")));
+        }
         let stores = seed.stores(true)?.context("the memory store is off")?;
         let title = title.and_then(name_from);
-        let thread =
-            stores.open_subthread(key, title.as_deref(), Opener::Owner, project, now_ms())?;
+        let thread = stores.open_subthread(
+            key,
+            title.as_deref(),
+            Opener::Owner,
+            (project, model.as_ref()),
+            now_ms(),
+        )?;
         Ok(Response::Subthread {
             entry: entry_of(&thread),
         })
@@ -1885,6 +1967,7 @@ impl Daemon {
                 skills: self.skills_default.clone(),
             },
             files: kit.thread_files.clone(),
+            models: kit.thread_models.clone(),
         }
     }
 

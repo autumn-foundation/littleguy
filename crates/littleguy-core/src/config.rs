@@ -1409,7 +1409,7 @@ pub enum CouncilSplit {
 }
 
 /// The provider of the model of `[model]` (ADR 0060).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelProvider {
     /// The offline echo model.
@@ -1428,7 +1428,7 @@ pub enum ModelProvider {
 }
 
 /// How hard a reasoning model thinks, in `[model]` (ADR 0060).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelReasoning {
     /// No reasoning.
@@ -1439,8 +1439,12 @@ pub enum ModelReasoning {
     Low,
     /// The middle.
     Medium,
-    /// The most.
+    /// Much.
     High,
+    /// More than `high`. Not every model has it.
+    XHigh,
+    /// The most. Not every model has it.
+    Max,
 }
 
 /// The models of the agent, from `[model]` (ADR 0060).
@@ -1473,7 +1477,7 @@ pub struct ModelConfig {
     pub tick_name: Option<String>,
     /// The reasoning effort of the tick model, as `--tick-reasoning`.
     /// Empty is the own default of that model, never `reasoning`. It needs
-    /// `tick_name`, and provider `openai` or `openrouter`.
+    /// `tick_name`.
     pub tick_reasoning: Option<ModelReasoning>,
     /// Which calls go through the batch API of OpenRouter, at about half
     /// the price (ADR `unhurried-turns-go-by-batch`). `unattended` batches

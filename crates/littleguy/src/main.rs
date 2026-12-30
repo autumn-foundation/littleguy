@@ -178,6 +178,8 @@ mod system;
 #[cfg(feature = "skills")]
 mod task_skill;
 mod telemetry;
+#[cfg(feature = "subthreads")]
+mod thread_models;
 mod threads_command;
 mod ticks;
 mod tidy;
@@ -1208,8 +1210,26 @@ enum ReasoningChoice {
     Low,
     /// The middle.
     Medium,
-    /// The most.
+    /// Much.
     High,
+    /// More than `high`. Not every model has it.
+    #[value(name = "xhigh")]
+    XHigh,
+    /// The most. Not every model has it.
+    Max,
+}
+
+impl From<littleguy_core::ModelProvider> for ModelChoice {
+    fn from(provider: littleguy_core::ModelProvider) -> Self {
+        use littleguy_core::ModelProvider;
+        match provider {
+            ModelProvider::Offline => Self::Offline,
+            ModelProvider::Claude => Self::Claude,
+            ModelProvider::OpenAi => Self::OpenAi,
+            ModelProvider::OpenRouter => Self::OpenRouter,
+            ModelProvider::ChatgptPlan => Self::ChatgptPlan,
+        }
+    }
 }
 
 impl From<littleguy_core::ModelReasoning> for ReasoningChoice {
@@ -1221,11 +1241,13 @@ impl From<littleguy_core::ModelReasoning> for ReasoningChoice {
             ModelReasoning::Low => Self::Low,
             ModelReasoning::Medium => Self::Medium,
             ModelReasoning::High => Self::High,
+            ModelReasoning::XHigh => Self::XHigh,
+            ModelReasoning::Max => Self::Max,
         }
     }
 }
 
-#[cfg(feature = "openai")]
+#[cfg(any(feature = "claude", feature = "openai", feature = "chatgpt-plan"))]
 impl From<ReasoningChoice> for littleguy_models::Reasoning {
     fn from(choice: ReasoningChoice) -> Self {
         match choice {
@@ -1234,6 +1256,8 @@ impl From<ReasoningChoice> for littleguy_models::Reasoning {
             ReasoningChoice::Low => Self::Low,
             ReasoningChoice::Medium => Self::Medium,
             ReasoningChoice::High => Self::High,
+            ReasoningChoice::XHigh => Self::XHigh,
+            ReasoningChoice::Max => Self::Max,
         }
     }
 }
@@ -1346,9 +1370,15 @@ struct ServeArgs {
     /// Defaults to the provider's own.
     #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
     base_url: Option<String>,
-    /// How hard a reasoning model thinks before it answers, for
-    /// `--model openai` and `openrouter`. Hidden reasoning is output, so
-    /// less of it answers sooner. Defaults to the model's own.
+    /// The base URL of a relay that serves each provider under its name,
+    /// such as `<relay>/openrouter/v1`. zerg is one. A side thread on
+    /// another provider than the main chat goes through it (ADR
+    /// `a-thread-picks-its-model`).
+    #[arg(long, env = "LG_MODEL_RELAY", value_parser = empty_vars::key_route)]
+    model_relay: Option<String>,
+    /// How hard a reasoning model thinks before it answers. The offline
+    /// model takes none, and Claude takes `low` and up. Hidden reasoning is
+    /// output, so less of it answers sooner. Defaults to the model's own.
     #[arg(long, env = "LG_REASONING", value_enum)]
     reasoning: Option<ReasoningChoice>,
     /// How long Claude keeps the frozen system prompt in its cache, direct
@@ -1449,15 +1479,21 @@ fn build_model(
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn AgentModel>> {
-    let provider = match args.model {
+    let provider = provider_word(args.model);
+    // Each model call gets a span and its metrics (ADR `opentelemetry`).
+    build_bare_model(args, db, key).map(|model| telemetry::SpannedModel::wrap(model, provider))
+}
+
+/// The name of the provider of `model`, in a span and in the path of a
+/// relay.
+const fn provider_word(model: ModelChoice) -> &'static str {
+    match model {
         ModelChoice::Offline => "offline",
         ModelChoice::Claude => "anthropic",
         ModelChoice::OpenAi => "openai",
         ModelChoice::OpenRouter => "openrouter",
         ModelChoice::ChatgptPlan => "chatgpt-plan",
-    };
-    // Each model call gets a span and its metrics (ADR `opentelemetry`).
-    build_bare_model(args, db, key).map(|model| telemetry::SpannedModel::wrap(model, provider))
+    }
 }
 
 /// The model that `args` names, with no span.
@@ -1478,11 +1514,8 @@ fn build_bare_model(
     let _ = (&key, db);
     #[cfg(not(feature = "claude"))]
     let _ = db;
-    if args.reasoning.is_some() && !takes_reasoning(args) {
-        anyhow::bail!(
-            "reasoning ([model] reasoning, --reasoning or LG_REASONING) works only with provider \
-             openai or openrouter"
-        );
+    if let Some(why) = refused_reasoning(args.model, args.reasoning) {
+        anyhow::bail!("reasoning ([model] reasoning, --reasoning or LG_REASONING) {why}");
     }
     Ok(match args.model {
         ModelChoice::ChatgptPlan => chatgpt_plan_model(args, &key)?,
@@ -1519,6 +1552,9 @@ fn build_bare_model(
             }
             if let Some(endpoint) = &args.claude_endpoint {
                 model = model.endpoint(endpoint);
+            }
+            if let Some(effort) = args.reasoning {
+                model = model.reasoning(effort.into());
             }
             Arc::new(model)
         }
@@ -1559,10 +1595,20 @@ fn build_bare_model(
     })
 }
 
-/// Whether the provider of `args` takes a reasoning effort. Claude takes
-/// its thinking another way, and the offline model has none.
-const fn takes_reasoning(args: &ServeArgs) -> bool {
-    matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
+/// Why `model` does not take the effort `reasoning`, or `None` when it may.
+/// The offline model has no reasoning. The thinking of a current Claude has
+/// no off switch, and its lowest level is `low`.
+const fn refused_reasoning(
+    model: ModelChoice,
+    reasoning: Option<ReasoningChoice>,
+) -> Option<&'static str> {
+    match (model, reasoning) {
+        (ModelChoice::Offline, Some(_)) => Some("does not work with provider offline"),
+        (ModelChoice::Claude, Some(ReasoningChoice::None | ReasoningChoice::Minimal)) => {
+            Some("starts at low for provider claude: its thinking has no off switch")
+        }
+        _ => None,
+    }
 }
 
 /// The plan model. With `--base-url`, a relay such as zerg holds the
@@ -1581,7 +1627,11 @@ fn chatgpt_plan_model(
         .context("--model chatgpt-plan needs --model-name; see lg chatgpt-models")?;
     let grant = plan_grant(args.base_url.as_deref(), key)?;
     grant.require_connection()?;
-    Ok(Arc::new(PlanModel::new(grant, name)))
+    let mut model = PlanModel::new(grant, name);
+    if let Some(effort) = args.reasoning {
+        model = model.reasoning(effort.into());
+    }
+    Ok(Arc::new(model))
 }
 
 /// The plan grant: a relay at `base` when one is named, else the local
@@ -1696,10 +1746,10 @@ fn build_tick(
                  LG_TICK_REASONING) needs a tick model: set [model] tick_name"
             );
         }
-        if !takes_reasoning(args) {
+        if let Some(why) = refused_reasoning(args.model, args.tick_reasoning) {
             anyhow::bail!(
                 "tick reasoning ([model] tick_reasoning, --tick-reasoning or \
-                 LG_TICK_REASONING) works only with provider openai or openrouter"
+                 LG_TICK_REASONING) {why}"
             );
         }
     }
@@ -2619,16 +2669,10 @@ fn model_label(args: ServeArgs) -> skill_evals::ModelLabel {
 }
 
 fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArgs {
-    use littleguy_core::{ModelCacheTtl, ModelProvider};
+    use littleguy_core::ModelCacheTtl;
     let mut args = args.clone();
     if let Some(provider) = model.provider {
-        args.model = match provider {
-            ModelProvider::Offline => ModelChoice::Offline,
-            ModelProvider::Claude => ModelChoice::Claude,
-            ModelProvider::OpenAi => ModelChoice::OpenAi,
-            ModelProvider::OpenRouter => ModelChoice::OpenRouter,
-            ModelProvider::ChatgptPlan => ModelChoice::ChatgptPlan,
-        };
+        args.model = provider.into();
     }
     if let Some(name) = &model.name {
         args.model_name = Some(name.clone());
@@ -2711,7 +2755,12 @@ async fn shared_extras(
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
     steps.enter("the read of the model window");
-    let window = model_window(config, args, db, &|var| keys.get(var)).await;
+    // An old key still loads, so the agent starts (ADR
+    // `one-permission-model`). Each note says what to write instead.
+    for note in config.retired_notes() {
+        tracing::warn!("{note}");
+    }
+    let window = model_window(args, db, &|var| keys.get(var)).await;
     #[cfg(not(any(
         feature = "auto-approve",
         feature = "council",
@@ -2768,17 +2817,16 @@ async fn shared_extras(
 /// The window of the main model of `args` (ADR
 /// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
 /// read from the base URL first with the key that `key` gives, kept beside
-/// `db`, the table of lg, or the default window. A retired `[model] window`
-/// key only warns.
+/// `db`, the table of lg, or the default window.
+// With `subthreads`, the call from `thread_models` keeps this lint quiet.
 #[cfg_attr(
-    not(feature = "openai"),
+    not(any(feature = "openai", feature = "subthreads")),
     expect(
         clippy::unused_async,
         reason = "the build with openai reads the model list of OpenRouter"
     )
 )]
 async fn model_window(
-    config: &Config,
     args: &ServeArgs,
     db: &Path,
     key: &(dyn Fn(&str) -> Option<String> + Sync),
@@ -2793,11 +2841,6 @@ async fn model_window(
         ),
         _ => args.model_name.as_deref(),
     };
-    // An old key still loads, so the agent starts (ADR
-    // `one-permission-model`). Each note says what to write instead.
-    for note in config.retired_notes() {
-        tracing::warn!("{note}");
-    }
     #[cfg(feature = "openai")]
     let listed = if args.model == ModelChoice::OpenRouter {
         let key = key(Provider::OpenRouter.key_var()).filter(|key| !key.trim().is_empty());
@@ -2920,6 +2963,12 @@ async fn start_owner(
             runtime: runtime.clone(),
             #[cfg(feature = "subthreads")]
             hosts_threads: true,
+            #[cfg(feature = "subthreads")]
+            thread_models: Some(Arc::new(thread_models::Maker {
+                args: args.clone(),
+                db: db.clone(),
+                keys: Arc::clone(&keys),
+            })),
             #[cfg(all(feature = "subthreads", feature = "durability"))]
             thread_files: durable
                 .map(|host| host.durability.subthread_files())
@@ -4240,10 +4289,10 @@ mod tests {
         // An effort that applies to nothing fails, and names its key.
         let alone = built("openai", "tick_reasoning = \"low\"").unwrap_err();
         assert!(alone.contains("needs a tick model"), "{alone}");
-        let claude = "tick_name = \"cheap\"\ntick_reasoning = \"low\"";
+        let claude = "tick_name = \"cheap\"\ntick_reasoning = \"none\"";
         let claude = built("claude", claude).unwrap_err();
         assert!(claude.contains("[model] tick_reasoning"), "{claude}");
-        assert!(claude.contains("provider openai"), "{claude}");
+        assert!(claude.contains("provider claude"), "{claude}");
     }
 
     #[cfg(all(feature = "tick-model", feature = "batch"))]
@@ -4338,7 +4387,7 @@ mod tests {
         );
     }
 
-    fn serve_args(words: &[&str]) -> ServeArgs {
+    pub fn serve_args(words: &[&str]) -> ServeArgs {
         let cli = Cli::try_parse_from(words).unwrap();
         match cli.command {
             Command::Serve(args) => args,
@@ -4505,13 +4554,13 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_is_for_the_openai_adapter_only() {
+    fn the_offline_model_takes_no_reasoning() {
         let args = serve_args(&["lg", "serve", "--reasoning", "low"]);
         assert_eq!(args.reasoning, Some(ReasoningChoice::Low));
         let error = build_model(&args, Path::new("/d/lg.db"), |_| None)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("provider openai"), "{error}");
+        assert!(error.to_string().contains("provider offline"), "{error}");
         assert!(error.to_string().contains("[model] reasoning"), "{error}");
         assert!(Cli::try_parse_from(["lg", "serve", "--reasoning", "lots"]).is_err());
         #[cfg(feature = "openai")]

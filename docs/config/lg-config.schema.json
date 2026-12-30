@@ -190,7 +190,7 @@
               "type": "null"
             }
           ],
-          "description": "The reasoning effort of the tick model, as `--tick-reasoning`.\nEmpty is the own default of that model, never `reasoning`. It needs\n`tick_name`, and provider `openai` or `openrouter`."
+          "description": "The reasoning effort of the tick model, as `--tick-reasoning`.\nEmpty is the own default of that model, never `reasoning`. It needs\n`tick_name`."
         }
       },
       "type": "object"
@@ -250,7 +250,17 @@
         },
         {
           "const": "high",
-          "description": "The most.",
+          "description": "Much.",
+          "type": "string"
+        },
+        {
+          "const": "xhigh",
+          "description": "More than `high`. Not every model has it.",
+          "type": "string"
+        },
+        {
+          "const": "max",
+          "description": "The most. Not every model has it.",
           "type": "string"
         }
       ]

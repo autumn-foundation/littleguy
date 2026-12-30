@@ -60,6 +60,7 @@ impl ThreadsCommand {
                 key: client::fresh_message_id(),
                 title: name,
                 project: None,
+                model: None,
             },
             Some(Self::Show { thread }) => beside(Some(thread), Request::History),
             Some(Self::Send { thread, note }) => Request::Chat {

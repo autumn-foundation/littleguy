@@ -300,6 +300,7 @@ mod tests {
             opener: Opener::Owner,
             phase: Phase::Waiting,
             project: None,
+            model: None,
             created_ms: 0,
             active_ms: 0,
         }

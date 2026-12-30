@@ -512,6 +512,13 @@ fn the_model_id_names_the_settings() {
     );
     let other = ClaudeModel::new("sk-test").model("claude-sonnet-5-5");
     assert_eq!(other.model_id(), Some("claude-sonnet-5-5"));
+    let more = other.reasoning(littleguy_models::Reasoning::XHigh);
+    assert_eq!(more.model_id(), Some("claude-sonnet-5-5+effort=xhigh"));
+    let less = ClaudeModel::new("sk-test").reasoning(littleguy_models::Reasoning::Low);
+    assert_eq!(
+        less.model_id(),
+        Some("claude-opus-5-5+effort=low+fallbacks=default")
+    );
 }
 
 fn completion(text: &str) -> Value {

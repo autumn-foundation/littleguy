@@ -32,6 +32,7 @@ pub mod offline;
 pub mod openai;
 pub mod prefix;
 pub mod price;
+pub mod reasoning;
 #[cfg(any(feature = "claude", feature = "openai"))]
 mod recent;
 #[cfg(feature = "claude")]
@@ -48,5 +49,6 @@ pub use embeddings::OpenAiEmbedder;
 pub use jev::JevGate;
 pub use offline::OfflineModel;
 #[cfg(feature = "openai")]
-pub use openai::{CacheMarks, OpenAiModel, Provider, Reasoning};
+pub use openai::{CacheMarks, OpenAiModel, Provider};
 pub use prefix::CacheTtl;
+pub use reasoning::Reasoning;

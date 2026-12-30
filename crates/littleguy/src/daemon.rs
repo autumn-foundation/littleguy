@@ -1562,6 +1562,10 @@ pub struct Extras {
     /// main chat gets the tools that open and follow them.
     #[cfg(feature = "subthreads")]
     pub hosts_threads: bool,
+    /// Builds the model that a side thread asks for (ADR
+    /// `a-thread-picks-its-model`). With `None`, no thread picks one.
+    #[cfg(feature = "subthreads")]
+    pub thread_models: Option<Arc<dyn crate::subthreads::Models>>,
 }
 
 /// The marker that a runtime leaves at `db` when it moves into the
@@ -1989,6 +1993,8 @@ impl Daemon {
                 .unwrap_or_default(),
             #[cfg(feature = "subthreads")]
             thread_files: extras.thread_files,
+            #[cfg(feature = "subthreads")]
+            thread_models: extras.thread_models,
             #[cfg(feature = "subthreads")]
             thread_host: extras.hosts_threads.then(Default::default),
             #[cfg(feature = "subthreads")]

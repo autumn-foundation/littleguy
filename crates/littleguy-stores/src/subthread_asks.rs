@@ -541,7 +541,7 @@ mod tests {
     fn a_wake_reaches_a_thread_of_the_owner_once_until_it_is_archived() {
         let stores = stores();
         let owned = stores
-            .open_subthread("k", None, Opener::Owner, None, 1)
+            .open_subthread("k", None, Opener::Owner, (None, None), 1)
             .unwrap();
         let ask = stores.wake_subthread(owned.id, "job-1", "a job ended", 2);
         let ask = ask.unwrap().unwrap();
@@ -598,7 +598,7 @@ mod tests {
     fn the_main_chat_writes_only_in_its_own_threads() {
         let stores = stores();
         let owned = stores
-            .open_subthread("k", None, Opener::Owner, None, 1)
+            .open_subthread("k", None, Opener::Owner, (None, None), 1)
             .unwrap();
         assert!(matches!(
             stores

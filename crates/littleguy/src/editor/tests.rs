@@ -318,6 +318,7 @@ fn a_listing_of_the_daemon_reads_in_the_bridge() {
                     tool: String::from("note"),
                     text: String::new(),
                 }],
+                undo_asked: None,
                 approval_ends_undo: true,
                 happened: vec![crate::protocol::Happened::Ran],
                 connect: Some(crate::protocol::ConnectNeed {

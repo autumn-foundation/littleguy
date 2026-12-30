@@ -23,11 +23,15 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::context_reset::{RESET_NOTICE, RESTORED_CALL_ID, SAVE_PROGRESS_TOOL};
+use autumn_harvest_agent::reversibility::{
+    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UndoToken,
+};
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
-    ContentPart, ErrorKind, FnTool, TokenUsage, Tool, ToolEffect,
+    ContentPart, ErrorKind, TokenUsage, Tool, ToolContext, ToolEffect,
 };
 use littleguy_core::PlanOps;
+use littleguy_core::call_key;
 use littleguy_core::catalog::EXECUTE_TOOL;
 use littleguy_core::op_plan::{self, MAX_PLAN_BYTES, Plan, UPDATE_PLAN_TOOL};
 use serde_json::{Value, json};
@@ -48,9 +52,8 @@ fn is_project_tool(name: &str) -> bool {
 /// The `update_plan` tool.
 #[must_use]
 pub fn tool() -> Arc<dyn Tool> {
-    FnTool::new(
-        UPDATE_PLAN_TOOL,
-        format!(
+    Arc::new(UpdatePlan {
+        description: format!(
             "Keep the plan of this task: give the whole plan each time, as a list of short \
              steps, each todo, doing or done, with at most one doing. Write one when a task \
              takes more than a few steps, and update it when a step ends or the plan \
@@ -59,6 +62,41 @@ pub fn tool() -> Arc<dyn Tool> {
              update. The plan shows at the end of each request. At most {MAX_PLAN_BYTES} \
              bytes."
         ),
+    })
+}
+
+/// The `update_plan` tool. It changes nothing: the plan lives in the
+/// arguments of the call.
+///
+/// Under `[reversibility] mode = "enforce"`, the engine reads a call with
+/// no undo as a point of no return, a read too. The plan block asks for this
+/// call after each step, so each update would end the undo of the steps
+/// before it (issue #659). So the tool compensates, and its undo has nothing
+/// to put back. The card of the owner lists no such step.
+#[derive(Debug)]
+struct UpdatePlan {
+    description: String,
+}
+
+/// The answer to `input`, or why its plan does not read. A refusal is
+/// `Refused`: any other kind reads as an unknown outcome under `enforce`,
+/// and holds the next call.
+fn accept(input: &Value) -> Result<Value, AgentError> {
+    let plan = Plan::from_input(input)
+        .map_err(|why| AgentError::new(ErrorKind::Refused, why.to_string()))?;
+    Ok(json!({"ok": true, "steps": plan.steps().len()}))
+}
+
+impl Tool for UpdatePlan {
+    fn name(&self) -> &'static str {
+        UPDATE_PLAN_TOOL
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -75,16 +113,59 @@ pub fn tool() -> Arc<dyn Tool> {
                 },
             },
             "required": ["steps"],
-        }),
-        |input| async move {
-            let plan = Plan::from_input(&input)
-                .map_err(|why| AgentError::new(ErrorKind::Tool, why.to_string()))?;
-            Ok(json!({"ok": true, "steps": plan.steps().len()}))
-        },
-    )
-    .effect(ToolEffect::ReadOnly)
-    .idempotent()
-    .shared()
+        })
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Clean
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(accept(&input)))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let done = accept(&input).map(|answer| {
+            let Ok(target) = TargetRef::new(UPDATE_PLAN_TOOL) else {
+                return Executed::new(answer);
+            };
+            let mut token =
+                UndoToken::new(call_key(ctx), target, Inverse::Discard).with_idempotent_inverse();
+            if let Some(until) = ctx.undo_deadline {
+                token = token.with_valid_until(until);
+            }
+            Executed::new(answer).with_undo(token)
+        });
+        Box::pin(std::future::ready(done))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+    }
 }
 
 /// What the wrapper knows of the op so far.

@@ -2632,8 +2632,12 @@ pub struct ApprovalEntry {
     /// (ADR `the-owner-undoes-a-step`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undo: Vec<UndoStep>,
-    /// Whether an approval ends the undo of those steps, because nobody
-    /// can take the call back.
+    /// The step whose undo the owner asked for, while it did not run yet
+    /// (issue #659). The undo also takes back each later step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_asked: Option<UndoStep>,
+    /// Whether an approval ends the undo of those steps and the one that
+    /// the owner asked for, because nobody can take the call back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approval_ends_undo: bool,
     /// The answers about an earlier call of the tool whose outcome nobody

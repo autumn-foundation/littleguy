@@ -160,7 +160,7 @@ fn answer_key(exec: &str, signal: &str) -> String {
 }
 
 /// What an undo reaches while the run `exec` waits on `signal`, less each
-/// step whose undo is on its way.
+/// step whose undo is on its way. It names the oldest such step.
 fn reach(
     stores: &SqliteStores,
     events: &[WorkflowEvent],
@@ -181,7 +181,13 @@ fn reach(
     if asked.is_empty() {
         return Ok(all);
     }
-    Ok(undo_steps::reach_of(events, signal, &asked, now_ms))
+    let mut left = undo_steps::reach_of(events, signal, &asked, now_ms);
+    // The steps are newest first.
+    left.asked = all
+        .steps
+        .into_iter()
+        .rfind(|step| asked.contains(&step.place));
+    Ok(left)
 }
 
 /// The unknown outcome that holds `record`, unless its answer is on its
@@ -219,7 +225,9 @@ pub(super) fn extras(
         });
     match found {
         Ok((reach, unsure)) => Extras {
-            approval_ends_undo: reach.approval_ends && !reach.steps.is_empty(),
+            approval_ends_undo: reach.approval_ends
+                && (reach.asked.is_some() || !reach.steps.is_empty()),
+            undo_asked: reach.asked.as_ref().map(entry),
             undo: reach.steps.iter().map(entry).collect(),
             happened: match unsure {
                 None => Vec::new(),

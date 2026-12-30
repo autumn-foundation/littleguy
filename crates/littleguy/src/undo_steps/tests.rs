@@ -255,3 +255,18 @@ fn two_calls_of_one_turn_with_one_id_are_two_steps() {
     events.extend(undone(0, "n1", "restored"));
     assert_eq!(places(&events, &[], 0), ["6:0"]);
 }
+
+/// An update of the plan changes nothing, so the card offers no undo of it,
+/// and it keeps the steps before it (issue #659).
+#[test]
+fn a_plan_update_is_no_step() {
+    let events = [
+        turn("r", &[("n1", "note", true)]),
+        ran("r", 0, "n1", true),
+        turn("r", &[("u1", UPDATE_PLAN_TOOL, true)]),
+        ran("r", 1, "u1", true),
+        turn("r", &[("p1", "pause", true)]),
+    ]
+    .concat();
+    assert_eq!(places(&events, &[], 0), ["5:0"]);
+}

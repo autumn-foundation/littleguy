@@ -71,6 +71,7 @@ pub mod scope_rebuild;
 pub mod shadow_load;
 pub mod shelf;
 pub mod script_name;
+pub mod secret_scan;
 pub mod project_sprite;
 pub mod prompt_gate;
 pub mod provider_path;

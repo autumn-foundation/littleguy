@@ -49,6 +49,7 @@ cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side th
 cargo xtask profile daemon --answer 1000           # and answers that stream
 cargo xtask profile daemon --messages 300 --restart # only the next start
 cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
+cargo xtask profile daemon --pushes 3              # an agent that edits and pushes a project
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -96,6 +97,13 @@ feature. The memory ships every 30 seconds, also when nothing changed, so
 add `--idle`. The summary prints the cost of one ship of the memory: the
 backup, then the hash and the upload. The first ship comes at a random time
 in the first 30 seconds, so compare the cost of one ship, not the total.
+
+With `--pushes N` the agent works on a project: it syncs a checkout, then
+edits eight files of about 200 KB in all and pushes its branch, N times. The
+project is the source of `littleguy-core` behind a git proxy on a loopback
+port, and a model server calls the tools. The build adds the `projects`
+feature. The summary prints the cost of one push and of its scan for the
+house keys. git runs outside valgrind.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -338,3 +346,18 @@ host runs with SHA-NI. While messages come, the ship of the runtime log is
 the largest cost: 75% of the instructions of a run of 45 messages. The gzip
 of its segments takes 44%, and their SHA-256 takes 29%. Both are in
 autumn-web.
+
+### A push of a project branch
+
+The run of 2026-12-30 read an agent that writes code, which no pass before had
+measured. Each push reads every byte of the changed files and looks for the
+house keys. The scan compared each window of the bytes with each key. It now
+looks for all the keys in one walk, and skips the bytes where no key can end
+(ADR `a-key-scan-skips`). The numbers are the mean of `--pushes 3`: eight files
+of 200 KB in all, and four keys.
+
+| Path | Before | After |
+|---|---|---|
+| The key scan of one push | 41,344,698 | 795,503 (-98%) |
+| One push | 47,905,621 | 7,443,427 (-84%) |
+| The messages, per push | 111,878,085 | 71,254,542 (-36%) |

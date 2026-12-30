@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use autumn_harvest_agent::reversibility::{
     CompensationStatus, Inverse, Reversibility, TargetRef, UndoToken, lint_tool,
 };
-use autumn_harvest_agent::{AuthorizationRequest, ErrorKind, RunId};
+use autumn_harvest_agent::{AuthorizationRequest, RunId};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
@@ -307,12 +307,84 @@ async fn a_bad_mail_is_refused_before_any_call() {
     )
     .await
     .unwrap_err();
-    assert_eq!(header.kind(), ErrorKind::Tool);
+    assert_eq!(header.kind(), ErrorKind::Refused);
     let missing = run(&fake, "mail_send", json!({"to": "ana@x.org"}))
         .await
         .unwrap_err();
     assert!(missing.to_string().contains("`subject`"));
     assert_eq!(fake.seen(), [] as [super::ApiRequest; 0]);
+}
+
+/// A write that broke a rule, or that Google refused, changed nothing. Any
+/// other kind than `Refused` reads as an unknown outcome, and holds the
+/// next call of the tool (issue #656).
+#[tokio::test]
+async fn a_write_that_changed_nothing_is_a_refusal() {
+    let fake = Arc::new(FakeGoogle::default());
+    let event = json!({"summary": "Lunch", "start": "noon", "end": "later"});
+    let mail = json!({"to": "a@x.org", "subject": "s", "body": "b"});
+    let with = |base: &Value, key: &str, value: Value| {
+        let mut input = base.clone();
+        input[key] = value;
+        input
+    };
+    for (name, input) in [
+        ("mail_draft", json!({"to": "a@x.org", "subject": "s"})),
+        (
+            "mail_draft",
+            with(&mail, "to", json!("a@x.org\r\nBcc: b@x")),
+        ),
+        ("mail_draft", with(&mail, "reply_to", json!("../m"))),
+        // The fake knows no mail `gone`, so the read before the write fails.
+        ("mail_draft", with(&mail, "reply_to", json!("gone"))),
+        ("mail_send", json!({"to": "a@x.org"})),
+        ("calendar_create", json!({"summary": "Lunch"})),
+        (
+            "calendar_create",
+            with(&event, "attendees", json!(["a@x.org"])),
+        ),
+        ("calendar_invite", event.clone()),
+        ("calendar_invite", with(&event, "attendees", json!([7]))),
+    ] {
+        let error = tool(&fake, name)
+            .execute_effect(input.clone(), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{name} {input}: {error}");
+    }
+    assert!(fake.seen().iter().all(|sent| sent.method == "GET"));
+
+    let events = "/calendar/v3/calendars/primary/events";
+    for (status, kind) in [
+        (400, ErrorKind::Refused),
+        (403, ErrorKind::Refused),
+        (408, ErrorKind::Tool),
+        (500, ErrorKind::Tool),
+        (503, ErrorKind::Tool),
+    ] {
+        fake.reply("POST", events, status, json!({}));
+        let error = tool(&fake, "calendar_create")
+            .execute_effect(event.clone(), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind, "{status}: {error}");
+    }
+}
+
+/// A server error on the read before a write changed nothing either, and
+/// a missing account still asks for one.
+#[tokio::test]
+async fn a_failed_read_before_a_draft_is_a_refusal() {
+    let fake = Arc::new(FakeGoogle::default());
+    let mut input = draft_input();
+    input["reply_to"] = json!("m9");
+    fake.reply("GET", "/gmail/v1/users/me/messages/m9", 500, json!({}));
+    let draft = tool(&fake, "mail_draft");
+    let error = draft.execute_effect(input.clone(), &ctx()).await;
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::Refused);
+    *fake.disconnected.lock().unwrap() = true;
+    let error = draft.execute_effect(input, &ctx()).await;
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::AuthorizationRequired);
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::reversibility::conformance::{SCENARIOS, check};
 use autumn_harvest_agent::reversibility::{CompensationStatus, Fence, UndoToken, lint_tool};
-use autumn_harvest_agent::{RunId, Tool, ToolContext};
+use autumn_harvest_agent::{ErrorKind, RunId, Tool, ToolContext};
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
@@ -159,7 +159,7 @@ async fn a_write_after_another_write_since_the_capture_is_refused() {
     let ctx = captured(&tool, &input, "c1").await;
     stores.write_note("todo", "outside", 2).unwrap();
     let error = tool.execute_effect(input, &ctx).await.unwrap_err();
-    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
+    assert_eq!(error.kind(), ErrorKind::Refused);
     assert!(error.message().contains("Read it again"), "{error}");
     assert_eq!(text_of(&stores, "todo").as_deref(), Some("outside"));
 }
@@ -177,15 +177,60 @@ async fn a_call_with_no_precondition_writes_with_no_token() {
     assert_eq!(text_of(&stores, "todo").as_deref(), Some("x"));
 }
 
-/// A name too long for a target keeps no fence, so it runs unguarded.
+/// A name too long for a target keeps its fence and its undo. The token
+/// names it by a digest.
 #[tokio::test]
-async fn a_name_too_long_for_a_target_is_not_captured() {
-    let tool = NoteTool::new(stores(), None);
-    let ctx = ToolContext::new(RunId::new("run-1"), String::from("c1"));
+async fn a_name_too_long_for_a_target_is_undone_too() {
+    let stores = stores();
+    let tool = NoteTool::new(Arc::clone(&stores), None);
     let long = "n".repeat(600);
-    let classified = tool.classify(write(&long, "x"), &ctx).await.unwrap();
-    assert_eq!(classified.fence(), Fence::None);
-    assert_eq!(classified.precondition(), None);
+    stores.write_note(&long, "one", 1).unwrap();
+    let (ctx, token) = forward(&tool, write(&long, "two"), "c1").await;
+    assert!(token.target().is_valid());
+    assert_eq!(text_of(&stores, &long).as_deref(), Some("two"));
+    let status = tool.compensate(&token, &ctx).await.unwrap();
+    assert_eq!(status, CompensationStatus::Restored);
+    assert_eq!(text_of(&stores, &long).as_deref(), Some("one"));
+}
+
+/// Two long names that differ only at the end have two targets, and so do
+/// a long name and a note named after its target.
+#[test]
+fn each_name_has_its_own_target() {
+    let long = "n".repeat(600);
+    let digest = super::target_of(&long);
+    assert_ne!(digest, super::target_of(&format!("{long}m")));
+    assert_ne!(digest, super::target_of(digest.as_str()));
+    assert_eq!(super::target_of(&"n".repeat(507)).as_str().len(), 512);
+    assert!(super::target_of(&"n".repeat(508)).as_str().len() < 512);
+}
+
+/// A call that breaks a rule is captured as each other call, and its
+/// refusal says that it changed nothing (issue #656). Any other kind reads
+/// as an unknown outcome, and holds the next `note` call.
+#[tokio::test]
+async fn a_bad_call_is_captured_and_refused() {
+    let stores = stores();
+    let tool = NoteTool::new(Arc::clone(&stores), None);
+    for (input, reason) in [
+        (json!({"action": "write", "text": "x"}), "`name` is missing"),
+        (json!({"action": "write", "name": 7, "text": "x"}), "`name`"),
+        (write("  ", "x"), "is not empty"),
+        (write("two\nlines", "x"), "is one line"),
+        (write("\u{202e}txt.live", "x"), "is one line"),
+        (json!({"action": "write", "name": "a"}), "`text` is missing"),
+        (json!({"action": "burn", "name": "a"}), "no action `burn`"),
+        (json!({"name": "a"}), "`action` is missing"),
+        (json!({"action": "delete"}), "`name` is missing"),
+    ] {
+        let plain = ToolContext::new(RunId::new("run-1"), String::from("c1"));
+        for ctx in [captured(&tool, &input, "c1").await, plain] {
+            let error = tool.execute_effect(input.clone(), &ctx).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Refused, "{input}: {error}");
+            assert!(error.message().contains(reason), "{input}: {error}");
+        }
+    }
+    assert_eq!(stores.notes().unwrap(), []);
 }
 
 /// The engine-level acceptance of issue #476. A run under `Enforce`

@@ -46,6 +46,11 @@ because the engine reads the class of a tool, not of a call.
   account, or a 401, gives `NeedsAuthorization`. The engine then parks an
   attended undo on `undo_authorization_name` and sends one notice. Any
   other failed answer is an error, and the undo stops.
+- **A refusal.** A call that breaks a rule, a failed read of the mail that
+  a draft answers, and a 4xx of Google changed nothing. So each ends as
+  `Refused` (issue #656). A 408, a 5xx or a lost answer can follow a call
+  that ran, so it stays an unknown outcome. `mail_send` and
+  `calendar_invite` follow the same rule.
 - **No fence and no capture.** Neither API offers an atomic version
   check on a delete that this tool can prove. A change of the owner
   between the read and the delete is lost. So the class stays `Residue`,

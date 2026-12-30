@@ -22,6 +22,12 @@
 //! - The case of the fence runs the tool over a fresh store, whose writes
 //!   another writer can cut into. `conformance::check` runs it in a test.
 //!
+//! Each call is captured, also one that breaks a rule. A capture that reads
+//! as irreversible demotes `note` when the call runs, because the tool
+//! declares `Clean`. The refusal of a call is `ErrorKind::Refused`, because
+//! it changed nothing. Any other kind reads as an unknown outcome, and
+//! holds the next `note` call (issue #656).
+//!
 //! A call with no `IfMatch` precondition runs as before: an op that does
 //! not opt in to reversibility writes the note with no guard, and gets no
 //! token. Nothing changes for the owner until `Enforce`, because a shadow
@@ -48,6 +54,10 @@ use super::{NoteMirror, mirror_quietly, text};
 /// The prefix of the target of a note.
 const TARGET: &str = "note:";
 
+/// The prefix of the target of a note whose name does not fit in a target.
+/// No target of a name starts with it, so the two never collide.
+const DIGEST_TARGET: &str = "note-sha256:";
+
 /// What the model reads about `note`.
 const DESCRIPTION: &str = "Write or delete one of your notes. action=write saves `text` under \
     `name`: what you learned and will need again. It replaces a note of the same name. \
@@ -59,6 +69,16 @@ const DESCRIPTION: &str = "Write or delete one of your notes. action=write saves
 /// A refusal of a call that changed nothing.
 fn refused(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Refused, message)
+}
+
+/// `error` of a write, as a refusal when the call broke a rule. The readers
+/// of the input and the store give `Tool` only before the write.
+fn as_refusal(error: AgentError) -> AgentError {
+    if error.kind() == ErrorKind::Tool {
+        refused(error.message())
+    } else {
+        error
+    }
 }
 
 /// The `note` tool: it writes and deletes notes, and takes back its own
@@ -141,9 +161,9 @@ impl NoteTool {
         ctx: &ToolContext,
     ) -> Result<Executed, AgentError> {
         let stores = self.stores()?;
-        let name = text(input, "name").map_err(|e| refused(e.message()))?;
-        let body = match text(input, "action").map_err(|e| refused(e.message()))? {
-            "write" => Some(text(input, "text").map_err(|e| refused(e.message()))?),
+        let name = text(input, "name")?;
+        let body = match text(input, "action")? {
+            "write" => Some(text(input, "text")?),
             "delete" => None,
             other => {
                 return Err(refused(format!(
@@ -151,7 +171,7 @@ impl NoteTool {
                 )));
             }
         };
-        let target = target_of(name).ok_or_else(|| refused("the note name is too long"))?;
+        let target = target_of(name);
         let now = HarvestTime::now();
         let until = ctx.undo_deadline.unwrap_or_else(|| window_end(now));
         let key = ctx.effect_key();
@@ -187,7 +207,10 @@ impl NoteTool {
             || json!({"note": name.trim(), "deleted": existed}),
             |body| json!({"note": name.trim(), "new": !existed, "chars": body.chars().count()}),
         );
-        let data = json!({"before": expect});
+        let mut data = json!({"before": expect});
+        if !target.as_str().starts_with(TARGET) {
+            data["name"] = json!(name.trim());
+        }
         let token = UndoToken::new(key, target, Inverse::Native { data })
             .with_post_version(version.to_string())
             .with_valid_until(until)
@@ -204,7 +227,7 @@ impl NoteTool {
     async fn undo(&self, token: &UndoToken) -> Result<CompensationStatus, AgentError> {
         let stores = self.stores()?;
         let (Some(name), Some(before), Some(post)) = (
-            token.target().as_str().strip_prefix(TARGET),
+            name_of(token),
             before_of(token.inverse()),
             token
                 .post_version()
@@ -267,10 +290,30 @@ impl NoteTool {
     }
 }
 
-/// The target of the note `name`, or `None` when the name is too long for
-/// a target.
-fn target_of(name: &str) -> Option<TargetRef> {
-    TargetRef::new(format!("{TARGET}{}", name.trim())).ok()
+/// The target of the note `name`. A name too long for a target goes by its
+/// digest.
+fn target_of(name: &str) -> TargetRef {
+    let name = name.trim();
+    TargetRef::new(format!("{TARGET}{name}"))
+        .or_else(|_| {
+            let digest = littleguy_core::note_name::digest(name);
+            TargetRef::new(format!("{DIGEST_TARGET}{digest}"))
+        })
+        .unwrap_or_default()
+}
+
+/// The name of the note that `token` names. The inverse holds a name that
+/// did not fit in the target.
+fn name_of(token: &UndoToken) -> Option<&str> {
+    if let Some(name) = token.target().as_str().strip_prefix(TARGET) {
+        return Some(name);
+    }
+    let Inverse::Native { data } = token.inverse() else {
+        return None;
+    };
+    data["name"]
+        .as_str()
+        .filter(|name| target_of(name) == *token.target())
 }
 
 /// The version before the write, from the inverse of its token.
@@ -321,7 +364,7 @@ impl Tool for NoteTool {
         input: Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(async move { self.change(&input).await })
+        Box::pin(async move { self.change(&input).await.map_err(as_refusal) })
     }
 
     fn effect(&self) -> ToolEffect {
@@ -354,20 +397,11 @@ impl Tool for NoteTool {
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Classified, AgentError>> {
         Box::pin(async move {
-            // A call that the guarded write cannot take keeps no fence,
-            // so it reads as irreversible and runs with no guard.
-            let unguarded = Classified::new(Reversibility::Irreversible, TargetRef::default());
-            let Some(name) = input["name"]
-                .as_str()
-                .filter(|name| !name.trim().is_empty())
-            else {
-                return Ok(unguarded);
-            };
-            let Some(target) = target_of(name) else {
-                return Ok(unguarded);
-            };
+            // A call with no name reads as the empty name here. The guarded
+            // write then refuses it and says why.
+            let name = input["name"].as_str().unwrap_or_default();
             let version = self.stores()?.note_version(name)?;
-            Ok(Classified::new(Reversibility::Clean, target)
+            Ok(Classified::new(Reversibility::Clean, target_of(name))
                 .with_precondition(Precondition::IfMatch {
                     version: version.to_string(),
                 })
@@ -385,6 +419,7 @@ impl Tool for NoteTool {
                 Some(expect) => self.guarded(&input, expect, ctx).await,
                 None => self.change(&input).await.map(Executed::new),
             }
+            .map_err(as_refusal)
         })
     }
 

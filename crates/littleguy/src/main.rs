@@ -1247,7 +1247,7 @@ impl From<littleguy_core::ModelReasoning> for ReasoningChoice {
     }
 }
 
-#[cfg(any(feature = "claude", feature = "openai"))]
+#[cfg(any(feature = "claude", feature = "openai", feature = "chatgpt-plan"))]
 impl From<ReasoningChoice> for littleguy_models::Reasoning {
     fn from(choice: ReasoningChoice) -> Self {
         match choice {
@@ -2818,8 +2818,9 @@ async fn shared_extras(
 /// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
 /// read from the base URL first with the key that `key` gives, kept beside
 /// `db`, the table of lg, or the default window.
+// With `subthreads`, the call from `thread_models` keeps this lint quiet.
 #[cfg_attr(
-    not(feature = "openai"),
+    not(any(feature = "openai", feature = "subthreads")),
     expect(
         clippy::unused_async,
         reason = "the build with openai reads the model list of OpenRouter"

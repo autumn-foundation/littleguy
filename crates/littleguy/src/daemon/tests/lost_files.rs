@@ -290,3 +290,31 @@ async fn the_first_write_of_lg_db_spares_the_files_of_another_database() {
         Ok(vec![String::from("b.md")])
     );
 }
+
+/// A folder that does not read can hold the files. So a failed look clears
+/// nothing, and a later start finds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_look_for_the_files_clears_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("one.db");
+    save(&mut open(&db), "w-1", "a.md").await;
+    let scope = snapshot(&db)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    share(&db);
+    // Its name sorts before `workspace`. A file in place of the scope folder
+    // fails the listing.
+    let broken = dir.path().join("a.db.workspace");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join(&scope), "in the way").unwrap();
+    drop(started(&db).await);
+
+    std::fs::remove_dir_all(&broken).unwrap();
+    assert_eq!(
+        paths(&mut started(&db).await).await,
+        Ok(vec![String::from("a.md")])
+    );
+}

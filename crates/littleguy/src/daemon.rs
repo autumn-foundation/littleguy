@@ -3498,9 +3498,10 @@ impl Daemon {
                 colleague.reset(transcript);
                 let head = state.as_ref().and_then(|state| state.workspace.as_ref());
                 let generation = state.as_ref().map_or(0, |state| state.workspace_generation);
-                self.settle_workspace(crate::workspace_blobs::Known { head, generation })
+                let looked = self
+                    .settle_workspace(crate::workspace_blobs::Known { head, generation })
                     .await;
-                if let Some(head) = head {
+                if let Some(head) = head.filter(|_| looked) {
                     self.mend_workspace(head).await;
                 }
             }

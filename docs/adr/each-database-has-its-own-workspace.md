@@ -36,6 +36,9 @@ good.
   that the run of this database recorded. An op that a stop cut resumes with
   it. The head comes last, so a stop during the copy leaves no half copy
   that looks complete: the next start does it again.
+- **A failed look clears nothing.** A folder that does not read can hold the
+  files. So the start then skips the check of a lost workspace, and the next
+  start looks again.
 - **A newer snapshot counts only when it is ours.** The check of a lost
   workspace asks the run whether it recorded the digest. A snapshot of
   another database no longer hides a loss, so the file tools work again.

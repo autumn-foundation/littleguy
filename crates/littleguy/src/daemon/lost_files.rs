@@ -115,12 +115,15 @@ impl Daemon {
     /// Puts the files of this database in the folder of its own, before the
     /// first drive. `known` is what the state says about them.
     ///
-    /// A failure only logs, as in [`Self::mend_workspace`]. The future holds
+    /// Returns whether the look ended. A failure only logs, as in
+    /// [`Self::mend_workspace`], but it proves no loss: the files can still
+    /// be in the folder that did not read. So the caller then clears
+    /// nothing, and the next start looks again. The future holds
     /// no borrow of the daemon, which no other thread may share.
     pub(super) fn settle_workspace<'a>(
         &self,
         known: Known<'a>,
-    ) -> impl Future<Output = ()> + Send + use<'a> {
+    ) -> impl Future<Output = bool> + Send + use<'a> {
         // A side thread is alone in its folder.
         #[cfg(feature = "subthreads")]
         let alone = self.kit.seat.is_some();
@@ -132,14 +135,16 @@ impl Daemon {
         let ours = self.recorded();
         async move {
             if alone {
-                return;
+                return true;
             }
-            if let Err(error) = bring_workspace(&db, &scope, codecs, known, &ours).await {
+            let looked = bring_workspace(&db, &scope, codecs, known, &ours).await;
+            if let Err(error) = &looked {
                 tracing::error!(
                     error = %format!("{error:#}"),
                     "the look for the workspace files of this database failed"
                 );
             }
+            looked.is_ok()
         }
     }
 

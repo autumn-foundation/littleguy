@@ -15,13 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "research")]
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
-#[cfg(feature = "research")]
-use autumn_harvest_agent::ErrorKind;
 use autumn_harvest_agent::{
-    AgentError, BoxFuture, DirWorkspaceBlobs, Workspace, WorkspaceBlobs, WorkspaceMount,
+    AgentError, BoxFuture, DirWorkspaceBlobs, ErrorKind, Workspace, WorkspaceBlobs, WorkspaceMount,
     WorkspaceRef, WorkspaceStore,
 };
 
@@ -49,6 +48,72 @@ pub fn store(root: PathBuf, codecs: PayloadCodecs) -> WorkspaceStore {
 pub fn followed(root: PathBuf, codecs: PayloadCodecs, newest: Arc<Newest>) -> WorkspaceStore {
     let inner = blobs(root, &codecs, true);
     WorkspaceStore::new(Arc::new(Followed { inner, newest }), codecs)
+}
+
+/// Whether the harness may save a snapshot now.
+///
+/// The engine deletes the older snapshots of a scope only after a save. So
+/// a held save also keeps each older snapshot.
+#[derive(Debug, Default)]
+pub struct Hold(AtomicBool);
+
+impl Hold {
+    /// Stops each save, or lets it run.
+    pub fn set(&self, held: bool) {
+        self.0.store(held, Ordering::Release);
+    }
+}
+
+/// What a file tool says while a [`Hold`] stops each save.
+const HELD: &str = "the workspace takes no write now: it holds files of another database that lg \
+     could not copy aside. The log of lg says why. Fix that and start lg again";
+
+/// `store` with `codecs`, where `hold` can stop each save.
+#[must_use]
+pub fn holdable(store: &WorkspaceStore, codecs: PayloadCodecs, hold: Arc<Hold>) -> WorkspaceStore {
+    let inner = Arc::clone(store.blobs());
+    WorkspaceStore::new(Arc::new(Holdable { inner, hold }), codecs)
+}
+
+/// A blob store whose saves a [`Hold`] can stop.
+#[derive(Debug)]
+struct Holdable {
+    inner: Arc<dyn WorkspaceBlobs>,
+    hold: Arc<Hold>,
+}
+
+impl WorkspaceBlobs for Holdable {
+    fn put<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        if self.hold.0.load(Ordering::Acquire) {
+            return Box::pin(async { Err(AgentError::new(ErrorKind::Tool, HELD)) });
+        }
+        self.inner.put(scope, digest, bytes)
+    }
+
+    fn get<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+        self.inner.get(scope, digest)
+    }
+
+    fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        self.inner.delete(scope, digest)
+    }
 }
 
 /// The store of the pages of the owner under `root`. It reads a plain

@@ -77,13 +77,11 @@ async fn keep_aside(
     Ok(())
 }
 
-/// Brings the files of the database `db` to the folder of its own, and
-/// spares the files of another database that are in it. `ours` says which
-/// digests the run of the assistant recorded.
+/// Brings the files of the database `db` to the folder of its own. `ours`
+/// says which digests the run of the assistant recorded.
 async fn bring_workspace(
     db: &Path,
     scope: &str,
-    codecs: PayloadCodecs,
     known: Known<'_>,
     ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
 ) -> Result<()> {
@@ -99,12 +97,20 @@ async fn bring_workspace(
             "the workspace files of this database are now in the folder of its own"
         );
     }
-    // The first write deletes each older snapshot. With no head, one that
-    // the run did not record can be the only copy of the files of another
-    // database.
-    if known.head.is_none()
-        && let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, ours).await?
-    {
+    Ok(())
+}
+
+/// Copies the files of another database in the folder of `db` aside. The
+/// first write of an assistant with no head deletes each older snapshot. One
+/// that its run did not record can be the only copy of those files.
+async fn spare_others(
+    db: &Path,
+    scope: &str,
+    codecs: PayloadCodecs,
+    ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
+) -> Result<()> {
+    let folder = crate::tools::workspace_for(db);
+    if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, ours).await? {
         let store = crate::workspace_blobs::reader(folder.clone(), codecs);
         keep_aside(&store, scope, &folder, newest).await?;
     }
@@ -115,11 +121,16 @@ impl Daemon {
     /// Puts the files of this database in the folder of its own, before the
     /// first drive. `known` is what the state says about them.
     ///
-    /// Returns whether the look ended. A failure only logs, as in
+    /// Returns whether the look ended. A failed look only logs, as in
     /// [`Self::mend_workspace`], but it proves no loss: the files can still
     /// be in the folder that did not read. So the caller then clears
-    /// nothing, and the next start looks again. The future holds
-    /// no borrow of the daemon, which no other thread may share.
+    /// nothing, and the next start looks again.
+    ///
+    /// While the files of another database have no copy, each write of a
+    /// workspace file fails, because it would delete them. The rest works.
+    ///
+    /// The future holds no borrow of the daemon, which no other thread may
+    /// share.
     pub(super) fn settle_workspace<'a>(
         &self,
         known: Known<'a>,
@@ -133,11 +144,23 @@ impl Daemon {
         let scope = WorkspaceMount::agent_scope(self.assistant().as_str());
         let codecs = self.kit.keys.workspace_codecs();
         let ours = self.recorded();
+        let hold = std::sync::Arc::clone(&self.kit.workspace_hold);
         async move {
             if alone {
                 return true;
             }
-            let looked = bring_workspace(&db, &scope, codecs, known, &ours).await;
+            if known.head.is_none() {
+                let spared = spare_others(&db, &scope, codecs, &ours).await;
+                hold.set(spared.is_err());
+                if let Err(error) = spared {
+                    tracing::error!(
+                        error = %format!("{error:#}"),
+                        "the workspace files of another database have no copy, so the \
+                         workspace takes no write"
+                    );
+                }
+            }
+            let looked = bring_workspace(&db, &scope, known, &ours).await;
             if let Err(error) = &looked {
                 tracing::error!(
                     error = %format!("{error:#}"),

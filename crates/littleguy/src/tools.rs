@@ -396,6 +396,7 @@ pub struct Tools {
     workspace: Option<PathBuf>,
     /// The codecs of the workspace snapshots.
     codecs: PayloadCodecs,
+    hold: Arc<crate::workspace_blobs::Hold>,
     /// Follows the workspace for the source runs of `sweep` (ADR 0044).
     #[cfg(feature = "research")]
     newest: Option<Arc<crate::workspace_blobs::Newest>>,
@@ -434,6 +435,7 @@ impl Tools {
             list: tools,
             workspace: config.files.then(|| workspace_for(db)),
             codecs: PayloadCodecs::default(),
+            hold: Arc::default(),
             #[cfg(feature = "research")]
             newest: None,
             #[cfg(feature = "catalog")]
@@ -446,6 +448,13 @@ impl Tools {
     #[must_use]
     pub fn workspace_codecs(mut self, codecs: PayloadCodecs) -> Self {
         self.codecs = codecs;
+        self
+    }
+
+    /// Lets `hold` stop each write of a workspace file.
+    #[must_use]
+    pub fn workspace_hold(mut self, hold: Arc<crate::workspace_blobs::Hold>) -> Self {
+        self.hold = hold;
         self
     }
 
@@ -607,7 +616,10 @@ impl Tools {
         harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile) {
-        let store = self.workspace.clone().map(|root| self.store(root));
+        let store = self.workspace.clone().map(|root| {
+            let hold = Arc::clone(&self.hold);
+            crate::workspace_blobs::holdable(&self.store(root), self.codecs.clone(), hold)
+        });
         let harness = harness.tools(self.list);
         match store {
             Some(store) => (harness.workspace(store), profile.workspace()),

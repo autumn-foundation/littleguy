@@ -1960,6 +1960,7 @@ impl Daemon {
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             armed_kind: Arc::default(),
+            workspace_hold: Arc::default(),
             #[cfg(all(feature = "followups", feature = "subthreads"))]
             wake_links: seat
                 .as_ref()

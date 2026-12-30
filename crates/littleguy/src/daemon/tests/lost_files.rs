@@ -318,3 +318,60 @@ async fn a_failed_look_for_the_files_clears_nothing() {
         Ok(vec![String::from("a.md")])
     );
 }
+
+/// A look that fails still spares the files of another database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_look_spares_the_files_of_another_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let [home, other] = ["lg.db", "two.db"].map(|name| dir.path().join(name));
+    save(&mut open(&other), "w-1", "b.md").await;
+    let scope = snapshot(&other)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    share(&other);
+    let broken = dir.path().join("a.db.workspace");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join(&scope), "in the way").unwrap();
+
+    save(&mut started(&home).await, "w-2", "c.md").await;
+    std::fs::remove_dir_all(&broken).unwrap();
+    assert_eq!(
+        paths(&mut started(&other).await).await,
+        Ok(vec![String::from("b.md")])
+    );
+}
+
+/// With no copy of the files of another database, a write would delete
+/// them. So it fails, and the rest of the assistant works.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_write_runs_before_the_files_of_another_database_have_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let [home, other] = ["lg.db", "two.db"].map(|name| dir.path().join(name));
+    save(&mut open(&other), "w-1", "b.md").await;
+    share(&other);
+    let kept = snapshot(&home);
+    let name = kept.file_name().unwrap().to_str().unwrap();
+    let generation = u64::from_str_radix(&name[..16], 16).unwrap();
+    let shared = crate::tools::workspace_for(&home);
+    let in_the_way = crate::tools::workspace_aside(&shared, generation);
+    std::fs::write(&in_the_way, "in the way").unwrap();
+
+    let mut daemon = started(&home).await;
+    daemon
+        .handle_request(UID, request("w-2", "save c.md tea"))
+        .await;
+    assert_eq!(snapshot(&home), kept, "the write saved and deleted nothing");
+    let said = daemon.handle_request(UID, request("w-3", "hello")).await;
+    assert!(matches!(said, Response::Reply { .. }));
+    drop(daemon);
+
+    std::fs::remove_file(&in_the_way).unwrap();
+    save(&mut started(&home).await, "w-4", "c.md").await;
+    assert_eq!(
+        paths(&mut started(&other).await).await,
+        Ok(vec![String::from("b.md")])
+    );
+}

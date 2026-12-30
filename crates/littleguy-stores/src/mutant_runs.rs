@@ -326,6 +326,25 @@ impl SqliteStores {
         })
     }
 
+    /// The newest run of the branch of `run` that opened a PR, up to `run`
+    /// itself. A push after the PR queues a new run, so the run that
+    /// opened the PR can be an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn mutant_run_with_pr(&self, run: &MutantRun) -> Result<Option<MutantRun>, AgentError> {
+        self.read(|conn| {
+            Ok(runs_where(
+                conn,
+                "WHERE project = ?1 AND branch = ?2 AND id <= ?3 AND pr_url IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![run.project, run.branch, run.id],
+            )?
+            .pop())
+        })
+    }
+
     /// The oldest run that waits.
     ///
     /// # Errors

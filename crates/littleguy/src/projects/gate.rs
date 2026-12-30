@@ -36,9 +36,6 @@ use super::git::{Git, TempIndex};
 use super::issues::{get_json, write_json};
 use autumn_harvest_agent::AgentError;
 
-/// The newest runs of a project that the gate reads.
-const MAX_RUNS: u32 = 200;
-
 /// What the gate needs: the store of the runs, and the bell of the runner.
 #[derive(Clone)]
 pub struct Gate {
@@ -59,15 +56,10 @@ impl Gate {
     /// the PR queues a new run, so an earlier run can hold the PR. `None`
     /// for a PR that the owner opened: its body says why.
     fn pr_of(&self, run: &MutantRun) -> Result<Option<u64>, AgentError> {
-        let runs = self.stores.mutant_runs(Some(&run.project), MAX_RUNS)?;
-        let opened = runs
-            .iter()
-            .filter(|other| other.branch == run.branch && other.id <= run.id)
-            .find(|other| other.pr_url.is_some());
+        let opened = self.stores.mutant_run_with_pr(run)?;
         Ok(opened
             .filter(|other| other.opened_by == Some(Opener::Agent))
-            .and_then(|other| other.pr_url.as_deref())
-            .and_then(pr_number))
+            .and_then(|other| pr_number(other.pr_url.as_deref()?)))
     }
 }
 
@@ -120,9 +112,9 @@ pub fn counts(run: &MutantRun) -> String {
 const LINE: &str = "Mutant gate: ";
 
 /// The line of the gate while the run measures.
-pub(super) const MEASURING: &str = "Mutant gate: still measuring when this PR opened. The verdict \
-                                    replaces this line while the PR is a draft. The mutant log of \
-                                    the agent also holds it.";
+pub(super) const MEASURING: &str = "Mutant gate: still measuring when this PR opened. The mutant \
+                                    log of the agent holds the verdict when the run ends, and a \
+                                    draft PR also gets it here.";
 
 /// The line of the gate for the PR of `run`, which ended with a verdict.
 fn verdict_line(run: &MutantRun) -> Option<String> {
@@ -455,7 +447,7 @@ impl Projects {
     /// The newest run of each branch of `project`, for `project_status`.
     pub(super) fn gate_status(&self, project: &Project) -> Option<Value> {
         let gate = self.live_gate()?;
-        let runs = match gate.stores.mutant_runs(Some(&project.name), MAX_RUNS) {
+        let runs = match gate.stores.mutant_runs(Some(&project.name), 200) {
             Ok(runs) => runs,
             Err(error) => return Some(json!({"error": error.to_string()})),
         };

@@ -351,24 +351,40 @@ async fn a_cut_op_finds_its_snapshots_in_the_folder_of_its_own() {
     assert_eq!(bring(&own, &others, SCOPE, known, &never).await.unwrap(), 0);
 }
 
-/// A folder that has files of its own takes only its head from another one.
+/// A stop can cut the copy itself. The head comes last, so the next start
+/// sees that the copy is not complete.
 #[tokio::test]
-async fn a_used_folder_takes_no_newer_snapshot_of_another_one() {
+async fn a_copy_that_a_stop_cut_goes_on_at_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     let [own, shared] = ["one.db.workspace", "workspace"].map(|name| dir.path().join(name));
-    let old = saved(&own, 1, "a.md").await;
-    let head = saved(&shared, 2, "b.md").await;
-    saved(&shared, 3, "c.md").await;
+    let head = saved(&shared, 1, "a.md").await;
+    let first = saved(&shared, 2, "b.md").await;
+    let second = saved(&shared, 3, "c.md").await;
     let known = Known {
         head: Some(&head),
-        generation: 2,
+        generation: 1,
     };
     let ours = |all: &BTreeSet<String>| Ok(all.clone());
-    assert_eq!(
-        bring(&own, &[shared], SCOPE, known, &ours).await.unwrap(),
-        1
-    );
-    assert_eq!(keys_in(&own).await, BTreeSet::from([old.key(), head.key()]));
+    let others = [shared.clone()];
+
+    // The bytes of the head do not read, so the copy stops there.
+    let scope = DirWorkspaceBlobs::new(shared.clone());
+    let bytes = scope.get(SCOPE, &head.key()).await.unwrap().unwrap();
+    scope.delete(SCOPE, &head.key()).await.unwrap();
+    let folder = std::fs::read_dir(&shared).unwrap().next().unwrap();
+    let in_the_way = folder.unwrap().path().join(head.key());
+    std::fs::create_dir(&in_the_way).unwrap();
+    assert!(bring(&own, &others, SCOPE, known, &ours).await.is_err());
+    assert!(!keys_in(&own).await.contains(&head.key()));
+
+    // One of the newer ones is gone too, as after an earlier stop.
+    let copy = DirWorkspaceBlobs::new(own.clone());
+    copy.delete(SCOPE, &first.key()).await.unwrap();
+    std::fs::remove_dir(&in_the_way).unwrap();
+    scope.put(SCOPE, &head.key(), bytes).await.unwrap();
+    assert_eq!(bring(&own, &others, SCOPE, known, &ours).await.unwrap(), 2);
+    let all = BTreeSet::from([head.key(), first.key(), second.key()]);
+    assert_eq!(keys_in(&own).await, all);
 }
 
 #[tokio::test]

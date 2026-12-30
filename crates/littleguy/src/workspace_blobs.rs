@@ -188,9 +188,13 @@ pub struct Known<'a> {
 /// Before issue #678, each database in a folder kept its snapshots in one
 /// `workspace/`. A database can also get a new name. The digest names the
 /// bytes of a snapshot, so a snapshot with the digest of the head is the
-/// head, whatever folder it is in. While `own` holds no snapshot, the newer
-/// snapshots that `ours` finds come too: an op that a stop cut resumes with
-/// them. The other folders do not change.
+/// head, whatever folder it is in. The newer snapshots that `ours` finds
+/// come too: an op that a stop cut resumes with them. The other folders do
+/// not change.
+///
+/// The head comes last, so a head in `own` says that the copy is complete.
+/// A copy that a stop cut starts again at the next start. With no head, the
+/// newest snapshot comes first, because an op resumes with that one.
 ///
 /// # Errors
 ///
@@ -204,44 +208,52 @@ pub async fn bring(
 ) -> Result<usize, AgentError> {
     let target = DirWorkspaceBlobs::new(own.to_path_buf());
     let own_keys = target.list(scope).await?;
-    let mut head = known.head.filter(|head| !own_keys.contains(&head.key()));
+    let head = known.head.filter(|head| !own_keys.contains(&head.key()));
     let fresh = snapshots(&own_keys).next().is_none();
-    if head.is_none() && !fresh {
+    if head.is_none() && (known.head.is_some() || !fresh) {
         return Ok(0);
     }
-    let mut copied = 0;
+    let mut from = None;
+    let mut newer = Vec::new();
     // The own folder comes first: it can hold the bytes of the head at
     // another generation.
     let folders = std::iter::once(own).chain(others.iter().map(PathBuf::as_path));
     for folder in folders {
         let source = DirWorkspaceBlobs::new(folder.to_path_buf());
         let keys = source.list(scope).await?;
-        if let Some(wanted) = head
+        if from.is_none()
+            && let Some(wanted) = head
             && let Some(key) = keys
                 .iter()
                 .find(|key| snapshot_key(key).is_some_and(|(_, digest)| digest == wanted.digest))
-            && let Some(bytes) = source.get(scope, key).await?
         {
-            target.put(scope, &wanted.key(), bytes).await?;
-            copied += 1;
-            head = None;
+            from = Some((source.clone(), key.clone(), wanted.key()));
         }
-        if !fresh || folder == own {
+        let found = digests(&keys, known.generation);
+        if found.is_empty() {
             continue;
         }
-        let newer = digests(&keys, known.generation);
-        if newer.is_empty() {
-            continue;
-        }
-        let ours = ours(&newer)?;
+        let ours = ours(&found)?;
         for key in &keys {
-            let wanted = snapshot_key(key).is_some_and(|(generation, digest)| {
-                generation > known.generation && ours.contains(digest)
-            });
-            if wanted && let Some(bytes) = source.get(scope, key).await? {
-                target.put(scope, key, bytes).await?;
-                copied += 1;
+            if let Some((generation, digest)) = snapshot_key(key)
+                && generation > known.generation
+                && ours.contains(digest)
+                && !own_keys.contains(key)
+            {
+                newer.push((generation, source.clone(), key.clone()));
             }
+        }
+    }
+    newer.sort_by_key(|(generation, ..)| std::cmp::Reverse(*generation));
+    let wanted = newer
+        .into_iter()
+        .map(|(_, source, key)| (source, key.clone(), key))
+        .chain(from);
+    let mut copied = 0;
+    for (source, key, to) in wanted {
+        if let Some(bytes) = source.get(scope, &key).await? {
+            target.put(scope, &to, bytes).await?;
+            copied += 1;
         }
     }
     Ok(copied)

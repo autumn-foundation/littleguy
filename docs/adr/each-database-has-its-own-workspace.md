@@ -32,9 +32,10 @@ good.
   it. The digest of a snapshot names its bytes, so a snapshot with the
   digest of the head is the head. The start copies it. The same step finds
   the files after a rename of the database.
-- **A cut op keeps its work.** While the new folder is empty, the start also
-  copies each newer snapshot that the run of this database recorded. An op
-  that a stop cut resumes with it.
+- **A cut op keeps its work.** The start also copies each newer snapshot
+  that the run of this database recorded. An op that a stop cut resumes with
+  it. The head comes last, so a stop during the copy leaves no half copy
+  that looks complete: the next start does it again.
 - **A newer snapshot counts only when it is ours.** The check of a lost
   workspace asks the run whether it recorded the digest. A snapshot of
   another database no longer hides a loss, so the file tools work again.

@@ -88,7 +88,10 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
   at its second `|`, so the date never changes a key. A test checks that
   a dated fact is a fact, keeps its key, and shows in the known facts of
   the next pass. The model reads the date in each entry and copies it
-  with the entry when it edits one.
+  with the old entry when it selects one to edit. New text has no stamp
+  yet. A date in it can be a deadline, even if it matches the day of the
+  write. Add the stamp without removing any text. Reading the entry back
+  without its stamp must give the original text.
 - **The pass ends what a new fact makes false.** After the engine writes
   the facts of a pass, a check runs for each fact that the pass added or
   replaced:

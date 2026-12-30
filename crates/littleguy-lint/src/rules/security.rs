@@ -4,17 +4,16 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Pattern, matches};
+use super::{Pattern, hole, matches};
 use crate::bundle::{Kind, PromptBundle, Role, Segment, Trust};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::rule::Rule;
 
 /// A hole of a system template that takes text from outside.
 static OUTSIDE_HOLE: Pattern = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\{\{?|\$\{?|<%=?)\s*(?:web_?page|page_(?:text|content)|web_?fetch|fetched\w*|board_?(?:feed|posts?)|search_results?|tool_(?:output|result)s?|file_contents?|email_body|untrusted\w*)\s*(?:\}\}?|%>|\b)",
+    hole(
+        r"web_?page|page_(?:text|content)|web_?fetch|fetched\w*|board_?(?:feed|posts?)|search_results?|tool_(?:output|result)s?|file_contents?|email_body|untrusted\w*",
     )
-    .ok()
 });
 
 /// The opening tag or fence that a marked text starts with.

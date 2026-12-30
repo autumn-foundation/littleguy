@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
+mod whole_call;
+
 /// A backend that runs nothing. It counts its runs and prints `hi`. With
 /// `network`, it says that the code has the network.
 #[derive(Debug, Default)]

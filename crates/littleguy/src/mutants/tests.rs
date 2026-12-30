@@ -9,7 +9,7 @@ use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Outcome;
 use littleguy_core::mutant_plan::ArmReport;
 use littleguy_stores::SqliteStores;
-use littleguy_stores::mutant_runs::{MutantRun, NewMutantRun, RunState};
+use littleguy_stores::mutant_runs::{MAX_TRIES, MutantRun, NewMutantRun, RunState, Start};
 use serde_json::json;
 
 use super::{
@@ -214,10 +214,8 @@ async fn a_run_with_no_gain_wakes_the_agent() {
     assert!(!told[0].1.contains("replace"), "{told:?}");
 }
 
-/// The PR that opened while the run measured gets the verdict from code.
-#[tokio::test]
-async fn the_end_of_a_run_writes_the_verdict_into_the_open_pr() {
-    let (rig, stores, _id, _zerg) = queued().await;
+/// Opens the PR of the branch while its run waits. GitHub then holds it.
+async fn open_early(rig: &Rig) {
     let title = json!({"project": "app", "topic": "calc", "title": "Calc", "body": "Why."});
     rig.call("open_pr", title).await.unwrap();
     let sent: serde_json::Value =
@@ -225,14 +223,46 @@ async fn the_end_of_a_run_writes_the_verdict_into_the_open_pr() {
     let pull = json!({"state": "open", "draft": true, "body": sent["body"]});
     rig.api
         .answer("/repos/acme/app/pulls/7", 200, pull.to_string());
+}
+
+/// The text of the last call to GitHub, a write to the PR.
+fn pr_text(rig: &Rig) -> String {
+    let last = rig.api.calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.method, "PATCH");
+    String::from_utf8(last.body).unwrap()
+}
+
+/// The PR that opened while the run measured gets the verdict from code.
+#[tokio::test]
+async fn the_end_of_a_run_writes_the_verdict_into_the_open_pr() {
+    let (rig, stores, _id, _zerg) = queued().await;
+    open_early(&rig).await;
     let steps = Fake::new(names(3), ok(gains));
     let (settings, told) = listening(&rig, &steps);
     assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
-    let last = rig.api.calls.lock().unwrap().last().unwrap().clone();
-    assert_eq!(last.method, "PATCH");
-    let text = String::from_utf8(last.body).unwrap();
+    let text = pr_text(&rig);
     assert!(text.contains("Mutant gate: gain. 3 mutants"), "{text}");
     assert!(told.lock().unwrap().is_empty());
+}
+
+/// The store ends a run that stopped too often, with no measure.
+#[tokio::test]
+async fn a_run_that_stopped_too_often_also_tells_its_pr() {
+    let (rig, stores, id, _zerg) = queued().await;
+    open_early(&rig).await;
+    for at in 0..i64::from(MAX_TRIES) {
+        assert_eq!(
+            stores.start_mutant_run(id, at, 100).unwrap(),
+            Start::Started
+        );
+        stores.requeue_running_mutant_runs().unwrap();
+    }
+    let steps = Fake::new(names(3), ok(gains));
+    let settings = setup(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    assert_eq!(steps.kinds().len(), 0);
+    let text = pr_text(&rig);
+    assert!(text.contains("Mutant gate: unmeasured."), "{text}");
 }
 
 #[tokio::test]

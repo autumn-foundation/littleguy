@@ -334,7 +334,11 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
     };
     match stores.start_mutant_run(run.id, now, gate.daily_runs)? {
         Start::AtCap => return Ok(Pass::AtCap),
-        Start::Gone => return Ok(Pass::Ended),
+        Start::Gone => {
+            // The store ends a run that stopped too often. Its PR hears so.
+            settings.projects.tell_pr(run.id).await;
+            return Ok(Pass::Ended);
+        }
         Start::Started => {}
     }
     tracing::info!(run = run.id, project = %run.project, branch = %run.branch, "a mutant run starts");

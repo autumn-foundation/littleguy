@@ -49,6 +49,7 @@ cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side th
 cargo xtask profile daemon --answer 1000           # and answers that stream
 cargo xtask profile daemon --messages 300 --restart # only the next start
 cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
+cargo xtask profile daemon --pushes 3              # an agent that edits and pushes a project
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -96,6 +97,13 @@ feature. The memory ships every 30 seconds, also when nothing changed, so
 add `--idle`. The summary prints the cost of one ship of the memory: the
 backup, then the hash and the upload. The first ship comes at a random time
 in the first 30 seconds, so compare the cost of one ship, not the total.
+
+With `--pushes N` the agent works on a project: it syncs a checkout, then
+edits eight files of about 200 KB in all and pushes its branch, N times. The
+project is the source of `littleguy-core` behind a git proxy on a loopback
+port, and a model server calls the tools. The build adds the `projects`
+feature. The summary prints the cost of one push and of its scan for the
+house keys. git runs outside valgrind.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of

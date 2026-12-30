@@ -18,6 +18,7 @@ use smop::prelude::*;
 
 mod answers;
 mod pages;
+mod pushes;
 mod replica;
 mod threads;
 
@@ -118,6 +119,14 @@ pub struct DaemonArgs {
     /// `--idle`.
     #[arg(long)]
     pub durable: bool,
+    /// How many times the agent edits a checkout of a project and pushes its
+    /// branch, instead of the messages of `--messages`. The project is the
+    /// source of `littleguy-core`, behind a git proxy on a loopback port,
+    /// and a model server calls the tools. The build adds the `projects`
+    /// feature. The summary prints the cost of one push and of its scan for
+    /// the house keys.
+    #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "restart", "thread"])]
+    pub pushes: u32,
     /// How many seconds the daemon may take to open its socket. Valgrind
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
@@ -384,16 +393,22 @@ fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&sent.stdout).into_owned())
 }
 
+/// The features that the phases of `args` need past the default ones.
+fn extra_features(args: &DaemonArgs) -> Vec<&'static str> {
+    [
+        (args.durable, replica::FEATURE),
+        (args.pushes > 0, pushes::FEATURE),
+    ]
+    .into_iter()
+    .filter_map(|(on, feature)| on.then_some(feature))
+    .collect()
+}
+
 /// Runs `lg serve` under `args.tool`, sends `args.messages` messages, stops
 /// it, and writes a summary beside the profile.
 pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
-    let more: &[&str] = if args.durable {
-        &[replica::FEATURE]
-    } else {
-        &[]
-    };
-    let lg = build_lg_with(root, args.tool, more)?;
+    let lg = build_lg_with(root, args.tool, &extra_features(args))?;
     let out = out_dir(root);
     fs::create_dir_all(&out)?;
     let home = out.join("home");
@@ -409,13 +424,20 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     if args.durable {
         text.push_str(&replica::section(&home.join("replica")));
     }
+    let rig = (args.pushes > 0)
+        .then(|| pushes::Rig::start(root, &home))
+        .transpose()?;
+    if let Some(rig) = rig {
+        text.push_str(&rig.section());
+    }
     fs::write_string(&config, text)?;
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
-    let model = match args.answer {
-        0 => Model::Offline,
-        pieces => Model::Streams(args.wire, answers::serve(args.wire, pieces)?),
+    let model = match (rig, args.answer) {
+        (Some(rig), _) => Model::Pushes(rig),
+        (None, 0) => Model::Offline,
+        (None, pieces) => Model::Streams(args.wire, answers::serve(args.wire, pieces)?),
     };
     let start = Instant::now();
     let limit = Duration::from_secs(args.start_secs);
@@ -441,12 +463,20 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     };
     wait_for(&socket, &mut daemon, limit)?;
     println!("socket open after {:.1}s", start.elapsed().as_secs_f64());
-    if !args.restart {
+    if rig.is_some() {
+        ask(&lg, &home, &socket, &["chat", pushes::SYNC])?;
+        send(&lg, &home, &socket, args.pushes, pushes::message)?;
+        pushes::check(&home, args.pushes)?;
+    } else if !args.restart {
         send(&lg, &home, &socket, args.messages, trip_message)?;
     }
     println!(
         "{} messages after {:.1}s",
-        args.messages,
+        if rig.is_some() {
+            args.pushes
+        } else {
+            args.messages
+        },
         start.elapsed().as_secs_f64()
     );
     if args.thread > 0 {
@@ -484,6 +514,8 @@ enum Model {
     Offline,
     /// The server of `--answer` at this address.
     Streams(answers::Wire, std::net::SocketAddr),
+    /// The server of `--pushes`, which calls the tools of the project.
+    Pushes(pushes::Rig),
 }
 
 /// `lg serve` with `model` on the files of `home`, as arguments of
@@ -499,6 +531,7 @@ fn serve_command(
     match model {
         Model::Offline => runner.args(["--model", "offline"]),
         Model::Streams(wire, _) => runner.args(wire.args()),
+        Model::Pushes(_) => runner.args(pushes::Rig::args()),
     };
     runner
         .arg("--config")
@@ -516,8 +549,14 @@ fn serve_command(
         .stdin(Stdio::null())
         .stdout(File::create(log)?)
         .stderr(File::create(log)?.try_clone()?);
-    if let Model::Streams(wire, at) = model {
-        runner.envs(wire.env(at));
+    match model {
+        Model::Offline => {}
+        Model::Streams(wire, at) => {
+            runner.envs(wire.env(at));
+        }
+        Model::Pushes(rig) => {
+            runner.envs(rig.env());
+        }
     }
     Ok(runner)
 }
@@ -832,6 +871,7 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
                 .chain(pages::lines(&tree, args.pages))
                 .chain(threads::lines(&tree, args.thread))
                 .chain(replica::lines(&tree))
+                .chain(pushes::lines(&tree, args.pushes))
             {
                 let _ = writeln!(head, "{line}");
             }

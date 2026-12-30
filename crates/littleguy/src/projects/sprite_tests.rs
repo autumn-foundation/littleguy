@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "subthreads")]
 use std::time::Duration;
 
-use autumn_harvest_agent::{RunId, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{ErrorKind, RunId, Tool, ToolContext, ToolEffect};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ pub struct State {
     keys: Vec<String>,
     /// The answers of the polls of a job, in order. The last one stays.
     polls: VecDeque<Value>,
-    /// How many starts, stops and polls each fail before one passes.
+    /// How many calls of each op fail before one passes.
     failing: BTreeMap<String, u32>,
     /// The side thread whose Sprite this is, or `None` for the shared one. A
     /// call for another one gets the 404 of zerg.
@@ -51,6 +51,8 @@ pub struct State {
     gone: bool,
     /// Whether `read` and `list` fail as a Sprite that does not answer.
     down: bool,
+    /// Whether `start` answers 400, once its failures are over.
+    refuses_start: bool,
     /// A sync notes whether the checkout of the thread with this number is
     /// held while it runs.
     #[cfg(feature = "subthreads")]
@@ -285,6 +287,9 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     if route == "sync" {
         #[cfg(feature = "subthreads")]
         look_at_checkout(state, "sync").await;
+        if fails(state, "sync") {
+            return json_answer(&mut socket, 502, &json!({"error": "a script failed"})).await;
+        }
         let (status, value) = sync(state, query["commit"], query["discard"] == "true", &body);
         return json_answer(&mut socket, status, &value).await;
     }
@@ -314,6 +319,9 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
         let (status, value) = job(state, &name, &op);
         return json_answer(&mut socket, status, &value).await;
     }
+    if fails(state, &name) {
+        return json_answer(&mut socket, 502, &json!({"error": "a script failed"})).await;
+    }
     if state.lock().unwrap().down && (name == "read" || name == "list") {
         return json_answer(
             &mut socket,
@@ -338,6 +346,16 @@ async fn look_at_checkout(state: &Arc<Mutex<State>>, call: &str) {
         let word = format!("{call} held={held}");
         state.lock().unwrap().seen.push(word);
     }
+}
+
+/// Whether the next call of the op `name` fails. It counts the failure.
+fn fails(state: &Arc<Mutex<State>>, name: &str) -> bool {
+    let failing = &mut state.lock().unwrap().failing;
+    let left = failing.get_mut(name).filter(|left| **left > 0);
+    left.is_some_and(|left| {
+        *left -= 1;
+        true
+    })
 }
 
 fn sync(state: &Arc<Mutex<State>>, commit: &str, discard: bool, bundle: &[u8]) -> (u16, Value) {
@@ -450,6 +468,9 @@ fn job(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
         return (502, json!({"error": "input/output error"}));
     }
     let key = op["key"].as_str().unwrap_or_default().to_owned();
+    if name == "start" && state.refuses_start {
+        return (400, json!({"error": "code is at most 1 MiB"}));
+    }
     if name == "start" {
         state.keys.push(key);
         return (200, json!({"state": "running", "log": "ab"}));
@@ -1130,6 +1151,8 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         .await
         .unwrap_err();
     assert!(busy.to_string().contains("still runs"), "{busy}");
+    // The earlier run of the key may have changed something.
+    assert_eq!(busy.kind(), ErrorKind::Tool);
     // What a project Sprite does not take is refused before a call.
     let too_long = if cfg!(feature = "jobs") { 281 } else { 3_601 };
     for bad in [
@@ -1139,7 +1162,8 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": too_long}),
         json!({"runtime": "bash", "code": "1"}),
     ] {
-        assert!(code.execute(bad, &ctx_of("r1", "c3")).await.is_err());
+        let error = code.execute(bad, &ctx_of("r1", "c3")).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
     }
     // A project without a project Sprite runs nothing.
     let local = code
@@ -1150,6 +1174,7 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         .await
         .unwrap_err();
     assert!(local.to_string().contains("sprite = true"), "{local}");
+    assert_eq!(local.kind(), ErrorKind::Refused);
     let gone = code
         .execute(
             json!({"project": "gone", "runtime": "bash", "code": "true"}),
@@ -1158,6 +1183,41 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         .await
         .unwrap_err();
     assert!(gone.to_string().contains("not a project"), "{gone}");
+}
+
+/// ADR `a-refused-call-holds-nothing`: a script of zerg that failed may
+/// have changed the project Sprite, so the outcome is unknown.
+#[tokio::test]
+async fn a_failure_on_the_project_sprite_is_an_unknown_outcome() {
+    let (rig, fake) = sprite_rig(false).await;
+    let fail = |op: &str| {
+        let failing = &mut fake.state.lock().unwrap().failing;
+        failing.insert(String::from(op), 1);
+    };
+    let app = json!({"project": "app"});
+    fail("sync");
+    rig.unsure("project_sync", app.clone()).await;
+    rig.ok("project_sync", app.clone()).await;
+    fail("write");
+    let edits = json!([{"path": "src/new.rs", "create": "x"}]);
+    rig.unsure("project_edit", json!({"project": "app", "edits": edits}))
+        .await;
+    fail("checkpoint");
+    rig.unsure("project_checkpoint", app.clone()).await;
+    rig.ok("project_checkpoint", app).await;
+    fail("restore");
+    rig.unsure(
+        "project_restore",
+        json!({"project": "app", "checkpoint": "v1"}),
+    )
+    .await;
+    // The changes are only read before a push, so nothing changed.
+    fail("changes");
+    rig.refused(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "m"}),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1845,6 +1905,7 @@ mod jobs {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("input/output error"), "{error}");
+        assert_eq!(error.kind(), ErrorKind::Tool, "the code may run");
         for _ in 0..200 {
             if jobs.list()["jobs"] == json!([]) {
                 break;
@@ -1904,6 +1965,7 @@ mod jobs {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains(why), "{error}");
+            assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
         }
         assert_eq!(fake.state.lock().unwrap().keys, Vec::<String>::new());
         // A tick needs the switch of the project, as for run_code.
@@ -1914,6 +1976,26 @@ mod jobs {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("unattended = true"), "{error}");
+    }
+
+    /// A start whose first answer was lost may run, also when zerg refuses
+    /// the next try.
+    #[tokio::test]
+    async fn a_refusal_after_a_lost_answer_is_an_unknown_outcome() {
+        for (lost, kind) in [(0, ErrorKind::Refused), (1, ErrorKind::Tool)] {
+            let (rig, fake) = sprite_rig(false).await;
+            {
+                let mut state = fake.state.lock().unwrap();
+                state.failing.insert(String::from("start"), lost);
+                state.refuses_start = true;
+            }
+            let (job, ctx) = (cargo_test(&json!({})), ctx_of("r1", "c1"));
+            let error = start_at(&registry(), &rig.projects, job, &ctx, (PACE, None))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("1 MiB"), "{error}");
+            assert_eq!(error.kind(), kind, "{lost}: {error}");
+        }
     }
 
     #[tokio::test]

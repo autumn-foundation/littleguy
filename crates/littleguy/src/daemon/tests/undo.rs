@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use autumn_harvest::jiff::{SignedDuration, Timestamp as EngineTime};
 use autumn_harvest_agent::reversibility::{
     CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UNDO_NOTE_HEAD, UndoToken,
+    UnknownCounts,
 };
 use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ContentPart, ErrorKind,
@@ -630,6 +631,64 @@ async fn a_refused_file_call_keeps_the_undo_of_the_steps_before_it() {
     };
     daemon.handle_request(UID, deny).await;
     assert_eq!(files(&mut daemon).await, held([]));
+}
+
+/// A `note` call that breaks a rule changed nothing. So it leaves no
+/// unknown outcome, demotes nothing and holds no later call, and the model
+/// reads what was wrong. A note with a very long name keeps its undo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_note_call_demotes_nothing_and_holds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "n".repeat(600);
+    let model = Scripted::new([
+        call("n1", "note", json!({"action": "write", "text": "buy milk"})),
+        call(
+            "n2",
+            "note",
+            json!({"action": "write", "name": "  ", "text": "x"}),
+        ),
+        call(
+            "n3",
+            "note",
+            json!({"action": "write", "name": "two\nlines", "text": "x"}),
+        ),
+        call(
+            "n4",
+            "note",
+            json!({"action": "write", "name": long, "text": "x"}),
+        ),
+        write("n5", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "no later note call is held");
+    assert_eq!(entry.undo.len(), 2, "{:?}", entry.undo);
+    for reason in ["`name` is missing", "is not empty", "is one line"] {
+        assert!(model.answered(reason), "{reason}");
+    }
+    assert!(!model.answered("may have taken effect"));
+    assert_eq!(drinks(&daemon), "coffee");
+
+    let asked = daemon.handle_request(UID, undo("n4")).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    assert_eq!(stores.note(&long).unwrap(), None, "the long note is gone");
+
+    let listed = daemon.handle_request(UID, Request::Reversibility).await;
+    let Response::Reversibility {
+        demoted, counters, ..
+    } = listed
+    else {
+        panic!("no counters");
+    };
+    assert_eq!(demoted, []);
+    let unknown = counters.expect("counters").unknown;
+    assert_eq!(unknown, UnknownCounts::default());
 }
 
 /// An approval of a call that nobody can take back commits the unit. So an

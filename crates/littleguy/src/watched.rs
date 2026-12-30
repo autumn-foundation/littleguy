@@ -19,7 +19,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::reversibility::{
     Classified, CompensationStatus, Executed, Reconciled, UndoToken,
 };
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::activity::activity;
 
 use crate::daemon::live::Live;
@@ -122,7 +122,7 @@ impl Watched {
             self.live.tool(run_id, start);
             // A stopped op runs no more tools. The model reads why.
             let result = match self.live.refusal(run_id) {
-                Some(why) if stoppable => Err(AgentError::new(ErrorKind::Tool, why)),
+                Some(why) if stoppable => Err(littleguy_core::refusal::refused(why)),
                 _ => run().await,
             };
             let (phase, output) = match &result {

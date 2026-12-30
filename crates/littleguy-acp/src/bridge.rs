@@ -654,25 +654,28 @@ impl<D: Daemon> Bridge<D> {
             StopReason::Cancelled
         };
         // A cancel drops the editor call that the bridge did. The op waits
-        // for its answer, so it gets a refusal now.
+        // for its answer, so it gets one now. A write or a command may have
+        // started, so the answer is a failure and not a refusal.
         let calling = session
             .calling
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(call) = calling {
-            let answer = EditorAnswer::Refused;
-            let refused = tokio::time::timeout(
+            let answer = EditorAnswer::Failed {
+                message: String::from("the turn was cancelled"),
+            };
+            let told = tokio::time::timeout(
                 STOP_WAIT,
                 self.call(&session, Request::EditorAnswer { call, answer }),
             )
             .await;
-            match refused {
+            match told {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
-                    tracing::warn!(message = %error.message, "a cancelled editor call got no refusal");
+                    tracing::warn!(message = %error.message, "a cancelled editor call got no answer");
                 }
-                Err(_) => tracing::warn!("the assistant did not take the refusal in time"),
+                Err(_) => tracing::warn!("the assistant did not take the answer in time"),
             }
         }
         Reply::of(PromptResponse { stop_reason: stop })

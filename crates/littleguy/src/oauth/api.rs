@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind};
+use autumn_harvest_agent::{AgentError, BoxFuture};
 use littleguy_core::grant_reach::Reach;
+use littleguy_core::refusal::refused;
 use littleguy_tools::api::{ApiAnswer, ApiCall, ApiIntegration, ProviderApi};
 use san_mateo::ProxyRequest;
 
@@ -57,11 +58,6 @@ impl std::fmt::Debug for ApiProxy {
     }
 }
 
-/// A tool error that the model reads.
-fn tool_error(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
-}
-
 impl ApiProxy {
     /// Sends `call` with the credential of the owner, through the grant for
     /// `reach`.
@@ -72,7 +68,7 @@ impl ApiProxy {
             .as_ref()
             .filter(|_| self.keys.contains(&call.integration))
             .ok_or_else(|| {
-                tool_error(format!(
+                refused(format!(
                     "`{}` is not an integration of the API tools",
                     call.integration
                 ))

@@ -17,8 +17,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use camel_api::{Body, BoxProcessor, Exchange, Message, Value as CamelValue};
+use littleguy_core::refusal::{refused, unsure};
 use littleguy_core::{CamelRoute, call_key};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -197,11 +198,6 @@ impl fmt::Debug for RouteTool {
     }
 }
 
-/// A tool error that the model reads and can act on.
-fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
-}
-
 /// The body of a call: text as it is, JSON as JSON, and no body for null.
 fn body_of(input: &Value) -> Body {
     match input.get("body") {
@@ -250,10 +246,10 @@ impl RouteTool {
         let id = input
             .get("route")
             .and_then(Value::as_str)
-            .ok_or_else(|| refuse("the input needs a string `route`"))?;
+            .ok_or_else(|| refused("the input needs a string `route`"))?;
         self.entries.iter().find(|e| e.id == id).ok_or_else(|| {
             let ids: Vec<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
-            refuse(format!(
+            refused(format!(
                 "`{id}` is not a route of {}. Use one of: {}",
                 self.name(),
                 ids.join(", ")
@@ -265,7 +261,7 @@ impl RouteTool {
     async fn call(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let entry = self.entry_of(input)?;
         let producer = self.calls.get(&entry.id).ok_or_else(|| {
-            refuse(format!(
+            refused(format!(
                 "the route `{}` is not running. Ask the owner to check the camel routes",
                 entry.id
             ))
@@ -276,16 +272,17 @@ impl RouteTool {
         if self.kind == Kind::Send {
             message.set_header(IDEMPOTENCY_HEADER, CamelValue::String(key));
         }
+        // From here the route may have sent the call.
         let sent = tokio::time::timeout(entry.timeout, producer.oneshot(Exchange::new(message)))
             .await
             .map_err(|_| {
-                refuse(format!(
+                unsure(format!(
                     "the route `{}` gave no answer within {} s",
                     entry.id,
                     entry.timeout.as_secs()
                 ))
             })?
-            .map_err(|error| refuse(format!("the route `{}` failed: {error}", entry.id)))?;
+            .map_err(|error| unsure(format!("the route `{}` failed: {error}", entry.id)))?;
         let answer = sent.output.unwrap_or(sent.input);
         Ok(reading(&entry.id, answer).await)
     }
@@ -339,7 +336,7 @@ impl Tool for RouteTool {
 mod tests {
     use std::sync::Mutex;
 
-    use autumn_harvest_agent::RunId;
+    use autumn_harvest_agent::{ErrorKind, RunId};
     use camel_api::{BoxProcessorExt, CamelError};
     use littleguy_core::CamelTool;
 
@@ -552,6 +549,25 @@ mod tests {
             }),
         );
         assert!(error(json!({"route": "slow"})).await.contains("within 1 s"));
+        // Only a send that never left is a refusal.
+        let sends = route_tools(
+            &[
+                route("repos", false, 1),
+                route("slow", false, 1),
+                route("off", false, 1),
+            ],
+            &calls,
+        );
+        for (input, kind) in [
+            (json!({}), ErrorKind::Refused),
+            (json!({"route": "other"}), ErrorKind::Refused),
+            (json!({"route": "off"}), ErrorKind::Refused),
+            (json!({"route": "repos"}), ErrorKind::Tool),
+            (json!({"route": "slow"}), ErrorKind::Tool),
+        ] {
+            let sent = tool(&sends, SEND_TOOL).execute(input.clone(), &ctx()).await;
+            assert_eq!(sent.unwrap_err().kind(), kind, "{input}");
+        }
         assert_eq!(calls.ids(), ["repos", "slow"]);
         calls.remove("slow");
         assert_eq!(calls.ids(), ["repos"]);

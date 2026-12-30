@@ -44,10 +44,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
 pub use littleguy_core::branch_topic::{MAX_TOPIC, is_topic};
 use littleguy_core::project_sprite::Route;
 use littleguy_core::ref_clash::refs_clash;
+use littleguy_core::refusal::{answered, as_refusal, as_unsure, unsure};
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
@@ -159,8 +160,10 @@ impl std::fmt::Debug for Projects {
     }
 }
 
+/// A refusal of a call that changed nothing outside the git folder of `lg`.
+/// A failure after an effect is an [`unsure`] one.
 fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 /// The agent that an MCP token of zerg names: `zmcp.<agent>.<mac>`.
@@ -988,8 +991,9 @@ async fn sync(
         let moved = sprite::sync(projects, project, &git, &target, discard, refs).await?;
         #[cfg(not(feature = "subthreads"))]
         let moved = sprite::sync(projects, project, &git, &target, discard, None).await?;
+        let found = state(projects, project).await;
         return Ok(moved_to(
-            state(projects, project).await?,
+            after(moved.is_some(), found)?,
             moved.map(|_| target),
             note,
         ));
@@ -1025,25 +1029,33 @@ async fn sync(
         Err(e) => return Err(refuse(format!("{e}. The checkout stays as it is"))),
     };
     let moved = if clean || discard || !has_head {
+        // From here a command that fails may have changed files.
         git.ok(&["checkout", "-q", "--force", "--detach", &target], false)
             .await
-            .map_err(refuse)?;
+            .map_err(unsure)?;
         git.ok(&["reset", "-q", "--hard", &target], false)
             .await
-            .map_err(refuse)?;
+            .map_err(unsure)?;
         // Ignored files, such as a build cache, stay.
         git.ok(&["clean", "-q", "-f", "-d"], false)
             .await
-            .map_err(refuse)?;
+            .map_err(unsure)?;
         true
     } else {
         false
     };
+    let found = state(projects, project).await;
     Ok(moved_to(
-        state(projects, project).await?,
+        after(moved, found)?,
         moved.then_some(target),
         note,
     ))
+}
+
+/// The `result` of a step that comes after the effect of the call when
+/// `changed`. Its failure then leaves the outcome unknown.
+fn after<T>(changed: bool, result: Result<T, AgentError>) -> Result<T, AgentError> {
+    result.map_err(|error| if changed { as_unsure(error) } else { error })
 }
 
 /// The answer of a sync: `found`, with where the checkout moved, or a note
@@ -1183,7 +1195,13 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 let base = files::base_files(&git.work_tree, edits.iter().map(Edit::path))
                     .map_err(refuse)?;
                 let changes = edit::apply(&base, &edits).map_err(|e| refuse(e.to_string()))?;
-                files::write(&git.work_tree, &changes).map_err(refuse)?;
+                files::write(&git.work_tree, &changes).map_err(|error| {
+                    if error.touched {
+                        unsure(error.why)
+                    } else {
+                        refuse(error.why)
+                    }
+                })?;
                 Ok(json!({
                     "files": changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
                     "diff": cut(&edit::diff(&changes), MAX_DIFF_CHARS),
@@ -1420,7 +1438,7 @@ async fn commit_and_push(
         git.run(&["reset", "-q"], false).await.ok();
         // A push that timed out can still land, so the text does not say
         // that the remote is unchanged.
-        return Err(refuse(format!(
+        return Err(unsure(format!(
             "{why}\nThe push did not succeed, so HEAD did not move. The changes stay in the \
              checkout. A push to the same topic replaces the branch"
         )));
@@ -1435,7 +1453,7 @@ async fn commit_and_push(
         false,
     )
     .await
-    .map_err(refuse)?;
+    .map_err(unsure)?;
     if staged {
         // The old value guards against a move of HEAD during the push.
         git.ok(
@@ -1444,7 +1462,7 @@ async fn commit_and_push(
         )
         .await
         .map_err(|why| {
-            refuse(format!(
+            unsure(format!(
                 "{branch} holds {head} now, but HEAD moved during the push, so it stays: {why}"
             ))
         })?;
@@ -1788,10 +1806,13 @@ async fn post_pr(
         .await?;
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
-        return Err(refuse(format!(
-            "the PR was not opened ({})",
-            github_why(projects, answer.status, &answer.body)
-        )));
+        return Err(answered(
+            answer.status,
+            format!(
+                "the PR was not opened ({})",
+                github_why(projects, answer.status, &answer.body)
+            ),
+        ));
     }
     Ok(json!({
         "number": doc["number"],
@@ -1884,7 +1905,9 @@ async fn github_get(
             )],
             body: Vec::new(),
         })
-        .await?;
+        .await
+        // A read changes nothing, so its failure is a refusal.
+        .map_err(as_refusal)?;
     Ok((answer.status, answer.body))
 }
 
@@ -2148,7 +2171,8 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     match std::fs::remove_dir_all(folder) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(refuse(error.to_string())),
+                        // A folder can lose files before its removal fails.
+                        Err(error) => return Err(unsure(error.to_string())),
                     }
                 }
                 let mut answer = json!({"project": project.name, "dropped": true});

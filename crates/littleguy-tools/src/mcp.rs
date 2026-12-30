@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::mcp_meta::McpMeta;
+use littleguy_core::refusal::refused;
 use littleguy_core::{McpServer, McpTransport};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion, RequestMetaObject,
@@ -498,7 +499,7 @@ impl Connection {
         let client = self
             .client()
             .await
-            .map_err(|e| refuse(format!("the MCP server {id} is not open: {e}")))?;
+            .map_err(|e| refused(format!("the MCP server {id} is not open: {e}")))?;
         let mut params = CallToolRequestParams::new(name.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
@@ -560,7 +561,7 @@ impl McpTool {
         let arguments = match input {
             Value::Object(map) => Some(map),
             Value::Null => None,
-            _ => return Err(refuse("the input of an MCP tool is a JSON object")),
+            _ => return Err(refused("the input of an MCP tool is a JSON object")),
         };
         let result = self.connection.call(&self.mcp_name, arguments).await?;
         let text = result_text(&result);

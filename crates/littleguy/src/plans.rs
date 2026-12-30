@@ -50,6 +50,8 @@ use autumn_harvest_agent::{FnTool, ToolEffect};
 use jiff::Timestamp;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use littleguy_core::call_key;
+#[cfg(feature = "skills")]
+use littleguy_core::refusal::as_refusal;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
 use littleguy_stores::plans::{Goal, Idea, Note};
@@ -82,18 +84,6 @@ pub fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
 pub fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
     littleguy_core::tool_args::whole(&input[name])
         .ok_or_else(|| refuse(format!("`{name}` must be a whole number")))
-}
-
-/// `error` of a call that changed nothing, as a refusal. The store and the
-/// readers of an input give `Tool` for a rule that the call broke, before
-/// any write. The engine reads `Tool` as an unknown outcome.
-#[cfg(any(feature = "plans", feature = "followups"))]
-pub fn as_refusal(error: AgentError) -> AgentError {
-    if error.kind() == ErrorKind::Tool {
-        AgentError::new(ErrorKind::Refused, error.message())
-    } else {
-        error
-    }
 }
 
 /// `answer` with the token that takes the call of `ctx` back from `target`.
@@ -748,66 +738,77 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
             let stores = Arc::clone(&records);
             let shelf = shelf.clone();
             async move {
-                let name = text(&input, "name")?.trim();
-                let read = text(&input, "text")?.trim();
-                // Read before the folder, so an accept in between leaves a
-                // newer record that the fill below does not replace.
-                let before = stores
-                    .skill_records()?
-                    .into_iter()
-                    .find(|kept| kept.name == name);
-                let kept = loaded_skills(shelf.get().as_deref());
-                let Some(skill) = kept.iter().find(|kept| kept.name == name) else {
-                    return Err(refuse(format!(
-                        "`{name}` is not a kept skill. list_plans lists the skills with no \
-                         record in `records_due`"
-                    )));
-                };
-                let (current, stale) = match &before {
-                    Some(kept) if holds(kept, skill) => (Some(kept), None),
-                    other => (None, other.as_ref()),
-                };
-                let now = digest_of(skill);
-                // The record describes the text that the call read. A text
-                // that changed since then would keep a record of another
-                // one. The refusal gives the new digest: records_due lists a
-                // few skills at a time, so it may leave this one out.
-                if now != read {
-                    if current.is_some() {
-                        return Err(refuse(kept_record(name)));
-                    }
-                    return Err(refuse(format!(
-                        "the text of `{name}` changed since records_due listed it. Read it \
-                         again with load_skill, describe the new text, and pass \
-                         `text`: \"{now}\""
-                    )));
-                }
-                let record = parsed_record(&input["record"])?;
-                let encoded = serde_json::to_string(&record)
-                    .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
-                // A call that a restart runs again finds its own record. A
-                // tool of the record may be gone by then, such as one of a
-                // server that is down, so this check comes first.
-                if let Some(kept) = current {
-                    if kept.record == encoded {
-                        return Ok(json!({"recorded": name}));
-                    }
-                    return Err(refuse(kept_record(name)));
-                }
-                if let Some(reason) = shelf.unknown_tool(&record, &[]) {
-                    return Err(refuse(reason));
-                }
-                let text = (skill.description.as_str(), skill.body.as_str());
-                if stores.fill_skill_record(name, &encoded, text, stale, now_ms())? {
-                    return Ok(json!({"recorded": name}));
-                }
-                Err(refuse(kept_record(name)))
+                // The store writes the record in one last step.
+                filled_record(&stores, &shelf, &input).map_err(as_refusal)
             }
         },
     )
     .effect(ToolEffect::Internal)
     .idempotent()
     .shared()
+}
+
+/// The record of one `record_skill` call.
+#[cfg(feature = "skills")]
+fn filled_record(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    input: &Value,
+) -> Result<Value, AgentError> {
+    let name = text(input, "name")?.trim();
+    let read = text(input, "text")?.trim();
+    // Read before the folder, so an accept in between leaves a
+    // newer record that the fill below does not replace.
+    let before = stores
+        .skill_records()?
+        .into_iter()
+        .find(|kept| kept.name == name);
+    let kept = loaded_skills(shelf.get().as_deref());
+    let Some(skill) = kept.iter().find(|kept| kept.name == name) else {
+        return Err(refuse(format!(
+            "`{name}` is not a kept skill. list_plans lists the skills with no \
+             record in `records_due`"
+        )));
+    };
+    let (current, stale) = match &before {
+        Some(kept) if holds(kept, skill) => (Some(kept), None),
+        other => (None, other.as_ref()),
+    };
+    let now = digest_of(skill);
+    // The record describes the text that the call read. A text
+    // that changed since then would keep a record of another
+    // one. The refusal gives the new digest: records_due lists a
+    // few skills at a time, so it may leave this one out.
+    if now != read {
+        if current.is_some() {
+            return Err(refuse(kept_record(name)));
+        }
+        return Err(refuse(format!(
+            "the text of `{name}` changed since records_due listed it. Read it \
+             again with load_skill, describe the new text, and pass \
+             `text`: \"{now}\""
+        )));
+    }
+    let record = parsed_record(&input["record"])?;
+    let encoded = serde_json::to_string(&record)
+        .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
+    // A call that a restart runs again finds its own record. A
+    // tool of the record may be gone by then, such as one of a
+    // server that is down, so this check comes first.
+    if let Some(kept) = current {
+        if kept.record == encoded {
+            return Ok(json!({"recorded": name}));
+        }
+        return Err(refuse(kept_record(name)));
+    }
+    if let Some(reason) = shelf.unknown_tool(&record, &[]) {
+        return Err(refuse(reason));
+    }
+    let text = (skill.description.as_str(), skill.body.as_str());
+    if stores.fill_skill_record(name, &encoded, text, stale, now_ms())? {
+        return Ok(json!({"recorded": name}));
+    }
+    Err(refuse(kept_record(name)))
 }
 
 /// One waiting draft in full, for `list_plans` with a `draft`.
@@ -1444,7 +1445,8 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
             let stores = Arc::clone(&draft);
             let shelf = shelf.clone();
             async move {
-                let drafted = draft_skill(&stores, &shelf, &input, &ctx);
+                // The store writes the draft in one last step.
+                let drafted = draft_skill(&stores, &shelf, &input, &ctx).map_err(as_refusal);
                 let outcome = if drafted.is_ok() { "drafted" } else { "refused" };
                 crate::telemetry::metrics::skill_proposal(outcome);
                 drafted
@@ -2109,6 +2111,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("does no harm"), "{error}");
+        assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
         assert!(error.message().contains("`differs`"), "{error}");
         assert_eq!(stores.skill_drafts().unwrap(), []);
         let harm = json!({

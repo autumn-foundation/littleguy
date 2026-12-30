@@ -483,7 +483,10 @@ impl Tool for ApiTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
-            let call = self.call_of(&input)?;
+            // Nothing went out yet, so a bad input is a refusal.
+            let call = self
+                .call_of(&input)
+                .map_err(littleguy_core::refusal::as_refusal)?;
             let reach = self.reaches.reach(ctx.run_id.as_str(), self.name());
             let answer = self.api.send_with(call, reach).await?;
             Ok(reading(&answer, self.max_chars))

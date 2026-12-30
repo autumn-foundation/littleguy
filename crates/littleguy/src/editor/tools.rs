@@ -26,7 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use littleguy_core::refusal::{as_refusal, refused, unsure};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::OwnedPermit;
 use tokio::time::Instant;
@@ -81,10 +82,6 @@ pub const LENDS_NOTHING: &str =
 /// The prefix that each path of the edit kernel gets. The kernel refuses a
 /// first segment `.github`, which a file of the editor may have.
 const KERNEL_ROOT: &str = "f/";
-
-fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
-}
 
 /// The path of `path` inside the folder `cwd`, as the kernel takes it.
 ///
@@ -327,16 +324,16 @@ async fn ask_until(
                 .clone()
                 .reserve_owned()
                 .await
-                .map_err(|_| refuse(GONE))?,
+                .map_err(|_| refused(GONE))?,
         )
     } else {
         None
     };
-    let place = reader.reserve().await.map_err(|_| refuse(GONE))?;
+    let place = reader.reserve().await.map_err(|_| refused(GONE))?;
     // A call past its deadline goes nowhere, so the editor does no work
     // that no one reads.
     if Instant::now() >= deadline {
-        return Err(refuse(LATE));
+        return Err(refused(LATE));
     }
     let (call, answer) = live.ask();
     // The key that `Watched` gives the call, so the editor finds it.
@@ -356,7 +353,8 @@ async fn ask_until(
     if ended.is_ok() {
         open.cancel = None;
     }
-    ended.map_err(refuse)
+    // The editor has the call, so it may have done it.
+    ended.map_err(unsure)
 }
 
 /// An editor call that waits for its answer.
@@ -419,9 +417,9 @@ fn lent(
     let run = ctx.run_id.as_str();
     live.editor(run).ok_or_else(|| {
         if live.sent_by_editor(run) {
-            refuse(LENDS_NOTHING)
+            refused(LENDS_NOTHING)
         } else {
-            refuse(NO_EDITOR)
+            refused(NO_EDITOR)
         }
     })
 }
@@ -461,7 +459,7 @@ fn number(input: &Value, key: &str) -> Result<Option<u32>, AgentError> {
             .filter(|n| *n >= 1)
             .and_then(|n| u32::try_from(n).ok())
             .map(Some)
-            .ok_or_else(|| refuse(format!("`{key}` is a whole number from 1"))),
+            .ok_or_else(|| refused(format!("`{key}` is a whole number from 1"))),
     }
 }
 
@@ -507,10 +505,10 @@ impl EditorTool {
     async fn read(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let folder = folder(&self.live, ctx)?;
         if !folder.read {
-            return Err(refuse("this editor does not let the assistant read files"));
+            return Err(refused("this editor does not let the assistant read files"));
         }
-        let asked = littleguy_core::tool_args::text(&input, "path").map_err(refuse)?;
-        let path = relative(&folder.cwd, asked).map_err(refuse)?;
+        let asked = littleguy_core::tool_args::text(&input, "path").map_err(refused)?;
+        let path = relative(&folder.cwd, asked).map_err(refused)?;
         let op = EditorOp::Read {
             path: path.clone(),
             line: number(&input, "line")?,
@@ -521,24 +519,26 @@ impl EditorTool {
                 "path": path,
                 "text": cut(&text, MAX_READ_CHARS),
             })),
-            EditorAnswer::Missing => Err(refuse(with_hint(
+            EditorAnswer::Missing => Err(refused(with_hint(
                 &folder.cwd,
                 asked,
                 &path,
                 format!("there is no file `{path}`"),
             ))),
-            EditorAnswer::Failed { message } => Err(refuse(message)),
-            other => Err(refuse(format!("the editor answered {other:?} to a read"))),
+            EditorAnswer::Failed { message } => Err(refused(message)),
+            other => Err(refused(format!("the editor answered {other:?} to a read"))),
         }
     }
 
     async fn edit(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let folder = folder(&self.live, ctx)?;
         if !(folder.read && folder.write) {
-            return Err(refuse("this editor does not let the assistant write files"));
+            return Err(refused(
+                "this editor does not let the assistant write files",
+            ));
         }
         let edits: Vec<Edit> = serde_json::from_value(input["edits"].clone()).map_err(|e| {
-            refuse(format!(
+            refused(format!(
                 "`edits` is a list of {{path, old, new}} or {{path, create}}: {e}"
             ))
         })?;
@@ -546,17 +546,17 @@ impl EditorTool {
         let mut keyed = Vec::with_capacity(edits.len());
         let asked: Vec<String> = edits.iter().map(|edit| edit.path().to_owned()).collect();
         for edit in edits {
-            let path = relative(&folder.cwd, edit.path()).map_err(refuse)?;
+            let path = relative(&folder.cwd, edit.path()).map_err(refused)?;
             let path = format!("{KERNEL_ROOT}{path}");
             keyed.push(match edit {
                 Edit::Replace { old, new, .. } => Edit::Replace { path, old, new },
                 Edit::Create { create, .. } => Edit::Create { path, create },
                 Edit::Delete { .. } => {
-                    return Err(refuse("an editor edit never deletes a file"));
+                    return Err(refused("an editor edit never deletes a file"));
                 }
             });
         }
-        edit::check(&keyed).map_err(|e| refuse(unrooted(e).to_string()))?;
+        edit::check(&keyed).map_err(|e| refused(unrooted(e).to_string()))?;
         // The reads share one wait, so the write keeps its whole wait
         // within the limit of the engine.
         let reads = Instant::now() + EDIT_READS_WAIT;
@@ -567,26 +567,30 @@ impl EditorTool {
                 continue;
             }
             let path = key[KERNEL_ROOT.len()..].to_owned();
+            // A read changes nothing, so its failure is a refusal.
             let read = EditorOp::Read {
                 path: path.clone(),
                 line: None,
                 limit: None,
             };
-            let file = match ask_until(&self.live, ctx, read, reads).await? {
+            let file = match ask_until(&self.live, ctx, read, reads)
+                .await
+                .map_err(as_refusal)?
+            {
                 EditorAnswer::Text { text } => Some(Ok(text)),
                 EditorAnswer::Missing => None,
                 EditorAnswer::Failed { message } => {
-                    return Err(refuse(format!("reading `{path}`: {message}")));
+                    return Err(refused(format!("reading `{path}`: {message}")));
                 }
                 other => {
-                    return Err(refuse(format!("the editor answered {other:?} to a read")));
+                    return Err(refused(format!("the editor answered {other:?} to a read")));
                 }
             };
             base.insert(key.to_owned(), file);
         }
         let changes = edit::apply(&base, &keyed).map_err(|e| {
             let e = unrooted(e);
-            refuse(match &e {
+            refused(match &e {
                 EditError::Missing { index, path } => {
                     // The index of an edit counts from 1.
                     let asked = asked.get(index.wrapping_sub(1)).map_or("", String::as_str);
@@ -617,9 +621,9 @@ impl EditorTool {
                 "files": unkeyed.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
                 "diff": cut(&edit::diff(&unkeyed), MAX_DIFF_CHARS),
             })),
-            EditorAnswer::Refused => Err(refuse("the owner refused these edits in the editor")),
-            EditorAnswer::Failed { message } => Err(refuse(message)),
-            other => Err(refuse(format!("the editor answered {other:?} to a write"))),
+            EditorAnswer::Refused => Err(refused("the owner refused these edits in the editor")),
+            EditorAnswer::Failed { message } => Err(unsure(message)),
+            other => Err(unsure(format!("the editor answered {other:?} to a write"))),
         }
     }
 }
@@ -628,24 +632,24 @@ impl EditorTool {
     async fn run(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let folder = folder(&self.live, ctx)?;
         if !folder.terminal {
-            return Err(refuse("this editor offers no terminal"));
+            return Err(refused("this editor offers no terminal"));
         }
         let command = input
             .get("command")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|command| !command.is_empty())
-            .ok_or_else(|| refuse("`command` is the program to run"))?
+            .ok_or_else(|| refused("`command` is the program to run"))?
             .to_owned();
         let args: Vec<String> = match input.get("args") {
             None | Some(Value::Null) => Vec::new(),
             Some(args) => serde_json::from_value(args.clone())
-                .map_err(|_| refuse("`args` is a list of strings"))?,
+                .map_err(|_| refused("`args` is a list of strings"))?,
         };
         let chars =
             command.chars().count() + args.iter().map(|a| a.chars().count() + 1).sum::<usize>();
         if chars > MAX_COMMAND_CHARS {
-            return Err(refuse(format!(
+            return Err(refused(format!(
                 "the command line holds {chars} characters, over {MAX_COMMAND_CHARS}"
             )));
         }
@@ -664,9 +668,9 @@ impl EditorTool {
                 "output": tail(&output, MAX_OUTPUT_CHARS),
                 "output_cut": truncated || output.chars().count() > MAX_OUTPUT_CHARS,
             })),
-            EditorAnswer::Refused => Err(refuse("the owner refused this command in the editor")),
-            EditorAnswer::Failed { message } => Err(refuse(message)),
-            other => Err(refuse(format!(
+            EditorAnswer::Refused => Err(refused("the owner refused this command in the editor")),
+            EditorAnswer::Failed { message } => Err(unsure(message)),
+            other => Err(unsure(format!(
                 "the editor answered {other:?} to a command"
             ))),
         }

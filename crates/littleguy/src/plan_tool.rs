@@ -26,11 +26,12 @@ use autumn_harvest_agent::reversibility::{
 };
 use autumn_harvest_agent::{AgentError, Tool, ToolContext, ToolEffect};
 use littleguy_core::call_key;
+use littleguy_core::refusal::as_refusal;
 use littleguy_core::wake_undo::Step;
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
-use crate::plans::{as_refusal, executed, id, now_ms, object, refuse, text};
+use crate::plans::{executed, id, now_ms, object, refuse, text};
 use crate::tool_input::{flag, optional_whole};
 
 /// The prefix of the target of an idea.

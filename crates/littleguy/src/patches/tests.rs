@@ -249,6 +249,7 @@ async fn a_revision_moves_the_branch_of_its_pr_forward() {
         .await
         .unwrap_err();
     assert!(wrong.to_string().contains(&head), "{wrong}");
+    assert_eq!(wrong.kind(), autumn_harvest_agent::ErrorKind::Refused);
     let revision = rig
         .propose(
             json!({
@@ -345,6 +346,13 @@ async fn a_secret_or_a_ci_path_never_becomes_a_patch() {
         .await
         .unwrap_err();
     assert!(bad_base.to_string().contains("40"), "{bad_base}");
+    let no_patch = rig
+        .call("withdraw_patch", json!({"id": 99}), "c4")
+        .await
+        .unwrap_err();
+    for error in [&refused, &ci, &bad_base, &no_patch] {
+        assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
+    }
     assert_eq!(rig.patches.stores.patches().unwrap().len(), 0);
 }
 
@@ -492,6 +500,11 @@ async fn a_link_of_the_wrong_type_is_refused() {
         assert!(
             error.message().contains(&format!("`{field}`")),
             "{field}={value}: {error}"
+        );
+        assert_eq!(
+            error.kind(),
+            autumn_harvest_agent::ErrorKind::Refused,
+            "{field}"
         );
     }
     assert_eq!(rig.patches.stores.patches().unwrap().len(), 0);

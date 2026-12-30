@@ -354,6 +354,8 @@ async fn a_brief_that_retries_across_a_memory_pass_still_writes() {
         pass: String::from("pass-1"),
         prompt: String::from("One fact."),
         room: None,
+        keys: Vec::new(),
+        reflects: true,
     });
     settle(&mut daemon).await;
     retry(&mut daemon, &model, &clock, "2026-11-14T08:00:30Z").await;

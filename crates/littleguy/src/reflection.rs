@@ -22,6 +22,9 @@
 //! the pass lacks. A dropped edit consumes its sources, so the prompt says
 //! that no pass sends it again. The engine names a dropped edit by the hash
 //! of its target, and the daemon matches that hash to the edit that it sent.
+//!
+//! With skills on, the prompt also lists the longest runs behind the passes
+//! and asks for a skill (ADR `a-reflection-sees-the-long-runs`).
 
 use std::fmt::Write as _;
 use std::str::FromStr;
@@ -29,7 +32,9 @@ use std::str::FromStr;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use autumn_harvest_agent::consolidate::{FactVerb, PassFact};
 use autumn_harvest_agent::episode::fact_hash;
-use autumn_harvest_agent::{ConsolidationReport, ConsolidationStop};
+use autumn_harvest_agent::{
+    ChatMessage, ChatRole, ConsolidationReport, ConsolidationStop, ContentPart,
+};
 use autumn_harvest_sqlite::{ExecutionOutcome, SqliteRuntime};
 use jiff::Timestamp;
 
@@ -100,6 +105,8 @@ pub struct Pass {
     pub episodes: u64,
     /// The ids of the episodes that it read.
     pub episode_ids: Vec<String>,
+    /// The text of each episode that it read: the answer of one op.
+    pub answers: Vec<String>,
     /// The pass marked its episodes as consolidated. An unmarked episode
     /// stays pending, so the next pass reads it again.
     pub marked: bool,
@@ -165,6 +172,7 @@ pub fn read_pass(rt: &SqliteRuntime, exec: &str) -> anyhow::Result<Pass> {
                 output,
             } if read == Some(activity_id) => {
                 pass.episode_ids = strings(&output["episodes"], "id");
+                pass.answers = strings(&output["episodes"], "text");
             }
             WorkflowEvent::ActivityScheduled { name, input, .. }
                 if name == WRITE_ACTIVITY && (report.facts_written > 0 || removed > 0) =>
@@ -179,6 +187,23 @@ pub fn read_pass(rt: &SqliteRuntime, exec: &str) -> anyhow::Result<Pass> {
         }
     }
     Ok(pass)
+}
+
+/// The tick log row of a pass that failed.
+#[cfg(feature = "self-debug")]
+pub const FAILED: &str = "skipped: the consolidation pass failed, so its episodes wait for \
+     the next pass; no model call";
+
+/// Why the pass `exec` failed, on one line.
+#[must_use]
+pub fn failure_of(rt: &SqliteRuntime, exec: &str) -> String {
+    let outcome = ExecutionId::from_str(exec)
+        .ok()
+        .and_then(|id| rt.outcome(id).ok());
+    match outcome {
+        Some(ExecutionOutcome::Failed(error)) => one_line(&error),
+        _ => String::from("the reason does not read"),
+    }
 }
 
 /// The adds and the edits in the fact list of a write input.
@@ -349,19 +374,144 @@ fn tally(parts: &[(u64, &str)]) -> String {
     }
 }
 
+/// The fewest tool calls of a run that the prompt lists.
+const LONG_CALLS: u64 = 5;
+
+/// How many runs the prompt lists.
+const LONG_RUNS: usize = 3;
+
+/// The most characters of an answer in the list.
+const ANSWER_CHARS: usize = 160;
+
+/// One run behind a pass, with the tools that it called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongRun {
+    /// How many tools it called.
+    pub calls: u64,
+    /// Each tool with its count, the most called first.
+    pub tools: Vec<(String, u64)>,
+    /// Its answer, on one line.
+    pub answer: String,
+}
+
+/// The longest runs of `transcript` whose answer is an episode of `passes`,
+/// the longest first.
+///
+/// An episode has the answer of its op, but no tool call. So each episode
+/// takes the newest turn that ended with its answer, once.
+#[must_use]
+pub fn long_runs(passes: &[Pass], transcript: &[ChatMessage]) -> Vec<LongRun> {
+    let mut turns = turns_of(transcript);
+    let mut runs = Vec::new();
+    // The passes are newest first, and the episodes of each oldest first.
+    for answer in passes.iter().flat_map(|pass| pass.answers.iter().rev()) {
+        let answer = one_line(answer);
+        if let Some(at) = turns.iter().rposition(|turn| turn.answer == answer) {
+            runs.push(turns.remove(at));
+        }
+    }
+    runs.retain(|run| run.calls >= LONG_CALLS);
+    // The sort is stable, so the newest of two equal runs comes first.
+    runs.sort_by_key(|run| std::cmp::Reverse(run.calls));
+    runs.truncate(LONG_RUNS);
+    runs
+}
+
+/// Each turn of `transcript` that has an answer, oldest first.
+fn turns_of(transcript: &[ChatMessage]) -> Vec<LongRun> {
+    let mut turns = Vec::new();
+    for message in transcript {
+        if crate::engine_note::opens_turn(message) {
+            turns.push(LongRun {
+                calls: 0,
+                tools: Vec::new(),
+                answer: String::new(),
+            });
+        }
+        let Some(turn) = turns
+            .last_mut()
+            .filter(|_| message.role == ChatRole::Assistant)
+        else {
+            continue;
+        };
+        let mut said = String::new();
+        for part in &message.content {
+            match part {
+                ContentPart::Text(text) => said.push_str(text),
+                ContentPart::ToolCall { name, .. } => {
+                    turn.calls += 1;
+                    match turn.tools.iter_mut().find(|(tool, _)| tool == name) {
+                        Some((_, calls)) => *calls += 1,
+                        None => turn.tools.push((name.clone(), 1)),
+                    }
+                }
+                ContentPart::ToolResult { .. } => {}
+            }
+        }
+        let said = one_line(&said);
+        if !said.is_empty() {
+            turn.answer = said;
+        }
+    }
+    for turn in &mut turns {
+        turn.tools
+            .sort_by_key(|(_, calls)| std::cmp::Reverse(*calls));
+    }
+    turns.retain(|turn| !turn.answer.is_empty());
+    turns
+}
+
+/// The section on `runs`, or `None` when there is none.
+#[must_use]
+pub fn runs_section(runs: &[LongRun]) -> Option<String> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut text = String::from("Your longest runs behind these passes:\n");
+    for run in runs {
+        let tools: Vec<String> = run
+            .tools
+            .iter()
+            .map(|(name, calls)| format!("{name} {calls}"))
+            .collect();
+        let mut answer: String = run.answer.chars().take(ANSWER_CHARS).collect();
+        if answer.len() < run.answer.len() {
+            answer.push_str("...");
+        }
+        let _ = writeln!(
+            text,
+            "- {} ({}). It ended: \"{answer}\"",
+            count(run.calls, "tool call"),
+            tools.join(", ")
+        );
+    }
+    text.push_str(
+        "Ask of each one: will such a task come again, and would a skill make it shorter? If \
+         both are true, draft the skill with propose_skill from the steps that worked, or \
+         revise the skill that covers it. If no task repeats, draft none.",
+    );
+    Some(text)
+}
+
 /// The prompt of the reflection on `passes`, or `None` when they sent no
 /// fact and no edit, so there is nothing to reflect on.
 #[cfg(test)]
 #[must_use]
 pub fn prompt(passes: &[Pass]) -> Option<String> {
-    prompt_with(passes, None, false)
+    prompt_with(passes, &[], None, false)
 }
 
 /// [`prompt`], with `extra` before what to do, such as the clean-up of a
-/// full block (ADR `memory-makes-room`). It asks for a skill draft only
-/// with `skills`, when the assistant has the tool for one.
+/// full block (ADR `memory-makes-room`). It asks for a skill draft, and
+/// lists `runs`, only with `skills`, when the assistant has the tool for
+/// one.
 #[must_use]
-pub fn prompt_with(passes: &[Pass], extra: Option<&str>, skills: bool) -> Option<String> {
+pub fn prompt_with(
+    passes: &[Pass],
+    runs: &[LongRun],
+    extra: Option<&str>,
+    skills: bool,
+) -> Option<String> {
     let facts: Vec<&String> = passes.iter().flat_map(|pass| &pass.facts).collect();
     let edits: Vec<&Edit> = passes.iter().flat_map(|pass| &pass.edits).collect();
     if facts.is_empty() && edits.is_empty() {
@@ -401,6 +551,10 @@ pub fn prompt_with(passes: &[Pass], extra: Option<&str>, skills: bool) -> Option
     }
     text.push_str(MEMORY_NOTE);
     text.push('\n');
+    if let Some(runs) = runs_section(runs).filter(|_| skills) {
+        text.push_str(&runs);
+        text.push('\n');
+    }
     if let Some(extra) = extra {
         text.push_str(extra);
         text.push('\n');
@@ -446,6 +600,7 @@ mod tests {
             started: None,
             episodes: ids.len() as u64,
             episode_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            answers: Vec::new(),
             marked: stop == "completed",
             refused: 0,
             refusals: Vec::new(),
@@ -455,6 +610,90 @@ mod tests {
             edit_drops: Vec::new(),
             stop: stop.to_owned(),
         }
+    }
+
+    /// A turn: a message, then `tools` calls, then `answer`.
+    fn turn(asked: &str, tools: &[&str], answer: &str) -> Vec<ChatMessage> {
+        let mut messages = vec![ChatMessage::text(ChatRole::User, asked)];
+        messages.extend(tools.iter().map(|name| ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: String::from("c"),
+                name: (*name).to_owned(),
+                arguments: serde_json::json!({}),
+            }],
+        }));
+        messages.push(ChatMessage::text(ChatRole::Assistant, answer));
+        messages
+    }
+
+    fn answered(answers: &[&str]) -> Pass {
+        Pass {
+            answers: answers.iter().map(|text| (*text).to_owned()).collect(),
+            ..pass("p-1", &["a:s1"], &["a fact"], "completed")
+        }
+    }
+
+    #[test]
+    fn the_long_runs_are_the_episodes_with_the_most_tool_calls() {
+        let transcript = [
+            turn("old", &["old_tool"; 9], "An older run."),
+            turn(
+                "release",
+                &["run_code", "read_file", "run_code", "run_code", "web_fetch"],
+                "Released\n0.4.",
+            ),
+            turn("short", &["run_code"], "Short."),
+            turn("triage", &["read_file"; 12], "Triaged."),
+        ]
+        .concat();
+        let runs = long_runs(
+            &[answered(&["Released\n0.4.", "Short.", "Triaged.", "Gone."])],
+            &transcript,
+        );
+        // The old run is no episode of the pass, and one call is not long.
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!((runs[0].calls, runs[0].answer.as_str()), (12, "Triaged."));
+        assert_eq!(runs[1].tools[0], (String::from("run_code"), 3));
+        let text = prompt_with(&[answered(&[])], &runs, None, true).unwrap();
+        assert!(
+            text.contains("- 12 tool calls (read_file 12). It ended: \"Triaged.\""),
+            "{text}"
+        );
+        assert!(text.contains(
+            "- 5 tool calls (run_code 3, read_file 1, web_fetch 1). It ended: \"Released 0.4.\""
+        ));
+        assert!(text.contains("draft the skill with propose_skill"));
+        // Without skills there is no tool for a draft.
+        let text = prompt_with(&[answered(&[])], &runs, None, false).unwrap();
+        assert!(!text.contains("longest runs"), "{text}");
+    }
+
+    #[test]
+    fn one_turn_matches_one_episode_and_the_newest_wins() {
+        let transcript = [
+            turn("one", &["old_tool"; 6], "HEARTBEAT_OK"),
+            turn("two", &["new_tool"; 5], "HEARTBEAT_OK"),
+        ]
+        .concat();
+        let one = long_runs(&[answered(&["HEARTBEAT_OK"])], &transcript);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].tools, [(String::from("new_tool"), 5)]);
+        let all = long_runs(&[answered(&["HEARTBEAT_OK"; 3])], &transcript);
+        assert_eq!(all.len(), 2, "no turn counts twice");
+    }
+
+    #[test]
+    fn the_list_is_short_and_clips_an_answer_between_characters() {
+        let answer = "\u{e9}".repeat(ANSWER_CHARS + 1);
+        let transcript: Vec<ChatMessage> = (0..5)
+            .flat_map(|_| turn("again", &["run_code"; 5], &answer))
+            .collect();
+        let runs = long_runs(&[answered(&[answer.as_str(); 5])], &transcript);
+        assert_eq!(runs.len(), LONG_RUNS);
+        let text = runs_section(&runs).unwrap();
+        assert!(text.contains(&format!("\"{}...\"", "\u{e9}".repeat(ANSWER_CHARS))));
+        assert_eq!(runs_section(&[]), None);
     }
 
     #[test]
@@ -584,16 +823,16 @@ mod tests {
     fn the_prompt_asks_for_a_skill_only_when_the_skills_are_on() {
         let done = pass("pass-a", &["r:s0"], &["mark likes tea"], "completed");
         let passes = [done];
-        let on = prompt_with(&passes, None, true).unwrap();
+        let on = prompt_with(&passes, &[], None, true).unwrap();
         assert!(on.contains("propose_skill"), "{on}");
-        let off = prompt_with(&passes, None, false).unwrap();
+        let off = prompt_with(&passes, &[], None, false).unwrap();
         assert!(!off.contains("propose_skill"), "{off}");
     }
 
     #[test]
     fn an_extra_section_comes_before_what_to_do() {
         let done = pass("pass-a", &["r:s0"], &["mark likes tea"], "completed");
-        let text = prompt_with(&[done], Some("Make room."), false).unwrap();
+        let text = prompt_with(&[done], &[], Some("Make room."), false).unwrap();
         let extra = text.find("Make room.\n").expect("the extra section");
         assert!(extra > text.find(MEMORY_NOTE).unwrap());
         assert!(text.ends_with(crate::wake::REFLECT_PROMPT));

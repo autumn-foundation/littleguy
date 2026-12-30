@@ -3,7 +3,10 @@
 
 use std::sync::atomic::Ordering;
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ChatRequest, ChatResponse, ErrorKind};
+#[cfg(feature = "self-debug")]
+use autumn_harvest_agent::ErrorKind;
+#[cfg(any(feature = "self-debug", feature = "refine"))]
+use autumn_harvest_agent::{AgentError, BoxFuture, ChatRequest, ChatResponse};
 
 use super::*;
 
@@ -28,6 +31,7 @@ fn planned(daemon: &Daemon) -> Option<String> {
 }
 
 /// Runs `sql` on the store of `dir`, as a fault from outside.
+#[cfg(feature = "memory-cleanup")]
 fn fault(dir: &Path, sql: &str) {
     rusqlite::Connection::open(crate::memory::path_for(&dir.join("lg.db")))
         .unwrap()
@@ -121,9 +125,11 @@ async fn a_second_pass_joins_the_reflection_that_waits() {
 }
 
 /// A model that refuses each consolidation pass.
+#[cfg(feature = "self-debug")]
 #[derive(Debug, Default)]
 struct RefusedPass(MemoryModel);
 
+#[cfg(feature = "self-debug")]
 impl AgentModel for RefusedPass {
     fn chat<'a>(
         &'a self,

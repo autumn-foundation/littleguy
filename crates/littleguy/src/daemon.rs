@@ -2098,7 +2098,15 @@ impl Daemon {
     }
 
     /// Sets the clock of the daemon and of its runtime. A test seam.
-    #[cfg(all(test, any(feature = "discord", feature = "sandbox", feature = "clock")))]
+    #[cfg(all(
+        test,
+        any(
+            feature = "discord",
+            feature = "sandbox",
+            feature = "clock",
+            feature = "reflection"
+        )
+    ))]
     fn with_clock(mut self, clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         let clock: Clock = Arc::new(clock);
         let runtime = Arc::clone(&clock);
@@ -3917,14 +3925,6 @@ impl Daemon {
     ///
     /// Returns an error when the runtime or the store cannot read.
     #[cfg(feature = "reflection")]
-    #[cfg_attr(
-        not(feature = "memory-cleanup"),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "only the clean-up build loads the blocks"
-        )
-    )]
     async fn notice_passes(&mut self) -> Result<()> {
         let config = &self.kit.config;
         let reflect = config.memory.enabled && config.memory.reflect && config.tools.plans;
@@ -10911,9 +10911,9 @@ mod tests {
         assert!(!trails(i64::MIN, i64::MAX));
     }
 
-    #[cfg(all(
-        any(feature = "heartbeat", feature = "reflection"),
-        any(feature = "discord", feature = "sandbox")
+    #[cfg(any(
+        feature = "reflection",
+        all(feature = "heartbeat", any(feature = "discord", feature = "sandbox"))
     ))]
     fn armed(daemon: &Daemon) -> Option<Timestamp> {
         daemon
@@ -10923,9 +10923,9 @@ mod tests {
             .map(|(at, _)| at)
     }
 
-    #[cfg(all(
-        any(feature = "heartbeat", feature = "reflection"),
-        any(feature = "discord", feature = "sandbox")
+    #[cfg(any(
+        feature = "reflection",
+        all(feature = "heartbeat", any(feature = "discord", feature = "sandbox"))
     ))]
     fn utc(text: &str) -> Timestamp {
         text.parse::<Timestamp>().unwrap()
@@ -12352,7 +12352,7 @@ mod tests {
         assert_eq!(earlier(None, None), None);
     }
 
-    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(any(feature = "discord", feature = "sandbox", feature = "reflection"))]
     /// Ticks until `done` holds, at most twenty times.
     async fn tick_until(daemon: &mut Daemon, done: impl Fn() -> bool) {
         for _ in 0..20 {
@@ -12364,11 +12364,11 @@ mod tests {
     }
 
     /// A clock that a test moves by hand.
-    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(any(feature = "discord", feature = "sandbox", feature = "reflection"))]
     #[derive(Clone)]
     struct HandClock(Arc<std::sync::atomic::AtomicI64>);
 
-    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(any(feature = "discord", feature = "sandbox", feature = "reflection"))]
     impl HandClock {
         fn at(text: &str) -> Self {
             let clock = Self(Arc::new(std::sync::atomic::AtomicI64::new(0)));

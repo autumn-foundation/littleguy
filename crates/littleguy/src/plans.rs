@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use autumn_harvest_agent::Tool;
-#[cfg(any(feature = "plans", feature = "followups"))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::ToolContext;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::flow::labels;

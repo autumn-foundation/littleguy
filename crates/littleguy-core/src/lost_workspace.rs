@@ -16,7 +16,8 @@
 ///
 /// - `present`: the head is in the store.
 /// - `head`: the generation of the head.
-/// - `newest`: the highest generation of a snapshot in the store.
+/// - `newest`: the highest generation of a snapshot in the store that this
+///   assistant saved. One of another database proves nothing (issue #678).
 #[must_use]
 pub const fn lost(present: bool, head: u64, newest: Option<u64>) -> bool {
     // mirror-begin lost

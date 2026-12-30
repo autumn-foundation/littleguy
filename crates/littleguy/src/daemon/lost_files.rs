@@ -6,20 +6,27 @@
 //! new disk has a state that names a snapshot that is not there. Then each
 //! file tool fails, a write too, and the op ends with no answer. The engine
 //! never repairs that itself.
+//!
+//! Before issue #678, the databases of one folder shared `workspace/`. So a
+//! start also brings the files of its database to the folder of its own,
+//! and spares the files of another one (ADR
+//! `each-database-has-its-own-workspace`).
+
+use std::collections::BTreeSet;
+use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use autumn_harvest_agent::{AgentOp, Control, WorkspaceMount, WorkspaceRef, sqlite};
+use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest_agent::{
+    AGENT_WORKFLOW_NAME, AgentError, AgentOp, Control, WorkspaceMount, WorkspaceRef,
+    WorkspaceStore, sqlite,
+};
 
 #[cfg(feature = "followups")]
 use littleguy_core::SubthreadId;
 
 use super::Daemon;
-
-/// The name of the folder that keeps the other snapshots of generation
-/// `generation`, beside `workspace/`.
-fn aside_name(generation: u64) -> String {
-    format!("{}.before-{generation:016x}", crate::tools::WORKSPACE_DIR)
-}
+use crate::workspace_blobs::Known;
 
 /// What the main chat reads about the loss of `head`, the workspace of the
 /// side thread `thread` or its own.
@@ -47,7 +54,116 @@ fn note(head: &WorkspaceRef, thread: Option<SubthreadId>) -> String {
     )
 }
 
+/// Copies each snapshot of `scope` in `store` to the folder of `generation`
+/// beside `folder`, the workspace.
+async fn keep_aside(
+    store: &WorkspaceStore,
+    scope: &str,
+    folder: &Path,
+    generation: u64,
+) -> Result<()> {
+    let aside = crate::tools::workspace_aside(folder, generation);
+    crate::paths::private_folder(&aside)?;
+    let copied = crate::workspace_blobs::copy_aside(store, scope, aside.clone())
+        .await
+        .context("keeping the other snapshots of the workspace")?;
+    if copied > 0 {
+        tracing::warn!(
+            copied,
+            folder = %aside.display(),
+            "other snapshots of the workspace are kept here"
+        );
+    }
+    Ok(())
+}
+
+/// Brings the files of the database `db` to the folder of its own, and
+/// spares the files of another database that are in it. `ours` says which
+/// digests the run of the assistant recorded.
+async fn bring_workspace(
+    db: &Path,
+    scope: &str,
+    codecs: PayloadCodecs,
+    known: Known<'_>,
+    ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
+) -> Result<()> {
+    let folder = crate::tools::workspace_for(db);
+    let mut others =
+        crate::tools::workspaces_beside(db).context("looking for the workspace folders")?;
+    others.retain(|other| other.file_name() != folder.file_name());
+    let copied = crate::workspace_blobs::bring(&folder, &others, scope, known, ours).await?;
+    if copied > 0 {
+        tracing::info!(
+            copied,
+            folder = %folder.display(),
+            "the workspace files of this database are now in the folder of its own"
+        );
+    }
+    // The first write deletes each older snapshot. With no head, one that
+    // the run did not record can be the only copy of the files of another
+    // database.
+    if known.head.is_none()
+        && let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, ours).await?
+    {
+        let store = crate::workspace_blobs::reader(folder.clone(), codecs);
+        keep_aside(&store, scope, &folder, newest).await?;
+    }
+    Ok(())
+}
+
 impl Daemon {
+    /// Puts the files of this database in the folder of its own, before the
+    /// first drive. `known` is what the state says about them.
+    ///
+    /// A failure only logs, as in [`Self::mend_workspace`]. The future holds
+    /// no borrow of the daemon, which no other thread may share.
+    pub(super) fn settle_workspace<'a>(
+        &self,
+        known: Known<'a>,
+    ) -> impl Future<Output = ()> + Send + use<'a> {
+        // A side thread is alone in its folder.
+        #[cfg(feature = "subthreads")]
+        let alone = self.kit.seat.is_some();
+        #[cfg(not(feature = "subthreads"))]
+        let alone = false;
+        let db = self.kit.db.clone();
+        let scope = WorkspaceMount::agent_scope(self.assistant().as_str());
+        let codecs = self.kit.keys.workspace_codecs();
+        let ours = self.recorded();
+        async move {
+            if alone {
+                return;
+            }
+            if let Err(error) = bring_workspace(&db, &scope, codecs, known, &ours).await {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "the look for the workspace files of this database failed"
+                );
+            }
+        }
+    }
+
+    /// Finds which digests the run of the assistant recorded. The run
+    /// records each snapshot that a file tool saved.
+    fn recorded(
+        &self,
+    ) -> impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Send + Sync + use<>
+    {
+        let runtime = self.kit.runtime.clone();
+        let id = self.assistant().clone();
+        move |digests| {
+            if digests.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            littleguy_stores::runtime_state::recorded(
+                &runtime,
+                AGENT_WORKFLOW_NAME,
+                id.as_str(),
+                digests,
+            )
+        }
+    }
+
     /// Clears the workspace when its files are gone, so the file tools work
     /// again, and books a wake that tells the owner. `head` is the snapshot
     /// that the state names.
@@ -81,7 +197,7 @@ impl Daemon {
     ///
     /// The reset deletes each older snapshot. The disk can hold one, such
     /// as after a restore of an old checkpoint of the disk. It is then the
-    /// best copy that is left, so a copy of each goes beside the workspace
+    /// best copy that is left. It can also be of another database. So a copy of each goes beside the workspace
     /// first. A copy that fails stops the reset.
     async fn clear_lost_workspace(&mut self, head: &WorkspaceRef) -> Result<bool> {
         let folder = crate::tools::workspace_for(&self.kit.db);
@@ -89,21 +205,12 @@ impl Daemon {
             crate::workspace_blobs::reader(folder.clone(), self.kit.keys.workspace_codecs());
         let id = self.assistant().clone();
         let scope = WorkspaceMount::agent_scope(id.as_str());
-        let found = crate::workspace_blobs::find(&store, &scope, head).await?;
+        let found = crate::workspace_blobs::find(&store, &scope, head, &self.recorded()).await?;
         if !found.lost {
             return Ok(false);
         }
         if found.others {
-            let aside = folder.with_file_name(aside_name(head.generation));
-            crate::paths::private_folder(&aside)?;
-            let copied = crate::workspace_blobs::copy_aside(&store, &scope, aside.clone())
-                .await
-                .context("keeping the older snapshots of the workspace")?;
-            tracing::warn!(
-                copied,
-                folder = %aside.display(),
-                "older snapshots of the workspace are kept here"
-            );
+            keep_aside(&store, &scope, &folder, head.generation).await?;
         }
         // One loss of one head clears once, also when a start dies here.
         let key = format!("workspace-lost:{}", head.key());

@@ -697,7 +697,9 @@ tools = []                      # more tools, such as "fleet__fleet_chat"
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
-  survive a restart. With `LG_SAN_MATEO_KEY` they are encrypted on disk
+  survive a restart. A database with another name, such as `--db one.db`,
+  has its own folder, `one.db.workspace/`
+  ([ADR](docs/adr/each-database-has-its-own-workspace.md)). With `LG_SAN_MATEO_KEY` they are encrypted on disk
   (see [House keys](#house-keys)). A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
   whose path it forgot. It reads no note: `read_note` with a query
@@ -1472,7 +1474,9 @@ the op, as the first tick of
   conversation of `lg serve` by accident. An op is durable, so a task
   that `--timeout` or a signal cut in a model call is not lost on a kept
   `--db`: the next task there finishes it first. That takes time, which
-  counts toward the `--timeout` of the next task, and tokens.
+  counts toward the `--timeout` of the next task, and tokens. Two databases
+  in one folder keep their own conversation and workspace files. They share
+  the memory, the pairings and the house keys of that folder.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -2647,8 +2651,9 @@ The ring also encrypts the workspace. The first start with
 `workspace-key`. Each new snapshot in `workspace/` is then encrypted, and
 an older plain one is encrypted when a file tool first reads it. So keep
 `house-keys.json` and `workspace/` together in a backup: without the key,
-the files are lost. `lg keys remove workspace-key` refuses while
-`workspace/` exists or an `lg` runs. An `lg` from before this change cannot read an
+the files are lost. One key serves each database of the folder.
+`lg keys remove workspace-key` refuses while a workspace folder exists
+there or an `lg` runs. An `lg` from before this change cannot read an
 encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
 and the log says so
 ([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).

@@ -174,10 +174,6 @@ async fn started(db: &Path) -> Daemon {
     daemon
 }
 
-fn one(path: &str) -> Result<Vec<String>, String> {
-    Ok(vec![path.to_owned()])
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn two_databases_in_one_folder_keep_their_own_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -186,7 +182,10 @@ async fn two_databases_in_one_folder_keep_their_own_files() {
     save(&mut open(&second), "w-2", "b.md").await;
     save(&mut open(&home), "w-3", "c.md").await;
     for (db, path) in [(&first, "a.md"), (&second, "b.md"), (&home, "c.md")] {
-        assert_eq!(paths(&mut started(db).await).await, one(path));
+        assert_eq!(
+            paths(&mut started(db).await).await,
+            Ok(vec![String::from(path)])
+        );
     }
 }
 
@@ -204,7 +203,7 @@ async fn the_files_of_a_shared_folder_come_to_the_folder_of_their_database() {
     assert_eq!(paths(&mut started(&other).await).await, Ok(Vec::new()));
 
     let mut daemon = started(&db).await;
-    assert_eq!(paths(&mut daemon).await, one("a.md"));
+    assert_eq!(paths(&mut daemon).await, Ok(vec![String::from("a.md")]));
     save(&mut daemon, "w-2", "b.md").await;
     drop(daemon);
     assert_eq!(
@@ -224,7 +223,10 @@ async fn equal_files_of_two_databases_come_to_both() {
     std::fs::remove_dir_all(crate::tools::workspace_for(&first)).unwrap();
     share(&second);
     for db in [&first, &second] {
-        assert_eq!(paths(&mut started(db).await).await, one("a.md"));
+        assert_eq!(
+            paths(&mut started(db).await).await,
+            Ok(vec![String::from("a.md")])
+        );
     }
 }
 
@@ -241,7 +243,10 @@ async fn a_renamed_database_keeps_its_files() {
         }
     }
     assert!(new.exists());
-    assert_eq!(paths(&mut started(&new).await).await, one("a.md"));
+    assert_eq!(
+        paths(&mut started(&new).await).await,
+        Ok(vec![String::from("a.md")])
+    );
 }
 
 /// Before issue #678, the last database that wrote left the only snapshot.
@@ -259,9 +264,12 @@ async fn the_database_that_lost_its_files_works_again_and_spares_the_other() {
     let mut daemon = started(&home).await;
     assert_eq!(paths(&mut daemon).await, Ok(Vec::new()));
     save(&mut daemon, "w-3", "c.md").await;
-    assert_eq!(paths(&mut daemon).await, one("c.md"));
+    assert_eq!(paths(&mut daemon).await, Ok(vec![String::from("c.md")]));
     drop(daemon);
-    assert_eq!(paths(&mut started(&other).await).await, one("b.md"));
+    assert_eq!(
+        paths(&mut started(&other).await).await,
+        Ok(vec![String::from("b.md")])
+    );
 }
 
 /// The first write of `lg.db` deletes each older snapshot of `workspace/`.
@@ -275,7 +283,10 @@ async fn the_first_write_of_lg_db_spares_the_files_of_another_database() {
 
     let mut daemon = started(&home).await;
     save(&mut daemon, "w-2", "c.md").await;
-    assert_eq!(paths(&mut daemon).await, one("c.md"));
+    assert_eq!(paths(&mut daemon).await, Ok(vec![String::from("c.md")]));
     drop(daemon);
-    assert_eq!(paths(&mut started(&other).await).await, one("b.md"));
+    assert_eq!(
+        paths(&mut started(&other).await).await,
+        Ok(vec![String::from("b.md")])
+    );
 }

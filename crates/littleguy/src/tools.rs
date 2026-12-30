@@ -6,7 +6,7 @@
 //! environment (ADR 0040). The key never goes in the config file, and the
 //! log never shows it.
 //!
-//! The workspace lives in [`WORKSPACE_DIR`] beside the database. The engine
+//! The workspace lives beside the database ([`workspace_for`]). The engine
 //! saves each change of a successful tool call there as a snapshot, so the
 //! files survive a restart. [`crate::workspace_blobs`] opens the store.
 
@@ -143,15 +143,76 @@ pub(crate) use forward_tool;
 /// The variable that holds the Brave Search API key.
 pub const SEARCH_KEY_ENV: &str = "LG_BRAVE_API_KEY";
 
-/// The folder of the workspace snapshots, beside the database.
+/// The folder of the workspace snapshots of [`HOME_DB`], beside it. Before
+/// issue #678 it was the folder of each database there.
 pub const WORKSPACE_DIR: &str = "workspace";
 
-/// The workspace folder beside the database `db`.
+/// The default name of a database.
+const HOME_DB: &str = "lg.db";
+
+/// The end of the workspace folder of each database with another name.
+const OWN_WORKSPACE_END: &str = ".workspace";
+
+/// The workspace folder of the database `db`, beside it: `workspace` for
+/// `lg.db`, and `<name>.workspace` for each other name.
+///
+/// The snapshots of two databases have the same scope, and the engine
+/// deletes each older snapshot of a scope. So no two databases share a
+/// folder (ADR `each-database-has-its-own-workspace`).
 #[must_use]
 pub fn workspace_for(db: &Path) -> PathBuf {
-    db.parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(WORKSPACE_DIR)
+    let name = match db.file_name() {
+        Some(name) if name != HOME_DB => {
+            let mut own = name.to_owned();
+            own.push(OWN_WORKSPACE_END);
+            own
+        }
+        _ => WORKSPACE_DIR.into(),
+    };
+    db.parent().unwrap_or_else(|| Path::new(".")).join(name)
+}
+
+/// The folder that keeps the other snapshots of generation `generation`,
+/// beside the workspace `folder`.
+#[must_use]
+pub fn workspace_aside(folder: &Path, generation: u64) -> PathBuf {
+    let mut name = folder
+        .file_name()
+        .map_or_else(|| WORKSPACE_DIR.into(), std::ffi::OsStr::to_owned);
+    name.push(format!(".before-{generation:016x}"));
+    folder.with_file_name(name)
+}
+
+/// Whether `name` is a name that [`workspace_for`] or [`workspace_aside`]
+/// gives.
+fn is_workspace_name(name: &str) -> bool {
+    let name = name
+        .rsplit_once(".before-")
+        .filter(|(_, tag)| tag.len() == 16 && tag.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map_or(name, |(folder, _)| folder);
+    name == WORKSPACE_DIR || name.ends_with(OWN_WORKSPACE_END)
+}
+
+/// Each workspace folder of a database in the folder of `db`, with the
+/// folders that keep older snapshots, by name.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be read.
+pub fn workspaces_beside(db: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let home = db
+        .parent()
+        .filter(|home| !home.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(home)? {
+        let entry = entry?;
+        if is_workspace_name(&entry.file_name().to_string_lossy()) && entry.path().is_dir() {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// The search key of `keys`, when it is set and not empty.
@@ -682,6 +743,37 @@ mod tests {
     #[test]
     fn a_bare_database_name_keeps_the_workspace_beside_it() {
         assert_eq!(workspace_for(Path::new("lg.db")), Path::new("workspace"));
+        assert_eq!(
+            workspace_for(Path::new("one.db")),
+            Path::new("one.db.workspace")
+        );
+    }
+
+    #[test]
+    fn no_two_databases_of_a_folder_share_a_workspace() {
+        let names = ["lg.db", "lg", "one.db", "one", "one.sqlite", "workspace"];
+        let folders: std::collections::BTreeSet<_> = names
+            .iter()
+            .map(|name| workspace_for(&Path::new("/d").join(name)))
+            .collect();
+        assert_eq!(folders.len(), names.len(), "{folders:?}");
+    }
+
+    #[test]
+    fn the_workspaces_of_a_folder_are_found_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("one.db");
+        let own = workspace_for(&db);
+        let shared = dir.path().join(WORKSPACE_DIR);
+        let aside = workspace_aside(&shared, 7);
+        for folder in [&own, &shared, &aside] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        for other in ["workspace.old", "workspaces", "skills", "a.before-1"] {
+            std::fs::create_dir(dir.path().join(other)).unwrap();
+        }
+        std::fs::write(dir.path().join("two.db.workspace"), "a file").unwrap();
+        assert_eq!(workspaces_beside(&db).unwrap(), [own, shared, aside]);
     }
 
     #[cfg(feature = "mcp")]

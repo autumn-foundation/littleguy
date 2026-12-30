@@ -68,8 +68,9 @@ Two causes give that error.
   `[durability]`. With it, they ship and come back
   ([ADR](the-workspace-ships-to-the-replica.md)), and this decision stays as
   the fallback.
-- Two databases in one folder still share `workspace/` (issue #678). A
-  start there finds the newer snapshot of the other database and clears
-  nothing. The Files page of the older one then shows those files.
+- Two databases in one folder shared `workspace/` (issue #678). Now each one
+  has its own folder, and a newer snapshot counts only when the run of this
+  database recorded it
+  ([ADR](each-database-has-its-own-workspace.md)).
 - A snapshot that is there and does not decode, such as with a wrong key,
   is not a loss. The start leaves it.

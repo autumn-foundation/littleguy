@@ -3496,12 +3496,20 @@ impl Daemon {
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
-                if let Some(head) = state.as_ref().and_then(|state| state.workspace.as_ref()) {
+                let head = state.as_ref().and_then(|state| state.workspace.as_ref());
+                let generation = state.as_ref().map_or(0, |state| state.workspace_generation);
+                self.settle_workspace(crate::workspace_blobs::Known { head, generation })
+                    .await;
+                if let Some(head) = head {
                     self.mend_workspace(head).await;
                 }
             }
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "no state to read the marks from");
+                // The first drive can start the run, and its first write
+                // deletes each older snapshot.
+                self.settle_workspace(crate::workspace_blobs::Known::default())
+                    .await;
             }
         }
         Ok(())

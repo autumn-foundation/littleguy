@@ -135,6 +135,10 @@ name = "heartbeat_precheck"
 required-features = ["plans"]
 
 [[example]]
+name = "council_fixture"
+required-features = ["council", "scripts"]
+
+[[example]]
 name = "news_fixture"
 
 [[example]]
@@ -180,6 +184,10 @@ required-features = ["history-find"]
 [[test]]
 name = "listing_reads_each_op_once"
 required-features = ["history"]
+
+[[test]]
+name = "council_marks_read_only_what_waits"
+required-features = ["council", "scripts"]
 
 [[test]]
 name = "plans_read_notes_at_once"

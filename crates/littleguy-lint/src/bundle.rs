@@ -1,5 +1,7 @@
 //! The typed prompt: what one model request holds.
 
+use std::fmt;
+
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -16,6 +18,18 @@ pub enum Role {
     Assistant,
     /// A tool result. The API marks it as data.
     Tool,
+}
+
+impl fmt::Display for Role {
+    /// The name of the role in a bundle.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        })
+    }
 }
 
 /// How a part changes from one request to the next.
@@ -103,7 +117,11 @@ impl Tool {
 /// The parts are one list in the order of the request. Two lists, one
 /// static and one volatile, could not show a volatile part that comes too
 /// early.
+///
+/// Another key fails. A raw API request holds its prompt in `system` and
+/// `messages`, and a check that skips them would pass it unread.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptBundle {
     /// The parts of the request, in order.
     #[serde(default)]

@@ -8,9 +8,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// The front matter and the comments.
-static HIDDEN: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?s)\A---\r?\n.*?\n---[ \t]*(?:\r?\n|\z)|<!--.*?-->").ok());
+/// The front matter, with the byte order mark that an editor can put
+/// before it, and the comments.
+static HIDDEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?s)\A\u{feff}?---\r?\n.*?\n---[ \t]*(?:\r?\n|\z)|<!--.*?-->").ok()
+});
 
 /// A code span.
 static CODE_SPAN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"`+[^`\n]*`+").ok());

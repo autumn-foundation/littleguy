@@ -2782,14 +2782,17 @@ cargo run -p littleguy-lint -- compare first.json second.json
 `check` reads a file by its name: `SKILL.md` is a skill, `AGENTS.md` and
 `CLAUDE.md` are project files, `.json` is one captured request, and any
 other file is a system prompt. A folder gives its `SKILL.md`, `AGENTS.md`
-and `CLAUDE.md` files. `compare` reads two captured requests of one
-conversation, and finds what breaks the provider cache. The JSON is a
-`PromptBundle` of `crates/littleguy-lint/src/bundle.rs`. An error exits
-with 1, and a file that does not read with 2.
+and `CLAUDE.md` files. In a hidden folder such as `.claude`, only its own
+files and its `skills` folder count. `compare` reads two captured requests
+of one conversation, and finds an unstable prefix, which breaks the provider
+cache. It does not report a tool or a part that is new or gone: that also
+misses the cache, but it is a real change of the prompt. The JSON is a
+`PromptBundle` of `crates/littleguy-lint/src/bundle.rs`, not a raw API
+request. An error exits with 1, and a file that does not read with 2.
 
 | Rule | Level | It finds |
 |---|---|---|
-| `CACHE001` | error | Text that changes before text that does not |
+| `CACHE001` | error | Text that changes before text that does not, or a static part with another text, place or role in the second request |
 | `CACHE002` | error | Tools in another order, or as other bytes, in the second request |
 | `SEC001` | error | Outside text in the system prompt, or in a user message with no marks |
 | `TOOL001` | error | A choice or a required field that only the text names, or a tool that is not there |

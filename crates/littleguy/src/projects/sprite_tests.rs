@@ -344,8 +344,8 @@ async fn look_at_checkout(state: &Arc<Mutex<State>>, call: &str) {
 
 /// Whether the next call of the op `name` fails. It counts the failure.
 fn fails(state: &Arc<Mutex<State>>, name: &str) -> bool {
-    let mut state = state.lock().unwrap();
-    let left = state.failing.get_mut(name).filter(|left| **left > 0);
+    let failing = &mut state.lock().unwrap().failing;
+    let left = failing.get_mut(name).filter(|left| **left > 0);
     left.is_some_and(|left| {
         *left -= 1;
         true

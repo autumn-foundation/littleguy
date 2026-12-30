@@ -674,7 +674,7 @@ async fn a_refused_note_call_demotes_nothing_and_holds_nothing() {
     assert_eq!(drinks(&daemon), "coffee");
 
     let asked = daemon.handle_request(UID, undo("n4")).await;
-    assert!(matches!(asked, Response::Noted { .. }), "{asked:?}");
+    assert!(matches!(asked, Response::Noted { .. }));
     daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
     assert_eq!(stores.note(&long).unwrap(), None, "the long note is gone");

@@ -180,6 +180,7 @@ pub fn rig_with(
             repo: String::from("acme/app"),
             base: None,
             unattended: ticks,
+            ready_prs: false,
             sprite: false,
         }],
     });
@@ -398,6 +399,47 @@ async fn an_agent_clones_edits_pushes_its_branch_and_opens_a_draft() {
     assert_eq!(body["head"], "lg/mark/fix-b");
     assert_eq!(body["base"], "main");
     assert_eq!(body["draft"], true);
+    assert_eq!(opened["draft"], true);
+}
+
+/// ADR `coding-in-a-project`: with `ready_prs`, a PR opens ready for review,
+/// so a review bot that skips drafts starts by itself.
+#[tokio::test]
+async fn a_project_with_ready_prs_opens_its_prs_ready_for_review() {
+    let rig = rig_with(
+        false,
+        &[],
+        |mut config| {
+            config.projects[0].ready_prs = true;
+            config
+        },
+        |projects| projects,
+    );
+    let status = rig.ok("project_status", json!({})).await;
+    assert_eq!(status["projects"][0]["ready_prs"], true);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["ready_prs"], true);
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "ready", "message": "Add c"}),
+    )
+    .await;
+    let opened = rig
+        .ok(
+            "open_pr",
+            json!({"project": "app", "topic": "ready", "title": "Add c", "body": "b"}),
+        )
+        .await;
+    assert_eq!(opened["draft"], false);
+    let calls = rig.api.calls.lock().unwrap().clone();
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(body["draft"], false);
 }
 
 #[tokio::test]
@@ -1279,6 +1321,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
             repo: String::from("acme/app"),
             base: None,
             unattended: false,
+            ready_prs: false,
             sprite: false,
         }],
     };

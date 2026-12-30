@@ -497,7 +497,7 @@ enum Command {
     #[command(subcommand)]
     Patch(PatchCommand),
     /// List the mutant runs of the pushed branches: the no-gain log. With
-    /// `--open`, open the branch of a no-gain run as a draft PR anyway.
+    /// `--open`, open the branch of a no-gain run as a PR anyway.
     Mutants {
         /// Only the runs of this project.
         #[arg(long, conflicts_with = "open")]

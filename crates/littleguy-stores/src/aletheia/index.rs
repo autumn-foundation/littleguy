@@ -159,13 +159,19 @@ fn move_aside(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The folder that holds `dir`. The parent of a path of one word is the empty
+/// path, and it means the current folder.
+pub(super) fn beside(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// The copies beside `dir`, whose names start with `prefix`.
 fn copies(dir: &Path, prefix: &OsStr) -> io::Result<Vec<PathBuf>> {
-    let Some(parent) = dir.parent() else {
-        return Ok(Vec::new());
-    };
     let mut copies = Vec::new();
-    for entry in std::fs::read_dir(parent)? {
+    for entry in std::fs::read_dir(beside(dir))? {
         let entry = entry?;
         let name = entry.file_name();
         if name

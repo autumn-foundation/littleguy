@@ -768,6 +768,7 @@ mod tests {
             repo: String::from("acme/app"),
             base: None,
             unattended,
+            ready_prs: false,
             sprite: false,
         };
         ProjectTicks::of(&littleguy_core::ProjectsConfig {

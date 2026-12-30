@@ -143,6 +143,12 @@ pub struct Lister {
     /// The remote that keeps the connections of a grant. A grant lists no
     /// connection.
     remote: Option<String>,
+    /// The person whose connections count.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    owner: String,
+    /// The client of the remote that keeps the connections of a grant.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    client: Option<RemoteClient>,
 }
 
 impl std::fmt::Debug for Lister {
@@ -173,6 +179,27 @@ impl Lister {
                 refresh_exhausted: c.refresh_exhausted,
             })
             .collect())
+    }
+
+    /// Whether the owner has a working connection of `integration`. The
+    /// daemon asks at each tick while a call waits for a connect (ADR
+    /// `a-call-waits-for-a-connect`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store does not read, or the remote does
+    /// not answer.
+    #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+    pub async fn has(&self, integration: &str) -> Result<bool> {
+        if let Some(client) = &self.client {
+            // The remote gives a link while the connection is missing.
+            let link = asked(client.connect_link(integration)).await?;
+            return Ok(link.is_none());
+        }
+        let found = find_newest(&self.san, integration, &self.owner)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(found.is_some())
     }
 }
 
@@ -485,9 +512,7 @@ impl Connections {
         })
     }
 
-    /// Whether the owner has a working connection of `integration`. The
-    /// daemon asks at each tick while a call waits for a connect (ADR
-    /// `a-call-waits-for-a-connect`).
+    /// [`Lister::has`], for the daemon.
     ///
     /// # Errors
     ///
@@ -495,15 +520,7 @@ impl Connections {
     /// not answer.
     #[cfg(any(feature = "google", feature = "api"))]
     pub async fn has_connection(&self, integration: &str) -> Result<bool> {
-        if let Keeper::Grant(client) = &self.keeper {
-            // The remote gives a link while the connection is missing.
-            let link = asked(client.connect_link(integration)).await?;
-            return Ok(link.is_none());
-        }
-        let found = find_newest(&self.san, integration, &self.owner)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        Ok(found.is_some())
+        self.lister().has(integration).await
     }
 
     /// Every connection, with no credentials.
@@ -539,6 +556,13 @@ impl Connections {
         Lister {
             san: self.san.clone(),
             remote: matches!(self.keeper, Keeper::Grant(_)).then(|| self.server_url.clone()),
+            #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+            owner: self.owner.clone(),
+            #[cfg(any(feature = "google", feature = "api", feature = "thread-connects"))]
+            client: match &self.keeper {
+                Keeper::Grant(client) => Some(client.as_ref().clone()),
+                Keeper::Local(_) | Keeper::Bearer => None,
+            },
         }
     }
 
@@ -764,6 +788,31 @@ async fn move_old(store: &SanMateoStore, old: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The error for a provider that `catalog` lacks. `file` is the catalog file
+/// of the owner. The list of names ends it, so a misspelt name shows.
+fn no_provider(
+    catalog: &Catalog,
+    integration: &IntegrationSettings,
+    file: Option<&Path>,
+) -> String {
+    let fix = file.map_or_else(
+        || {
+            String::from(
+                "write it in a providers.yaml next to lg.toml, and set `catalog = \"providers.yaml\"` under [san_mateo]",
+            )
+        },
+        |file| format!("add it to {}", file.display()),
+    );
+    let mut names: Vec<&str> = catalog.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    format!(
+        "the integration `{}` names the provider `{}`, and the San Mateo catalog has no such provider. Pick one that it has, or {fix} (README.md, OAuth connections). It has: {}",
+        integration.key,
+        integration.provider,
+        names.join(", ")
+    )
+}
+
 /// The catalog of San Mateo: `base`, or the built-in one, with the
 /// providers of the owner's `file` on top. `None` keeps the built-in one.
 fn catalog(file: Option<&Path>, base: Option<Catalog>) -> Result<Option<Catalog>> {
@@ -802,7 +851,12 @@ fn catalog_file(file: &Path) -> Result<Catalog> {
 /// # Errors
 ///
 /// Returns the text of the failure when the store does not read.
-#[cfg(any(feature = "google", feature = "api", feature = "camel-san-mateo"))]
+#[cfg(any(
+    feature = "google",
+    feature = "api",
+    feature = "camel-san-mateo",
+    feature = "thread-connects"
+))]
 async fn find_newest(
     san: &SanMateo,
     integration: &str,
@@ -853,6 +907,15 @@ async fn put_integrations(
     config: &SanMateoConfig,
     secret: &(impl Fn(&str) -> Option<String> + Sync),
 ) -> Result<()> {
+    for integration in &config.integrations {
+        if san.catalog().get(&integration.provider).is_none() {
+            bail!(no_provider(
+                san.catalog(),
+                integration,
+                config.catalog.as_deref()
+            ));
+        }
+    }
     san.apply_integrations(ENVIRONMENT, &config.integrations, secret)
         .await
         .context("applying the integrations of [san_mateo]")?;
@@ -935,6 +998,13 @@ keyed:
     /// Stores a Google connection for `owner`, as a finished connect would.
     pub async fn import_google(connections: &Connections, owner: &str) {
         import(connections, "google", "at-google", owner).await;
+    }
+
+    /// The service of `connections`, for a test that gives the connections
+    /// to a daemon and connects an account later.
+    #[cfg(all(feature = "thread-connects", feature = "api"))]
+    pub fn service(connections: &Connections) -> SanMateo {
+        connections.san.clone()
     }
 
     /// Stores a connection of `integration` with the access token `token`
@@ -1243,6 +1313,61 @@ proxy = { base_url = "https://eu.widgets.example.com" }
         config.catalog = Some(bad);
         let broken = start(&dir.path().join("lg.db"), &config, &fake).await;
         assert!(format!("{:#}", broken.unwrap_err()).contains("bad.yaml"));
+    }
+
+    /// The README block of `[patches]` names `github-pat`, which only the
+    /// file of an earlier step has. A misspelt name fails the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provider_that_the_catalog_lacks_names_the_setting_and_the_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = section("github-pat", None);
+        let fake = MemoryTransport::new();
+        let error = start_builtin(&dir.path().join("a.db"), &config, &fake).await;
+        let error = format!("{:#}", error.unwrap_err());
+        for part in [
+            "`acme`",
+            "`github-pat`",
+            "set `catalog = \"providers.yaml\"` under [san_mateo]",
+            "README.md",
+            "airtable-pat",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        let file = dir.path().join("providers.toml");
+        std::fs::write(
+            &file,
+            "[widgets]\ndisplay_name = \"Widgets\"\nauth_mode = \"API_KEY\"\nproxy = { base_url = \"https://widgets.test\" }\n",
+        )
+        .unwrap();
+        config.catalog = Some(file.clone());
+        let error = start_builtin(&dir.path().join("b.db"), &config, &fake).await;
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(
+            error.contains(&format!("add it to {}", file.display())),
+            "{error}"
+        );
+        assert!(error.contains("widgets"), "{error}");
+    }
+
+    /// [`start`] with the built-in catalog of San Mateo.
+    async fn start_builtin(
+        db: &Path,
+        config: &SanMateoConfig,
+        fake: &MemoryTransport,
+    ) -> Result<Connections> {
+        Connections::start(
+            config,
+            "mark",
+            db,
+            None,
+            KeyRing::from_base64("k1", KEY).unwrap(),
+            |_| None,
+            Hooks {
+                transport: Some(Arc::new(fake.clone())),
+                catalog: None,
+            },
+        )
+        .await
     }
 
     /// The client secret of `LG_ACME_SECRET`. It is long, so a search of

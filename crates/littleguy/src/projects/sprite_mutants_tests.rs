@@ -360,3 +360,19 @@ async fn the_real_tool_finds_the_gain_of_a_real_test() {
     assert_eq!(run.verdict.as_deref(), Some("no_gain"), "{run:?}");
     assert!(run.survivors.iter().any(|name| name.contains("big")));
 }
+
+#[tokio::test]
+async fn the_gate_accepts_a_full_list_but_not_a_prefix() {
+    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
+    let steps = shards(&rig);
+    std::fs::create_dir_all(folder(&fake)).unwrap();
+    let path = folder(&fake).join("list.txt");
+    let mut list = "name\n".repeat(super::MAX_LISTED);
+    std::fs::write(&path, &list).unwrap();
+    let names = steps.names(&run.project, "full").await.unwrap();
+    assert_eq!(names.len(), super::MAX_LISTED);
+    list.push_str("one more");
+    std::fs::write(path, list).unwrap();
+    let result = steps.names(&run.project, "overflow").await;
+    assert!(matches!(result, Err(StepError::Refused(_))));
+}

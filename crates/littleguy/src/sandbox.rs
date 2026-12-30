@@ -328,7 +328,15 @@ fn seatbelt_backend(
     _files: &SandboxFiles,
     _network: bool,
 ) -> Result<Arc<dyn Backend>> {
-    anyhow::bail!("the seatbelt sandbox backend runs only on macOS")
+    let instead = if cfg!(target_os = "linux") {
+        "To isolate code here, use `backend = \"process\"` with `files = \"private\"`, and remove work_dir. Or remove"
+    } else {
+        "Remove"
+    };
+    anyhow::bail!(
+        "the seatbelt sandbox backend runs only on macOS, and this lg runs on {}. {instead} [sandbox] from the config to start without run_code. See Running code in README.md",
+        std::env::consts::OS
+    )
 }
 
 #[cfg(all(feature = "sandbox", not(feature = "host-code")))]
@@ -853,6 +861,39 @@ mod tests {
             files: SandboxFiles::Shared,
             limits,
             env: littleguy_core::RunEnv::default(),
+        }
+    }
+
+    /// The README block for a Mac, pasted on another system.
+    #[cfg(all(feature = "host-code", not(target_os = "macos")))]
+    #[test]
+    fn seatbelt_off_the_mac_names_what_to_write_instead() {
+        let mut settings = config(littleguy_core::SandboxLimits::default());
+        settings.backend = SandboxBackend::Seatbelt {
+            work_dir: PathBuf::from("/tmp"),
+        };
+        settings.files = SandboxFiles::Private {
+            read_only: Vec::new(),
+        };
+        let error = runtime(&settings, &[], &ToolchainWatch::default())
+            .err()
+            .unwrap()
+            .to_string();
+        for part in [
+            "runs only on macOS",
+            std::env::consts::OS,
+            "[sandbox]",
+            "README.md",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        #[cfg(target_os = "linux")]
+        for part in [
+            "use `backend = \"process\"`",
+            "`files = \"private\"`",
+            "work_dir",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
         }
     }
 

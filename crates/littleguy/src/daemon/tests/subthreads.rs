@@ -1190,6 +1190,7 @@ fn app_project(sprite: bool) -> littleguy_core::ProjectsConfig {
             repo: String::from("acme/app"),
             base: None,
             unattended: true,
+            ready_prs: false,
             sprite,
         }],
     }
@@ -1482,6 +1483,9 @@ async fn the_spend_brings_back_the_files_of_the_threads() {
         .await;
     }
 }
+
+#[cfg(all(feature = "thread-connects", feature = "api"))]
+mod connects;
 
 #[cfg(feature = "sandbox")]
 mod asking {

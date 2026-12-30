@@ -358,7 +358,7 @@ async fn a_reload_fails_a_waiting_exchange_at_once() {
     let routed = |prompt: &str| {
         format!(
             "owner = \"mark\"\n[[camel.route]]\nid = \"{ROUTE}\"\nfrom = \"direct:{ROUTE}\"\n\
-             prompt = \"{prompt}\"\nreply = {{ timeout_secs = 30 }}\n"
+             prompt = \"{prompt}\"\nreply = {{ timeout_secs = 120 }}\n"
         )
     };
     std::fs::write(&file, routed("One.")).unwrap();
@@ -396,8 +396,10 @@ async fn a_reload_fails_a_waiting_exchange_at_once() {
     );
     let answer = reload.await.unwrap().unwrap();
     assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    // Only a reload that waits for the exchange takes its 120 seconds. The
+    // owner op and the disk of a slow CI runner take a few.
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(60),
         "the reload waited for the exchange: {:?}",
         started.elapsed()
     );

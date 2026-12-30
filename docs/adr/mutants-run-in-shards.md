@@ -81,7 +81,7 @@ branch again.
 | Keep the gate on the Sprite of the agent for a project with no Sprite | Rejected. It is the fault above. Own Sprites are on by default for a coding agent, so few projects have none. |
 | A Sprite for each shard, side by side | Rejected for now. It ends sooner, but each Sprite needs a full build of both arms first, and each one bills its memory. The shards and their keys would stay the same. |
 | Keep `open_pr` waiting | Rejected. The agent stands still for a verdict that it can act on later. |
-| Update the body of an open PR with the verdict | Not built. The wake and `project_status` hold it. |
+| Update the body of an open PR with the verdict | Not built. The mutant log and `project_status` hold it. zerg lets an agent change no PR. |
 | Lower the priority of the disk on the Sprite of the agent | Rejected. `ionice` had no effect in a test on a cloud machine. |
 
 ## Consequences
@@ -149,3 +149,29 @@ crates that are smaller.
 
 The first steps keep two compilers, because a small project builds in half
 the time and the check of the memory now guards the Sprite.
+
+## Amendment: only a run with no gain wakes the agent
+
+2026-12-29. Mark: the littleguy does not need to read the verdict, because
+code can do that. Code did decide the verdict already, but each run that
+ended woke the agent to hear it. That is a turn of the model.
+
+- **A gain and an unmeasured run wake nobody.** They ask nothing of the
+  agent. The mutant log and `project_status` hold the verdict.
+- **A run with no gain still wakes the agent.** The branch needs a new
+  test, and only the model can write one.
+- **Code writes the verdict into the open PR.** A PR that opens during a
+  run says "still measuring". When the run ends, the runner replaces that
+  line of the body with the verdict and the commit that it measured. A
+  later push of the branch replaces it again. Mark chose this on
+  2026-12-29, and zerg allows it for an open draft of the agent alone (zerg
+  ADR `repos-through-zerg`).
+- **The rest of the body stays.** A person who takes the line out keeps it
+  out. A PR that is ready for review, and one that the owner opened from
+  the no-gain log, keep their text. When the write fails, the mutant log
+  still holds the verdict, and `lg` does not try again.
+- **The bound of the list is 200,000 mutants.** A run on `littleguy` with
+  the older gate failed at a bound of the bytes of the list: 12,187
+  mutants were 22 MB of JSON. The gate now reads one line for each mutant,
+  1.2 MB for the same list. The largest crate that was measured has 46,000
+  mutants, close to the first bound of 50,000.

@@ -1677,6 +1677,7 @@ async fn gated_pr(
         match projects.pr_gate_of(project, &branch, head.trim()).await? {
             gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
             gate::PrGate::Open { run, says } => {
+                let measuring = says.as_deref() == Some(gate::MEASURING);
                 let body = says.map_or_else(
                     || body.to_owned(),
                     |says| format!("{body}\n\n{}", redact(projects, &says)),
@@ -1684,6 +1685,11 @@ async fn gated_pr(
                 let opened = post_pr(projects, project, &branch, title, &body).await?;
                 if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
                     projects.gate_opened(id, url);
+                    // The run can end before the store knows its PR. The
+                    // runner then found no PR to tell.
+                    if measuring {
+                        projects.tell_pr(id).await;
+                    }
                 }
                 Ok(opened)
             }

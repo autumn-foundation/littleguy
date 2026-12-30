@@ -30,7 +30,7 @@ pub struct Remote {
 
 impl Remote {
     /// Answers a GET of `path` with `status` and `body`.
-    fn answer(&self, path: &str, status: u16, body: impl Into<Vec<u8>>) {
+    pub fn answer(&self, path: &str, status: u16, body: impl Into<Vec<u8>>) {
         self.script
             .lock()
             .unwrap()

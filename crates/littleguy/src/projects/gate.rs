@@ -2,10 +2,15 @@
 //!
 //! A push of a branch that changes a test path queues a mutant run. The
 //! runner of [`crate::mutants`] measures it on the project Sprite, and a
-//! wake tells the agent the verdict. Nothing waits for it: `open_pr` opens
-//! the PR while the run measures, and says so in the body. It refuses only
-//! a branch whose run ended with no gain. `project_status` shows the
-//! verdict and the survivors, so the agent can write a test for each one.
+//! wake tells the agent of a run with no gain. Nothing waits for it:
+//! `open_pr` opens the PR while the run measures, and says so in the body.
+//! It refuses only a branch whose run ended with no gain. `project_status`
+//! shows the verdict and the survivors, so the agent can write a test for
+//! each one.
+//!
+//! When a run ends after its PR opened, [`Projects::tell_pr`] writes the
+//! verdict over the line of the gate in the PR body. No turn of the model
+//! does it.
 //!
 //! A project with no project Sprite has no run (ADR
 //! `mutants-run-in-shards`): a build on the Sprite of the agent slows the
@@ -28,6 +33,7 @@ use tokio::sync::Notify;
 
 use super::Projects;
 use super::git::{Git, TempIndex};
+use super::issues::{get_json, write_json};
 use autumn_harvest_agent::AgentError;
 
 /// What the gate needs: the store of the runs, and the bell of the runner.
@@ -42,6 +48,18 @@ pub struct Gate {
 impl std::fmt::Debug for Gate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gate").finish_non_exhaustive()
+    }
+}
+
+impl Gate {
+    /// The PR that the agent opened for the branch of `run`. A push after
+    /// the PR queues a new run, so an earlier run can hold the PR. `None`
+    /// for a PR that the owner opened: its body says why.
+    fn pr_of(&self, run: &MutantRun) -> Result<Option<u64>, AgentError> {
+        let opened = self.stores.mutant_run_with_pr(run)?;
+        Ok(opened
+            .filter(|other| other.opened_by == Some(Opener::Agent))
+            .and_then(|other| pr_number(other.pr_url.as_deref()?)))
     }
 }
 
@@ -90,6 +108,58 @@ pub fn counts(run: &MutantRun) -> String {
     )
 }
 
+/// The start of the line of the gate in a PR body.
+const LINE: &str = "Mutant gate: ";
+
+/// The line of the gate while the run measures.
+pub(super) const MEASURING: &str = "Mutant gate: still measuring when this PR opened. The mutant \
+                                    log of the agent holds the verdict when the run ends, and a \
+                                    draft PR also gets it here.";
+
+/// The line of the gate for the PR of `run`, which ended with a verdict.
+fn verdict_line(run: &MutantRun) -> Option<String> {
+    if run.state != RunState::Done {
+        return None;
+    }
+    let says = match run.verdict.as_deref() {
+        Some("gain") => format!("gain. {}.", counts(run)),
+        Some("no_gain") => format!("no gain. {}.", counts(run)),
+        // The reason can hold the lines of a tool. The line stays one line,
+        // so a later verdict replaces all of it.
+        _ => format!(
+            "unmeasured. {}",
+            run.reason.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+    };
+    Some(format!("{LINE}{says} Measured at {}.", short(&run.head)))
+}
+
+/// `body` with `line` in place of its last line of the gate. `None` when no
+/// line of the gate is left, or when it says the same already.
+fn with_line(body: &str, line: &str) -> Option<String> {
+    let mut start = 0;
+    let mut found = None;
+    for part in body.split_inclusive('\n') {
+        let text = part.trim_end_matches(['\r', '\n']);
+        if text.starts_with(LINE) {
+            found = Some(start..start + text.len());
+        }
+        start += part.len();
+    }
+    let range = found?;
+    if &body[range.clone()] == line {
+        return None;
+    }
+    let mut changed = body.to_owned();
+    changed.replace_range(range, line);
+    Some(changed)
+}
+
+/// The number at the end of the URL of a PR.
+fn pr_number(url: &str) -> Option<u64> {
+    url.rsplit_once("/pull/")?.1.parse().ok()
+}
+
 /// The survivors of `run` as a list.
 fn survivors(run: &MutantRun) -> String {
     run.survivors
@@ -108,15 +178,8 @@ pub fn pr_gate(run: Option<&MutantRun>, head: &str) -> PrGate {
     };
     match run.state {
         RunState::Superseded => PrGate::PLAIN,
-        RunState::Queued | RunState::Running => PrGate::stating(
-            run.id,
-            String::from(
-                "Mutant gate: still measuring when this PR opened. The agent gets the verdict \
-                 when the run ends.",
-            ),
-        ),
+        RunState::Queued | RunState::Running => PrGate::stating(run.id, String::from(MEASURING)),
         RunState::Done => match run.verdict.as_deref() {
-            Some("gain") => PrGate::stating(run.id, format!("Mutant gate: gain. {}.", counts(run))),
             Some("no_gain") => PrGate::Refuse(format!(
                 "the mutant gate found no gain: {}. The new tests must lose no kill and catch at \
                  least one mutant that the old tests miss. Write a test that catches a \
@@ -125,7 +188,10 @@ pub fn pr_gate(run: Option<&MutantRun>, head: &str) -> PrGate {
                 counts(run),
                 survivors(run)
             )),
-            _ => PrGate::stating(run.id, format!("Mutant gate: unmeasured. {}", run.reason)),
+            _ => PrGate::Open {
+                run: Some(run.id),
+                says: verdict_line(run),
+            },
         },
     }
 }
@@ -254,7 +320,7 @@ impl Projects {
                     "state": "measuring",
                     "note": "the branch changes tests, so the mutant gate measures them in the \
                              background. Do not wait for it: open the PR and go on. You wake \
-                             with the verdict when it ends",
+                             only when the tests show no gain",
                 }))
             }
             Err(error) => {
@@ -333,6 +399,49 @@ impl Projects {
         {
             tracing::warn!(%error, "the mutant gate did not record the PR");
         }
+    }
+
+    /// Writes the verdict of the run `id` over the line of the gate in the
+    /// open PR of its branch. It calls no model. Only a draft that the agent
+    /// opened changes, and only while the line is there. A failure is a line
+    /// in the log: the mutant log holds the verdict anyway.
+    pub async fn tell_pr(&self, id: i64) {
+        match self.try_tell_pr(id).await {
+            Ok(true) => tracing::info!(run = id, "the PR states the mutant verdict"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(run = id, %error, "the PR does not state the mutant verdict");
+            }
+        }
+    }
+
+    /// Whether the PR of the run `id` got a new line.
+    async fn try_tell_pr(&self, id: i64) -> Result<bool, AgentError> {
+        let Some(gate) = &self.gate else {
+            return Ok(false);
+        };
+        let Some(run) = gate.stores.mutant_run(id)? else {
+            return Ok(false);
+        };
+        let Some(line) = verdict_line(&run) else {
+            return Ok(false);
+        };
+        let Some(number) = gate.pr_of(&run)? else {
+            return Ok(false);
+        };
+        let project = self.project(&run.project)?;
+        let path = format!("/repos/{}/pulls/{number}", project.repo);
+        let pull = get_json(self, project, path.clone(), &[]).await?;
+        // zerg refuses the write to any other PR.
+        if pull["state"] != "open" || pull["draft"] != true {
+            return Ok(false);
+        }
+        let body = pull["body"].as_str().unwrap_or_default();
+        let Some(body) = with_line(body, &super::redact(self, &line)) else {
+            return Ok(false);
+        };
+        write_json(self, project, "PATCH", path, &json!({"body": body})).await?;
+        Ok(true)
     }
 
     /// The newest run of each branch of `project`, for `project_status`.

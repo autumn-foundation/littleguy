@@ -1472,7 +1472,7 @@ fn render_reversibility(
     counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
     demoted: &[crate::protocol::DemotedTool],
 ) -> String {
-    use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
+    use littleguy_core::reversibility::{OLD_COUNTS, PIVOT_LIMIT, Tally, cell_name};
 
     let mut lines = vec![format!("reversibility: {mode}")];
     lines.extend(demoted.iter().map(|entry| {
@@ -1510,6 +1510,7 @@ fn render_reversibility(
     }
     if tally.pivot_asks > 0 {
         lines.push(format!("  pivot asks  {:<24} {}", "", tally.pivot_asks));
+        lines.push(format!("    {PIVOT_LIMIT}"));
     }
     if tally.other_rules > 0 {
         lines.push(format!("  other rules {:<24} {}", "", tally.other_rules));
@@ -2790,8 +2791,9 @@ mod tests {
         assert!(lines[3].starts_with("  would ask   write, irreversible"));
         assert!(lines[3].ends_with(" 3"));
         assert!(lines[4].starts_with("  pivot asks"));
-        assert_eq!(lines[5], "units 2, violations 0");
-        assert_eq!(lines[6], "unknown outcomes: rerun 1");
+        assert!(lines[5].contains("the pivot asks can be too many"));
+        assert_eq!(lines[6], "units 2, violations 0");
+        assert_eq!(lines[7], "unknown outcomes: rerun 1");
     }
 
     #[test]

@@ -945,3 +945,92 @@ async fn news_after_an_undo_in_a_tick_still_counts() {
     );
     assert_eq!(unread_count(&mut daemon).await, 1);
 }
+
+/// Issue #688: the owner takes back a booked wake that is due already. The
+/// timer still fires, but no wake is due, so the tick asks no model.
+#[cfg(all(feature = "followups", any(feature = "discord", feature = "sandbox")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undone_wake_that_was_due_asks_no_model() {
+    // The last runs are the control: a wake that nobody took back runs. A
+    // restart before the tick changes neither answer.
+    for (undone, restart, calls) in [
+        (true, false, 0),
+        (true, true, 0),
+        (false, false, 1),
+        (false, true, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let book = json!({"action": "book", "in_minutes": 10, "about": "the deploy"});
+        let model = Scripted::new([
+            call("w1", "wake", book),
+            call("p1", "pause", json!({})),
+            done(),
+        ]);
+        let mut config = undo_config(ReversibilityMode::Enforce);
+        config.tools.plans = true;
+        // No nightly pass: on the wall clock, one can fall in this test.
+        config.memory.enabled = false;
+        // The tool reads the wall clock, so the daemon clock starts there.
+        let start = Timestamp::now();
+        let later = |minutes| crate::stamp::rfc3339(start + SignedDuration::from_mins(minutes));
+        let clock = HandClock::at(&later(0));
+        let open = || {
+            let hand = clock.clone();
+            open_paused(dir.path(), &config, &model, true).with_clock(move || hand.now())
+        };
+        let mut daemon = open();
+        let mut stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        daemon.handle_request(UID, request("u-1", "look")).await;
+        daemon.tick().await.unwrap();
+        clock.set(&later(11));
+        daemon.tick().await.unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1, "it waits, due");
+
+        if undone {
+            let entry = waiting(&mut daemon).await;
+            let asked = daemon.handle_request(UID, undo(&entry.undo[0].call)).await;
+            assert!(matches!(asked, Response::Noted { .. }));
+        }
+        daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+        let before = model.asked();
+        if restart {
+            drop((daemon, stores));
+            daemon = open();
+            stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        }
+        // The engine takes the arm when the op ends, so the timer counts its
+        // ten minutes from there.
+        for minutes in 11..25 {
+            clock.set(&later(minutes));
+            daemon.tick().await.unwrap();
+        }
+        assert_eq!(
+            model.asked() - before,
+            calls,
+            "undone: {undone}, restart: {restart}"
+        );
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+        let state = sqlite::state(&daemon.rt, daemon.assistant()).await;
+        let state = state.unwrap().unwrap();
+        assert_eq!(state.next_heartbeat_ms, None, "the timer stops");
+        #[cfg(feature = "self-debug")]
+        {
+            let ticks = stores.recent_ticks(5).unwrap();
+            let rows: Vec<_> = ticks
+                .iter()
+                .map(|tick| (tick.kind.as_str(), tick.outcome.starts_with("skipped")))
+                .collect();
+            // A new daemon finds no wake to plan, so it stops the timer and
+            // no tick comes.
+            if undone && restart {
+                assert_eq!(rows, []);
+            } else {
+                assert_eq!(rows, [("follow-up", undone)], "{ticks:?}");
+            }
+            if let Some(tick) = ticks.first().filter(|_| undone) {
+                let why = "skipped by the precheck: no booked wake is due; no model call";
+                assert_eq!(tick.outcome, why);
+            }
+        }
+    }
+}

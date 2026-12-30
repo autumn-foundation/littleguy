@@ -186,8 +186,13 @@ pub(super) struct Kit {
     /// What the wake tools share with the daemon.
     #[cfg(feature = "followups")]
     pub(super) wake_links: crate::plans::WakeLinks,
-    /// What the precheck decided for the last heartbeat, for the tick log.
-    #[cfg(feature = "heartbeat")]
+    /// The time of the wake that the engine timer runs next, for the
+    /// precheck of a follow-up.
+    #[cfg(feature = "followups")]
+    pub(super) tick_time: Arc<crate::wake::TickTime>,
+    /// What the precheck decided for the last heartbeat or follow-up, for
+    /// the tick log.
+    #[cfg(any(feature = "heartbeat", feature = "followups"))]
     pub(super) verdict: Arc<crate::wake::Verdict>,
     /// The pass whose reflection may still run. It lives across reloads.
     #[cfg(feature = "reflection")]
@@ -1287,18 +1292,26 @@ impl Kit {
 
     /// The precheck of the ticks. A heartbeat tick asks first whether a goal
     /// is due or an idea waits. A reflection tick asks whether its pass is
-    /// still pending (ADR 0045).
-    #[cfg(any(feature = "heartbeat", feature = "reflection"))]
+    /// still pending (ADR 0045). A follow-up tick asks whether a booked wake
+    /// is due (ADR `an-undone-wake-asks-no-model`).
+    #[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
     fn precheck(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Due {
-        // Only the heartbeat reads the config and the store.
+        // Only the heartbeat reads the config. The follow-up reads the store
+        // too.
         #[cfg(not(feature = "heartbeat"))]
-        let _ = (config, stores);
+        let _ = config;
+        #[cfg(not(any(feature = "heartbeat", feature = "followups")))]
+        let _ = stores;
         Due {
             #[cfg(feature = "heartbeat")]
             plans: stores.cloned().filter(|_| config.tools.plans),
             #[cfg(feature = "heartbeat")]
             research: config.heartbeat.as_ref().is_some_and(|beat| beat.research),
-            #[cfg(feature = "heartbeat")]
+            #[cfg(feature = "followups")]
+            wakes: stores.cloned(),
+            #[cfg(feature = "followups")]
+            tick_time: Arc::clone(&self.tick_time),
+            #[cfg(any(feature = "heartbeat", feature = "followups"))]
             verdict: Arc::clone(&self.verdict),
             #[cfg(feature = "reflection")]
             pass: Arc::clone(&self.pending_pass),
@@ -1474,7 +1487,7 @@ impl Kit {
             warn_unreachable(config, &self.services);
         }
         refuse_left_out(config)?;
-        #[cfg(any(feature = "heartbeat", feature = "reflection"))]
+        #[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
         let precheck = self.precheck(config, stores.as_ref());
         #[cfg(feature = "aletheia")]
         let aletheia = self.aletheia.clone();
@@ -1555,7 +1568,7 @@ impl Kit {
         #[cfg(not(feature = "refine"))]
         let _ = model;
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);
-        #[cfg(any(feature = "heartbeat", feature = "reflection"))]
+        #[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
         let assistant = assistant.precheck(Arc::new(precheck));
         #[cfg(feature = "gate")]
         {

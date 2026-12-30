@@ -824,6 +824,7 @@ mod tests {
             ("project_edit", ToolEffect::Write),
             ("propose_branch", ToolEffect::External),
             ("project_drop", ToolEffect::Write),
+            ("answer_reviews", ToolEffect::External),
             // The writes of a project Sprite, and code that names a
             // project (ADR `a-project-runs-on-its-own-sprite`).
             ("project_checkpoint", ToolEffect::Write),

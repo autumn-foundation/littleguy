@@ -13,29 +13,29 @@ use crate::house_keys::scannable;
 use crate::projects::{Dir, Projects, tools};
 
 const TOKEN: &str = "zmcp.qa.0123456789abcdef";
-const SECRET: &str = "sk-live-0123456789";
+pub const SECRET: &str = "sk-live-0123456789";
 
 /// A remote that answers each call from its script, keyed by method and
 /// path, and records each call.
 #[derive(Debug, Default)]
-struct Remote {
+pub struct Remote {
     calls: Mutex<Vec<ApiCall>>,
     script: Mutex<HashMap<(String, String), (u16, Value)>>,
 }
 
 impl Remote {
-    fn answer(&self, method: &str, path: &str, status: u16, body: Value) {
+    pub fn answer(&self, method: &str, path: &str, status: u16, body: Value) {
         self.script
             .lock()
             .unwrap()
             .insert((method.to_owned(), path.to_owned()), (status, body));
     }
 
-    fn calls(&self) -> Vec<ApiCall> {
+    pub fn calls(&self) -> Vec<ApiCall> {
         self.calls.lock().unwrap().clone()
     }
 
-    fn writes(&self) -> Vec<ApiCall> {
+    pub fn writes(&self) -> Vec<ApiCall> {
         self.calls()
             .into_iter()
             .filter(|call| call.method != "GET")
@@ -67,12 +67,12 @@ impl ProviderApi for Remote {
     }
 }
 
-struct Rig {
-    api: Arc<Remote>,
+pub struct Rig {
+    pub api: Arc<Remote>,
     tools: Vec<Arc<dyn Tool>>,
 }
 
-fn rig() -> Rig {
+pub fn rig() -> Rig {
     let config = ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
@@ -114,17 +114,17 @@ impl Rig {
         tool.execute(input, &ctx()).await
     }
 
-    async fn ok(&self, name: &str, input: Value) -> Value {
+    pub async fn ok(&self, name: &str, input: Value) -> Value {
         self.call(name, input)
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
-    async fn refused(&self, name: &str, input: Value) -> String {
+    pub async fn refused(&self, name: &str, input: Value) -> String {
         self.call(name, input).await.unwrap_err().to_string()
     }
 
-    fn tool(&self, name: &str) -> &Arc<dyn Tool> {
+    pub fn tool(&self, name: &str) -> &Arc<dyn Tool> {
         self.tools.iter().find(|tool| tool.name() == name).unwrap()
     }
 }

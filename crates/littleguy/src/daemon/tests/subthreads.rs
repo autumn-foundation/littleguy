@@ -1277,7 +1277,7 @@ async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
             handle.fleet_wake(
                 format!("w-{}", branch.len()),
                 String::from("a note"),
-                Some(check),
+                Some(BranchNews::Failed(check)),
             )
         };
         for _ in 0..2 {
@@ -1289,6 +1289,20 @@ async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
         assert_eq!(stores.wake_by_key("fleet:w-11").unwrap(), None);
         failed("lg/mark/other").await.unwrap().unwrap();
         assert!(stores.wake_by_key("fleet:w-13").unwrap().is_some());
+        // A review of the PR of the branch wakes the same thread.
+        for (wake, last, turns) in [("r-1", false, 6), ("r-2", true, 8)] {
+            let review = NewReview {
+                repo: String::from("acme/app"),
+                branch: String::from("lg/mark/fix"),
+                last,
+            };
+            let news = Some(BranchNews::Reviewed(review));
+            let woken = handle.fleet_wake(String::from(wake), String::from("a note"), news);
+            woken.await.unwrap().unwrap();
+            grown(&handle, one, turns).await;
+            until(&handle, one, SubthreadPhase::Idle).await;
+            assert_eq!(stores.wake_by_key(&format!("fleet:{wake}")).unwrap(), None);
+        }
         // The same topic of another agent is not the branch of this thread.
         failed("lg/other/fix").await.unwrap().unwrap();
         assert!(stores.wake_by_key("fleet:w-12").unwrap().is_some());
@@ -1298,7 +1312,11 @@ async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
             repo: String::from("acme/app"),
             branch: String::from("lg/mark/fix"),
         };
-        let late = handle.fleet_wake(String::from("late"), String::from("a note"), Some(check));
+        let late = handle.fleet_wake(
+            String::from("late"),
+            String::from("a note"),
+            Some(BranchNews::Failed(check)),
+        );
         late.await.unwrap().unwrap();
         assert!(stores.wake_by_key("fleet:late").unwrap().is_some());
     })

@@ -388,6 +388,19 @@ pub struct FleetWakeCall {
     /// side thread that pushed the branch then takes the wake.
     #[serde(default)]
     pub check: Option<crate::daemon::FailedCheck>,
+    /// The new review that the wake is about, when it is about one. It goes
+    /// to the same side thread. A wake is about one of the two at most.
+    #[serde(default)]
+    pub review: Option<crate::daemon::NewReview>,
+}
+
+impl FleetWakeCall {
+    /// What the wake says about a branch of the assistant.
+    fn news(&self) -> Option<crate::daemon::BranchNews> {
+        use crate::daemon::BranchNews;
+        let review = || self.review.clone().map(BranchNews::Reviewed);
+        self.check.clone().map(BranchNews::Failed).or_else(review)
+    }
 }
 
 /// The longest wake id, in bytes.
@@ -434,10 +447,11 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, call: Cal
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
+    let news = call.news();
     let asked = tokio::time::Instant::now();
     let booked = owner
         .handle
-        .fleet_wake(call.wake, call.untrusted_text, call.check);
+        .fleet_wake(call.wake, call.untrusted_text, news);
     match tokio::time::timeout(HOLD, booked).await {
         // The loop books the wake once its work ends, and a retry with the
         // same id books no second one. Until then the wake is not safe

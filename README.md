@@ -2068,6 +2068,13 @@ A review bot that skips drafts, such as Codex, starts by itself on a PR that
 is ready. No tool merges, marks a draft ready or pushes another branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
 
+The review tools (ADR `an-agent-answers-reviews`): `project_reviews` reads
+the reviews and the comments on the open PR of a topic, thread by thread.
+`answer_reviews` answers in those threads and in the conversation, and ends
+each answer with the name of the agent. It skips a thread where the agent
+spoke last. With **Answer reviews** on in zerg, a new review wakes the thread
+that pushed the branch.
+
 The issue tools (ADR `an-agent-files-issues`): `read_issues` lists the
 issues of a project, reads one with its comments, or lists the labels and
 milestones of the repository. `issues` opens an issue, comments on one, or

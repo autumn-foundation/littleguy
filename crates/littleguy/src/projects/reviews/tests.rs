@@ -251,6 +251,26 @@ async fn a_refused_answer_hides_none_that_went() {
     assert_eq!(sent["answers"][1]["sent"], true);
 }
 
+/// The rig answers each page with the same full list, so the list never ends.
+#[tokio::test]
+async fn a_list_that_is_too_long_to_read_sends_nothing() {
+    let endless: Vec<Value> = (0..100)
+        .map(|n| by("codex[bot]", 10 + n, None, "a bug"))
+        .collect();
+    let rig = reviewed(json!(endless));
+    let mut call = topic();
+    call["answers"] = json!([{"thread": 10, "text": "Fixed."}]);
+    let refused = rig.refused("answer_reviews", call.clone()).await;
+    assert!(refused.contains("more than 1000 comments"), "{refused}");
+    // The conversation is read before the first answer goes out.
+    let rig = reviewed(json!([by("codex[bot]", 10, None, "a bug")]));
+    rig.api.answer("GET", TALK, 200, json!(endless));
+    call["comment"] = json!("All done.");
+    let refused = rig.refused("answer_reviews", call).await;
+    assert!(refused.contains("more than 1000 comments"), "{refused}");
+    assert_eq!(rig.api.writes().len(), 0);
+}
+
 #[tokio::test]
 async fn a_bad_answer_sends_nothing() {
     let rig = reviewed(json!([by("codex[bot]", 10, None, "a bug")]));

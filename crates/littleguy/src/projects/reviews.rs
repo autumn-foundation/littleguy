@@ -153,6 +153,23 @@ async fn all_pages(
     Ok((items, false))
 }
 
+/// Every item of the list at `path`. A write reads the list to see what it
+/// sent before, so it needs all of it.
+async fn whole_list(
+    projects: &Projects,
+    project: &Project,
+    path: &str,
+) -> Result<Vec<Value>, AgentError> {
+    match all_pages(projects, project, path).await? {
+        (items, true) => Ok(items),
+        (_, false) => Err(refuse(format!(
+            "the PR has more than {} comments, so the tool cannot see what you answered before. \
+             No answer was sent: tell the owner",
+            PER_PAGE * MAX_PAGES
+        ))),
+    }
+}
+
 /// The open PR of the branch of `topic`.
 async fn open_pull(
     projects: &Projects,
@@ -380,9 +397,15 @@ async fn answer(
     }
     let (number, pull) = open_pull(projects, project, needed_topic(input)?).await?;
     let comments = format!("/repos/{}/pulls/{number}/comments", project.repo);
+    let conversation = format!("/repos/{}/issues/{number}/comments", project.repo);
+    let talk = if comment.is_some() {
+        whole_list(projects, project, &conversation).await?
+    } else {
+        Vec::new()
+    };
     let mut done = Vec::new();
     if !answers.is_empty() {
-        let (listed, _) = all_pages(projects, project, &comments).await?;
+        let listed = whole_list(projects, project, &comments).await?;
         let (threads, _) = threads_of(&listed);
         let mut known = Vec::new();
         for (id, body) in answers {
@@ -418,8 +441,6 @@ async fn answer(
         }
     }
     let said = if let Some(body) = comment {
-        let path = format!("/repos/{}/issues/{number}/comments", project.repo);
-        let (talk, _) = all_pages(projects, project, &path).await?;
         let repeats = talk
             .iter()
             .rev()
@@ -428,7 +449,15 @@ async fn answer(
         if repeats {
             json!({"sent": false, "why": "your last comment says the same"})
         } else {
-            match write_json(projects, project, "POST", path, &json!({"body": body})).await {
+            match write_json(
+                projects,
+                project,
+                "POST",
+                conversation,
+                &json!({"body": body}),
+            )
+            .await
+            {
                 Ok(reply) => json!({"sent": true, "url": reply["html_url"]}),
                 Err(error) => json!({"sent": false, "why": error.to_string()}),
             }

@@ -1,5 +1,6 @@
 ---
 status: done
+pr: 815
 ---
 
 A new thread names its model at home: `lg threads new` takes `--provider`,

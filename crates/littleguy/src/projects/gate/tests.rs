@@ -237,6 +237,112 @@ async fn open_pr_waits_for_no_run() {
     finish(&stores, id, "no_gain");
 }
 
+/// GitHub holds the PR 7 with `body`, and takes a write to it.
+fn pr_at_github(rig: &Rig, state: &str, draft: bool, body: &str) {
+    let pull = json!({"number": 7, "state": state, "draft": draft, "body": body});
+    rig.api
+        .answer("/repos/acme/app/pulls/7", 200, pull.to_string());
+    rig.api
+        .answer("PATCH /repos/acme/app/pulls/7", 200, pull.to_string());
+}
+
+/// The body of each write to an open PR.
+fn pr_edits(rig: &Rig) -> Vec<Value> {
+    let calls = rig.api.calls.lock().unwrap().clone();
+    calls
+        .iter()
+        .filter(|call| call.method == "PATCH")
+        .map(|call| {
+            assert_eq!(call.path, "/repos/acme/app/pulls/7");
+            serde_json::from_slice(&call.body).unwrap()
+        })
+        .collect()
+}
+
+/// A run whose PR opened while it measured, and the body of that PR.
+async fn opened_early() -> (Rig, Arc<SqliteStores>, i64, Fake, String) {
+    let (rig, stores, _wake, fake) = gated(true).await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
+    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    open(&rig, "calc").await.unwrap();
+    let calls = rig.api.calls.lock().unwrap().clone();
+    let sent: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    let body = sent["body"].as_str().unwrap().to_owned();
+    (rig, stores, id, fake, body)
+}
+
+#[tokio::test]
+async fn the_verdict_replaces_its_line_in_the_open_pr() {
+    let (rig, stores, id, _fake, body) = opened_early().await;
+    // A person wrote below the line on the web, with the line ends of a form.
+    let edited = format!("{}\r\n\r\nA note of a person.", body.replace('\n', "\r\n"));
+    pr_at_github(&rig, "open", true, &edited);
+    finish(&stores, id, "no_gain");
+    rig.projects.tell_pr(id).await;
+    let edits = pr_edits(&rig);
+    assert_eq!(edits.len(), 1);
+    // The text alone changes.
+    assert_eq!(edits[0].as_object().unwrap().len(), 1);
+    let text = edits[0]["body"].as_str().unwrap();
+    assert!(
+        text.starts_with("Why.\r\n\r\nMutant gate: no gain. 3 mutants counted"),
+        "{text}"
+    );
+    assert!(text.ends_with(".\r\n\r\nA note of a person."), "{text}");
+    assert!(!text.contains("still measuring"), "{text}");
+    // A PR that says the verdict already gets no second write.
+    pr_at_github(&rig, "open", true, text);
+    rig.projects.tell_pr(id).await;
+    assert_eq!(pr_edits(&rig).len(), 1);
+}
+
+#[tokio::test]
+async fn a_later_push_writes_its_verdict_into_the_same_pr() {
+    let (rig, stores, first, fake, body) = opened_early().await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// two\n")]).await;
+    let second = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    assert_ne!(first, second);
+    pr_at_github(&rig, "open", true, &body);
+    // The run that the push replaced has no verdict to tell.
+    rig.projects.tell_pr(first).await;
+    assert_eq!(pr_edits(&rig).len(), 0);
+    finish(&stores, second, "gain");
+    rig.projects.tell_pr(second).await;
+    let edits = pr_edits(&rig);
+    let text = edits[0]["body"].as_str().unwrap();
+    assert!(text.contains("Mutant gate: gain."), "{text}");
+    let head = stores.mutant_run(second).unwrap().unwrap().head;
+    assert!(text.contains(&head[..12]), "{text}");
+}
+
+#[tokio::test]
+async fn only_an_open_draft_that_still_has_the_line_changes() {
+    let (rig, stores, id, _fake, body) = opened_early().await;
+    finish(&stores, id, "gain");
+    for (state, draft, text) in [
+        ("closed", true, body.as_str()),
+        ("open", false, body.as_str()),
+        ("open", true, "A person wrote this text again."),
+    ] {
+        pr_at_github(&rig, state, draft, text);
+        rig.projects.tell_pr(id).await;
+    }
+    // A read that fails writes nothing.
+    rig.api.answer("/repos/acme/app/pulls/7", 502, "{}");
+    rig.projects.tell_pr(id).await;
+    assert_eq!(pr_edits(&rig).len(), 0);
+}
+
+#[tokio::test]
+async fn a_run_with_no_pr_tells_nobody() {
+    let (rig, stores, _wake, fake) = gated(true).await;
+    let pushed = push(&rig, &fake, "calc", &[("src/calc/tests.rs", "// one\n")]).await;
+    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    finish(&stores, id, "gain");
+    rig.projects.tell_pr(id).await;
+    assert!(rig.api.calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_project_with_no_sprite_runs_nothing_and_says_so() {
     let (rig, stores, _wake, _fake) =

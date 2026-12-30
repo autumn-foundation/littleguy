@@ -160,6 +160,16 @@ ended woke the agent to hear it. That is a turn of the model.
   agent. The mutant log and `project_status` hold the verdict.
 - **A run with no gain still wakes the agent.** The branch needs a new
   test, and only the model can write one.
+- **Code writes the verdict into the open PR.** A PR that opens during a
+  run says "still measuring". When the run ends, the runner replaces that
+  line of the body with the verdict and the commit that it measured. A
+  later push of the branch replaces it again. Mark chose this on
+  2026-12-29, and zerg allows it for an open draft of the agent alone (zerg
+  ADR `repos-through-zerg`).
+- **The rest of the body stays.** A person who takes the line out keeps it
+  out. A PR that is ready for review, and one that the owner opened from
+  the no-gain log, keep their text. When the write fails, the mutant log
+  still holds the verdict, and `lg` does not try again.
 - **The bound of the list is 200,000 mutants.** A run on `littleguy` with
   the older gate failed at a bound of the bytes of the list: 12,187
   mutants were 22 MB of JSON. The gate now reads one line for each mutant,

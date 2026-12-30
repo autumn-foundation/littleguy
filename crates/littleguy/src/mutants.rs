@@ -11,7 +11,8 @@
 //! 3. runs the sample in shards of [`SHARD`] mutants, each one in both arms;
 //! 4. pairs the outcomes by name, and records the verdict of
 //!    `littleguy_core::mutant_gate`. Only a run with no gain wakes the
-//!    agent, because only that one needs a new test.
+//!    agent, because only that one needs a new test. The runner writes each
+//!    verdict into the open PR of the branch itself.
 //!
 //! No build runs on the Sprite of the agent, and no turn waits for a run. The
 //! run calls no model. It saves its [`Progress`] after each step, so a
@@ -359,6 +360,7 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
     if !stores.finish_mutant_run(run.id, &ending, now_ms().max(now))? {
         return Ok(Pass::Superseded);
     }
+    settings.projects.tell_pr(run.id).await;
     // A gain and an unmeasured run ask nothing of the agent, so they cost no
     // turn of the model.
     if ending.verdict == Verdict::NoGain.label()

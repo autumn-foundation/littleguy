@@ -1,5 +1,6 @@
 ---
 status: done
+pr: 809
 ---
 
 Telemetry of the learning loop: spans and counters for council votes, refine

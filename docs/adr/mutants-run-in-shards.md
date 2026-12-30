@@ -150,6 +150,23 @@ crates that are smaller.
 The first steps keep two compilers, because a small project builds in half
 the time and the check of the memory now guards the Sprite.
 
+## Amendment: a restart drops the build that it cut
+
+2026-12-30. A run on `littleguy` lost its Sprite in the middle of a build.
+The next step then failed at the link: "truncated or malformed archive". The
+probable cause is the restart: it cut a library that the disk did not hold
+yet. Cargo looks at the time of a file and not at its bytes, so it took the
+library for a good one. The run ended with "the branch does not build", and
+the branch was not the cause. Each later run fails in the same way until that
+library changes.
+
+- **A build folder counts only after a step that ended.** Each step takes
+  the file `whole-<arm>` away before its build. When the tool ends, the step
+  waits until the disk holds the build, and writes the file again.
+- **A step that does not find the file builds from nothing.** That costs one
+  full build after a restart. It also repairs a folder that an older `lg`
+  left damaged, so the first run after the upgrade builds from nothing too.
+
 ## Amendment: only a run with no gain wakes the agent
 
 2026-12-29. Mark: the littleguy does not need to read the verdict, because

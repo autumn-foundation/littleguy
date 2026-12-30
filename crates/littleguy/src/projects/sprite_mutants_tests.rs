@@ -223,6 +223,57 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
     assert_eq!(gone, Err(StepError::Unprepared));
 }
 
+/// A restart of the Sprite can cut the files of a build that the disk did not
+/// hold yet. Cargo takes such a file for a good one, so each later build of
+/// the arm fails and the run says that the branch does not build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_a_build_drops_what_it_built() {
+    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
+    let steps = shards(&rig);
+    let alive = || true;
+    let ready = steps.prepare(&run, "k:0", &alive).await.unwrap();
+    let step = |arm, tree, limit_secs| ArmStep {
+        arm,
+        tree,
+        names: &ready.names,
+        limit_secs,
+        frugal: false,
+    };
+    let home = folder(&fake);
+    let built = home.join("target-old/built");
+    std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+    std::fs::write(&built, "cut").unwrap();
+
+    // Nothing says that a step ended after this build.
+    let old = |key| steps.arm(&run, key, step(Arm::Old, &ready.old, 60), &alive);
+    old("k:1").await.unwrap();
+    assert!(!built.exists(), "the step builds on what a restart cut");
+
+    // A step that ended keeps its build for the next one.
+    std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+    std::fs::write(&built, "whole").unwrap();
+    old("k:2").await.unwrap();
+    assert!(built.exists(), "the step threw a good build away");
+
+    // While a build runs, a restart finds no word that it ended.
+    let whole = home.join("whole-new");
+    std::fs::write(&whole, "").unwrap();
+    let width = home.join("width");
+    let lines = || std::fs::read_to_string(&width).map_or(0, |text| text.lines().count());
+    let before = lines();
+    let during = async {
+        while lines() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        whole.exists()
+    };
+    let new = steps.arm(&run, "k:3", step(Arm::New, &run.head, 3), &alive);
+    let (ended, there) = tokio::join!(new, during);
+    assert!(ended.unwrap().cut);
+    assert!(!there, "a build that runs counts as one that ended");
+    assert!(whole.exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_head_stops_the_step_on_the_sprite() {
     let (rig, _stores, run, fake) = branch("// slow\n", false).await;

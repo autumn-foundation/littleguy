@@ -165,6 +165,11 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 /// Each new low goes to the log at once, so a job that a restart ended still
 /// shows it. A read starts no program, because a start can hang when no
 /// memory is free.
+///
+/// A restart can also cut a file that the disk did not hold yet. Cargo takes
+/// that file for a good one, so each later build of the arm fails. So the
+/// file `whole-$arm` says that the last build ended and is on the disk. A
+/// step that does not find it drops the build folder of the arm.
 const ARM: &str = r#"take
 total=0 free=0 low=0
 memory() {
@@ -197,6 +202,8 @@ while [ "$free" -lt $((total / 4)) ] && [ "$waited" -lt 600 ]; do
   waited=$((waited + 5))
   memory
 done
+[ -e "$home/whole-$arm" ] || rm -rf -- "$CARGO_TARGET_DIR"
+rm -f -- "$home/whole-$arm" && sync -- "$home"
 (
   trap - INT
   exec setsid cargo mutants --in-place --no-shuffle --baseline run --config "$out/run.toml" --output "$out"
@@ -226,6 +233,7 @@ while kill -0 "$tool" 2>/dev/null; do
 done
 wait "$tool"
 code=$?
+sync -f -- "$home" && : >"$home/whole-$arm"
 tail -n 12 -- "$out/run.log"
 if [ "$code" -eq 4 ]; then tail -n 30 -- "$out/mutants.out/log/baseline.log" 2>/dev/null; fi
 if [ -z "$full" ] && [ "$code" -eq 4 ] && grep -qF "signal: 9, SIGKILL" "$out/mutants.out/log/baseline.log" 2>/dev/null; then

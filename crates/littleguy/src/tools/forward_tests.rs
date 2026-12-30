@@ -322,9 +322,10 @@ async fn an_effect_call_through_a_wrapper_returns_the_inner_token() {
     assert_eq!(inner.executes.load(Ordering::SeqCst), 0);
 }
 
+/// The owner asks for an undo, so it is no call of the run (issue #659).
 #[cfg(feature = "self-debug")]
 #[tokio::test]
-async fn the_traces_record_an_effect_call_a_reconcile_and_an_undo() {
+async fn the_traces_record_an_effect_call_and_a_reconcile_but_no_undo() {
     let traces = Arc::new(crate::trace::Traces::default());
     let tool = crate::trace::Traced::wrap(Declares::shared(), &traces);
     let ctx = ctx();
@@ -333,7 +334,7 @@ async fn the_traces_record_an_effect_call_a_reconcile_and_an_undo() {
     tool.reconcile(json!({}), None, &ctx).await.unwrap();
     tool.compensate(&token, &ctx).await.unwrap();
     let trace = traces.take_unprompted().expect("the run of the calls");
-    assert_eq!(trace.tools, vec!["declares"; 3]);
+    assert_eq!(trace.tools, vec!["declares"; 2]);
 }
 
 #[test]

@@ -3142,6 +3142,9 @@ fn extras(entry: &ApprovalEntry, base: &str, target: &str, query: &str) -> Marku
                 }
             }
         }
+        @if let Some(asked) = &entry.undo_asked {
+            p.note { (crate::approvals::undo_on_its_way(asked)) }
+        }
         @if !entry.undo.is_empty() {
             div.undo {
                 p { "Undo back to a step. It also undoes each step above it." }
@@ -3153,11 +3156,12 @@ fn extras(entry: &ApprovalEntry, base: &str, target: &str, query: &str) -> Marku
                         }
                     }
                 }
-                @if entry.approval_ends_undo {
-                    p.note { "Nobody can take the call of this request back, so an approval \
-                              ends the undo of these steps. To undo, ask for the undo, then \
-                              deny this request." }
-                }
+            }
+        }
+        @if entry.approval_ends_undo {
+            p.note {
+                "Nobody can take the call of this request back. "
+                (crate::approvals::approval_ends(entry.undo_asked.is_some()))
             }
         }
     }
@@ -3685,6 +3689,7 @@ mod tests {
             tool: String::from("send"),
             text: String::from("send it"),
             undo: Vec::new(),
+            undo_asked: None,
             approval_ends_undo: false,
             happened: Vec::new(),
             connect: None,
@@ -3708,6 +3713,15 @@ mod tests {
         entry.approval_ends_undo = true;
         let ends = extras(&entry, "/approvals", "#approvals", "").into_string();
         assert!(ends.contains("deny this request"), "{ends}");
+        // Issue #659: an undo that is on its way stays on the card.
+        entry.undo_asked = entry.undo.pop();
+        let asked = extras(&entry, "/approvals", "#approvals", "").into_string();
+        assert!(
+            asked.contains("undo back to 6:0 note is on its way"),
+            "{asked}"
+        );
+        assert!(asked.contains("come too late"), "{asked}");
+        assert!(!asked.contains("Undo back to here"), "{asked}");
     }
 
     /// Issue #501: a connect request does not show as an approval.
@@ -3720,6 +3734,7 @@ mod tests {
             text: String::from("Connect `acme`, then the call goes on."),
             connect,
             undo: Vec::new(),
+            undo_asked: None,
             approval_ends_undo: false,
             happened: Vec::new(),
         };

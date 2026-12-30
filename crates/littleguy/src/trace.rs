@@ -191,12 +191,12 @@ impl Tool for Traced {
         self.inner.reconcile(input, capture, ctx)
     }
 
+    /// The owner asks for an undo, so it is no call of the run (issue #659).
     fn compensate<'a>(
         &'a self,
         token: &'a UndoToken,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
-        self.traces.called(ctx.run_id.as_str(), self.inner.name());
         self.inner.compensate(token, ctx)
     }
 }

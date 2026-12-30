@@ -1498,15 +1498,16 @@ fn render_reversibility(
     lines.push(tally.headline());
     if tally.calls > 0 {
         lines.push(format!(
-            "{} calls ran while a person watched, over {} ops in shadow",
-            tally.attended, tally.shadow_starts
+            "{} calls ran while a person watched, over {}",
+            tally.attended,
+            tally.ops()
         ));
     }
     for (cell, count) in &tally.would_ask {
-        lines.push(format!("  would ask   {:<24} {count}", cell_name(*cell)));
+        lines.push(format!("  ask         {:<24} {count}", cell_name(*cell)));
     }
     for (cell, count) in &tally.would_deny {
-        lines.push(format!("  would deny  {:<24} {count}", cell_name(*cell)));
+        lines.push(format!("  deny        {:<24} {count}", cell_name(*cell)));
     }
     if tally.pivot_asks > 0 {
         lines.push(format!("  pivot asks  {:<24} {}", "", tally.pivot_asks));
@@ -2787,11 +2788,24 @@ mod tests {
             lines[2],
             "3 calls ran while a person watched, over 2 ops in shadow"
         );
-        assert!(lines[3].starts_with("  would ask   write, irreversible"));
+        assert!(lines[3].starts_with("  ask         write, irreversible"));
         assert!(lines[3].ends_with(" 3"));
         assert!(lines[4].starts_with("  pivot asks"));
         assert_eq!(lines[5], "units 2, violations 0");
         assert_eq!(lines[6], "unknown outcomes: rerun 1");
+        // Under `enforce`, the text does not speak of shadow (issue #659).
+        counters.shadow_starts = 0;
+        counters.enforce_starts = 2;
+        let text = render_reversibility("enforce", Some(&counters), &[]);
+        assert!(
+            text.contains("4 of 8 calls stopped under enforce"),
+            "{text}"
+        );
+        assert!(text.contains("over 2 ops in enforce"), "{text}");
+        assert!(
+            !text.contains("shadow") && !text.contains("would"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4047,6 +4061,7 @@ mod tests {
                 text: String::from("Connect `acme`, then the call goes on."),
                 connect: need(),
                 undo: Vec::new(),
+                undo_asked: None,
                 approval_ends_undo: false,
                 happened: Vec::new(),
             }],
@@ -4080,6 +4095,7 @@ mod tests {
                     integration: Some(String::from("acme")),
                 }),
                 undo: Vec::new(),
+                undo_asked: None,
                 approval_ends_undo: false,
                 happened: Vec::new(),
             }];

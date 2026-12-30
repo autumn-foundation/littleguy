@@ -1311,6 +1311,7 @@ pub(super) fn approval_list(
             };
             let approvals::Extras {
                 undo,
+                undo_asked,
                 approval_ends_undo,
                 happened,
             } = extras(stores, &record);
@@ -1321,6 +1322,7 @@ pub(super) fn approval_list(
                 tool: record.tool,
                 text,
                 undo,
+                undo_asked,
                 approval_ends_undo,
                 happened,
                 connect,

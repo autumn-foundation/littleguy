@@ -311,7 +311,11 @@ async fn the_owner_undoes_a_note_while_a_later_call_waits() {
     };
     assert!(text.contains("approve or deny request #1"));
     assert_eq!(drinks(&daemon), "coffee", "it runs before the next turn");
-    assert!(waiting(&mut daemon).await.undo.is_empty(), "it is asked");
+    let left = waiting(&mut daemon).await;
+    assert!(left.undo.is_empty(), "it is asked");
+    // The card keeps the ask in sight (issue #659).
+    assert_eq!(left.undo_asked.as_ref(), entry.undo.first());
+    assert!(!left.approval_ends_undo);
     let again = daemon.handle_request(UID, undo("n1")).await;
     assert!(matches!(again, Response::Error { .. }));
 
@@ -649,10 +653,50 @@ async fn an_undo_in_a_committed_unit_moves_nothing() {
     assert!(entry.approval_ends_undo);
     let asked = daemon.handle_request(UID, undo("n1")).await;
     assert!(matches!(&asked, Response::Noted { text } if text.contains("Now deny request #1")));
+    let left = waiting(&mut daemon).await;
+    assert_eq!(left.undo_asked.as_ref(), entry.undo.first());
+    assert!(left.approval_ends_undo, "an approval makes it too late");
     daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(drinks(&daemon), "coffee", "nothing moved");
     let note = model.undo_note();
     assert!(note.contains("unit_committed"), "{note}");
+}
+
+/// The plan line asks for an `update_plan` after each step. The call
+/// changes nothing outside the op, so it keeps the undo of the steps before
+/// it, and it is no step of its own (issue #659).
+#[cfg(feature = "op-plan")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_update_keeps_the_undo_of_the_steps_before_it() {
+    let plan = |id: &str, status: &str| {
+        let steps = json!({"steps": [{"step": "write the note", "status": status}]});
+        call(id, "update_plan", steps)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        // A mistake changes nothing, so it holds no later call.
+        plan("u0", "pending"),
+        plan("u1", "doing"),
+        write("n2", "water"),
+        plan("u2", "done"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    let paused = daemon.handle_request(UID, request("u-1", "note it")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "no plan update asks: {entry:?}");
+    let tools: Vec<&str> = entry.undo.iter().map(|step| step.tool.as_str()).collect();
+    assert_eq!(tools, ["note", "note"]);
+
+    daemon.handle_request(UID, undo("n1")).await;
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(drinks(&daemon), "green tea");
+    let note = model.undo_note();
+    assert!(note.contains("n1"), "the walk passed each plan: {note}");
 }
 
 /// The way to undo before such a call: ask, then deny.

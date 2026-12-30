@@ -212,7 +212,10 @@ pub fn parse_custom_id(custom_id: &str) -> Option<(Choice, i64)> {
 pub struct Extras {
     /// The earlier steps that an undo reaches, newest first.
     pub undo: Vec<UndoStep>,
-    /// Whether an approval ends the undo of those steps.
+    /// The step whose undo is on its way.
+    pub undo_asked: Option<UndoStep>,
+    /// Whether an approval ends the undo of those steps, and the one that
+    /// is on its way.
     pub approval_ends_undo: bool,
     /// The answers about an earlier call with an unknown outcome.
     pub happened: Vec<Happened>,
@@ -231,6 +234,7 @@ impl Extras {
     pub fn of(entry: &crate::protocol::ApprovalEntry) -> Self {
         Self {
             undo: entry.undo.clone(),
+            undo_asked: entry.undo_asked.clone(),
             approval_ends_undo: entry.approval_ends_undo,
             happened: entry.happened.clone(),
         }
@@ -270,6 +274,9 @@ impl Extras {
                 commands.join(" or ")
             ));
         }
+        if let Some(asked) = &self.undo_asked {
+            lines.push(undo_on_its_way(asked));
+        }
         if let Some(first) = self.undo.first() {
             lines.push(String::from(
                 "You can undo back to an earlier step. It also undoes each later one:",
@@ -281,14 +288,37 @@ impl Extras {
                 lines.push(format!("  and {more} more: run `lg approvals`"));
             }
             lines.push(format!("Undo with `lg undo {}`.", first.call));
-            if self.approval_ends_undo {
-                lines.push(String::from(
-                    "Nobody can take the call of this request back. An approval of it ends the \
-                     undo of these steps. To undo, ask for the undo, then deny this request.",
-                ));
-            }
+        }
+        if self.approval_ends_undo {
+            lines.push(format!(
+                "Nobody can take the call of this request back. {}",
+                approval_ends(self.undo_asked.is_some())
+            ));
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+/// The line of a card about the undo back to `step` that did not run yet
+/// (issue #659).
+#[must_use]
+pub fn undo_on_its_way(step: &UndoStep) -> String {
+    format!(
+        "The undo back to {} {} is on its way. It also undoes each later step, and runs after \
+         you decide this request.",
+        step.call, step.tool
+    )
+}
+
+/// What an approval of a call that nobody can take back does to an undo.
+/// `asked` says that one is on its way.
+#[must_use]
+pub const fn approval_ends(asked: bool) -> &'static str {
+    if asked {
+        "An approval of it makes the undo come too late. To keep the undo, deny this request."
+    } else {
+        "An approval of it ends the undo of these steps. To undo, ask for the undo, then deny \
+         this request."
     }
 }
 
@@ -677,10 +707,40 @@ mod tests {
         }
     }
 
+    /// Issue #659: after the owner asks, the card says that the undo is on
+    /// its way, and that an approval can make it come too late.
+    #[test]
+    fn a_notice_names_an_undo_that_is_on_its_way() {
+        let mut extras = Extras {
+            undo: Vec::new(),
+            undo_asked: Some(step("4:0")),
+            approval_ends_undo: true,
+            happened: Vec::new(),
+        };
+        let call = record(json!({"code": "a"}));
+        let text = notice(&call, &extras);
+        assert!(
+            text.contains("undo back to 4:0 note is on its way"),
+            "{text}"
+        );
+        assert!(text.contains("makes the undo come too late"), "{text}");
+        assert!(!text.contains("ask for the undo"), "{text}");
+        assert_eq!(buttons_for(&call, &extras).len(), 2, "no second ask");
+        // A call that can be taken back leaves the undo alone.
+        extras.approval_ends_undo = false;
+        assert!(!notice(&call, &extras).contains("too late"));
+        // An older step stays on offer beside it.
+        extras.undo.push(step("3:0"));
+        let text = notice(&call, &extras);
+        assert!(text.contains("4:0 note is on its way"), "{text}");
+        assert!(text.contains("`lg undo 3:0`"), "{text}");
+    }
+
     #[test]
     fn a_notice_offers_each_undo_and_says_what_an_approval_ends() {
         let extras = Extras {
             undo: vec![step("4:0"), step("3:0")],
+            undo_asked: None,
             approval_ends_undo: true,
             happened: Vec::new(),
         };
@@ -703,6 +763,7 @@ mod tests {
             ]
         );
         let open = Extras {
+            undo_asked: None,
             approval_ends_undo: false,
             ..extras
         };
@@ -713,6 +774,7 @@ mod tests {
     fn a_notice_holds_five_buttons_and_five_steps_at_most() {
         let extras = Extras {
             undo: (0..9).rev().map(|n| step(&format!("{n}:0"))).collect(),
+            undo_asked: None,
             approval_ends_undo: false,
             happened: vec![Happened::Ran, Happened::NotRun],
         };

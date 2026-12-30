@@ -20,6 +20,7 @@ use autumn_harvest_agent::{
     ContentPart, ModelTurn, ModelTurnRequest, ToolCall, ToolCallRequest, ToolOutcome,
 };
 use autumn_harvest_sqlite::WorkflowEvent;
+use littleguy_core::op_plan::UPDATE_PLAN_TOOL;
 use littleguy_core::undo_reach;
 use serde_json::Value;
 
@@ -81,6 +82,8 @@ pub struct Step {
 pub struct Reach {
     /// The steps, newest first. The undo of one also undoes each newer one.
     pub steps: Vec<Step>,
+    /// The oldest step whose undo is on its way.
+    pub asked: Option<Step>,
     /// Whether an approval of the call that waits ends them: nobody can
     /// take that call back, and an undo runs only after it.
     pub approval_ends: bool,
@@ -287,7 +290,8 @@ fn turns_of(events: &[WorkflowEvent]) -> Vec<Turn> {
 
 /// What an undo reaches at `now_ms`, while the run with the history
 /// `events` waits on `signal`. `asked` holds the places whose undo is on
-/// its way. An undo also covers each newer step.
+/// its way. An undo also covers each newer step. An `update_plan` call
+/// changes nothing, so it is no step.
 ///
 /// The round of a signal counts over the life of the assistant, and a run
 /// holds the history of one op. So the round of the call that waits gives
@@ -335,6 +339,7 @@ pub fn reach_of(
         .rev()
         .filter(|(index, (place, turn, call))| {
             turn.run_id == *run_id
+                && call.tool != UPDATE_PLAN_TOOL
                 && undo_reach::offers(
                     *index >= first,
                     call.token == TokenState::Open,
@@ -352,6 +357,7 @@ pub fn reach_of(
         .collect();
     Reach {
         steps,
+        asked: None,
         approval_ends: is_pivot(turns[anchor].calls[wait.position].class.as_ref()),
     }
 }

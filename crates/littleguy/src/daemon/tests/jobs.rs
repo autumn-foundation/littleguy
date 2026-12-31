@@ -216,7 +216,7 @@ async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
     )
     .effect(ToolEffect::ReadOnly)
     .shared();
-    let mut guard = daemon.kit.guard(
+    let guard = daemon.kit.guard(
         &config,
         config.flow.rules(),
         None,

@@ -40,7 +40,7 @@ pub const PATIENCE: Duration = Duration::from_secs(2);
 pub struct Reflexed {
     inner: Arc<dyn Tool>,
     projects: Arc<Projects>,
-    index: Index,
+    index: Arc<Index>,
 }
 
 impl std::fmt::Debug for Reflexed {
@@ -90,7 +90,7 @@ impl Met<'_> {
 impl Reflexed {
     /// `inner`, the `run_code` of `projects`, with the answers of `index`.
     #[must_use]
-    pub fn wrap(inner: Arc<dyn Tool>, projects: Arc<Projects>, index: Index) -> Arc<dyn Tool> {
+    pub fn wrap(inner: Arc<dyn Tool>, projects: Arc<Projects>, index: Arc<Index>) -> Arc<dyn Tool> {
         Arc::new(Self {
             inner,
             projects,

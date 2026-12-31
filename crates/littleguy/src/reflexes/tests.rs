@@ -125,7 +125,7 @@ fn rig_with(fake: &Fake, inner: Arc<dyn Tool>) -> Rig {
     let index = Index::of(&[fake.tool(ToolEffect::ReadOnly)], &mark).unwrap();
     let projects = Arc::clone(&crate::projects::tests::rig(false).projects);
     Rig {
-        tool: Reflexed::wrap(inner, projects, index),
+        tool: Reflexed::wrap(inner, projects, Arc::new(index)),
         mark,
     }
 }

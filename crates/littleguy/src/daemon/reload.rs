@@ -1378,7 +1378,7 @@ impl Kit {
                     waker: self.thread_bell(),
                 }),
             #[cfg(feature = "index-reflex")]
-            index: crate::reflexes::index::Index::of(tools, &self.untrusted),
+            index: crate::reflexes::index::Index::of(tools, &self.untrusted).map(Arc::new),
             live: Arc::clone(&self.live),
         }
     }

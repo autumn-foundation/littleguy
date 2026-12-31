@@ -369,7 +369,7 @@ pub struct Guard {
     /// The index of the owner, which answers the code searches of
     /// `run_code` (ADR `a-code-search-asks-the-index`).
     #[cfg(feature = "index-reflex")]
-    pub index: Option<crate::reflexes::index::Index>,
+    pub index: Option<Arc<crate::reflexes::index::Index>>,
     /// The live taps, which see each `run_code` call as they see the calls
     /// of the other tools.
     pub live: Arc<crate::daemon::live::Live>,
@@ -422,7 +422,7 @@ impl Guard {
 
     /// The `run_code` tool: the tool of `[sandbox]`, which a project
     /// Sprite wraps when a project has one.
-    fn code_tool(&mut self) -> Option<Arc<dyn Tool>> {
+    fn code_tool(&self) -> Option<Arc<dyn Tool>> {
         let local = crate::sandbox::tool(
             crate::sandbox::share(self.sandbox.as_ref()),
             self.host.as_deref(),
@@ -435,9 +435,13 @@ impl Guard {
             let code = code.with_jobs(self.background.clone());
             let code = code.shared();
             #[cfg(feature = "index-reflex")]
-            if let Some(index) = self.index.take() {
+            if let Some(index) = &self.index {
                 let projects = Arc::clone(projects);
-                return Some(crate::reflexes::Reflexed::wrap(code, projects, index));
+                return Some(crate::reflexes::Reflexed::wrap(
+                    code,
+                    projects,
+                    Arc::clone(index),
+                ));
             }
             return Some(code);
         }
@@ -457,7 +461,7 @@ impl Guard {
     }
 
     /// The `run_code` tool as the harness gets it.
-    pub fn run_code(&mut self) -> Option<Arc<dyn Tool>> {
+    pub fn run_code(&self) -> Option<Arc<dyn Tool>> {
         self.code_tool().map(|tool| self.seen(tool))
     }
 
@@ -465,7 +469,7 @@ impl Guard {
     /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
     pub fn apply(
-        mut self,
+        self,
         mut harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {

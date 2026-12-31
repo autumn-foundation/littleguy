@@ -134,7 +134,9 @@ impl Starting {
     }
 
     /// The body of the answer: the failure, or that lg starts, with the
-    /// step that runs and each move of the memory in flight.
+    /// step that runs, each move of the memory in flight, and each step
+    /// that ended. zerg reads these lines, so a change here needs one there
+    /// (ADR `a-start-shows-its-steps`).
     #[must_use]
     pub fn text(&self) -> String {
         if let Some(why) = self
@@ -150,6 +152,9 @@ impl Starting {
             lines.insert(0, format!("{step} runs for {}", age_text(age)));
         }
         lines.insert(0, String::from("lg is starting"));
+        for (step, took) in self.steps.done() {
+            lines.push(format!("done: {step} in {}", age_text(took)));
+        }
         lines.join("\n") + "\n"
     }
 }

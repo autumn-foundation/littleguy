@@ -1615,6 +1615,12 @@ impl Threads {
             Moved::Done(thread) => Response::Subthread {
                 entry: entry_of(&thread),
             },
+            Moved::Refused(thread) if event == Event::Archive && thread.phase == Phase::Idle => {
+                refused(format!(
+                    "{} has a queued message. Try again when its turn ends",
+                    entry_of(&thread).name()
+                ))
+            }
             Moved::Refused(thread) => why_not(&thread),
             Moved::Unknown => unknown(id),
         })

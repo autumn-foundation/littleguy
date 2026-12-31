@@ -156,7 +156,7 @@ pub(crate) fn find(conn: &Connection, id: SubthreadId) -> rusqlite::Result<Optio
 pub enum Moved {
     /// The thread, after the move.
     Done(Subthread),
-    /// The thread as it stands: its phase allows no such move.
+    /// The thread as it stands: its phase or a queued message prevents the move.
     Refused(Subthread),
     /// No thread has the number.
     Unknown,
@@ -270,6 +270,7 @@ impl SqliteStores {
     }
 
     /// Moves the side thread `id` with `event`, when its phase allows it.
+    /// Archive also requires an empty queue.
     ///
     /// # Errors
     ///
@@ -287,6 +288,18 @@ impl SqliteStores {
             let Some(phase) = step(thread.phase, event) else {
                 return Ok(Moved::Refused(thread));
             };
+            // A message can arrive before the worker leaves Idle. Check in
+            // the same transaction so it cannot slip past the archive.
+            if event == Event::Archive
+                && tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM subthread_asks \
+                     WHERE thread = ?1 AND state = 'waits')",
+                    [id.get()],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Moved::Refused(thread));
+            }
             tx.execute(
                 "UPDATE subthreads SET phase = ?1, active_ms = ?2 WHERE id = ?3",
                 params![phase_text(phase), now_ms, id.get()],

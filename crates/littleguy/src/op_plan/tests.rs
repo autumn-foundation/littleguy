@@ -247,6 +247,19 @@ fn a_catalog_call_counts_by_the_name_of_its_tool() {
         result("c1"),
     ]);
     assert!(planned(&coding, PlanOps::Project, BIG).is_some());
+    let twice = request(vec![
+        ChatMessage::text(ChatRole::User, "fix it"),
+        call(
+            "c1",
+            EXECUTE_TOOL,
+            json!({"name": EXECUTE_TOOL, "arguments": {
+                "name": "project_read",
+                "arguments": {"project": "app", "path": "a.rs"},
+            }}),
+        ),
+        result("c1"),
+    ]);
+    assert!(planned(&twice, PlanOps::Project, BIG).is_some());
     let planning = request(vec![
         ChatMessage::text(ChatRole::User, "fix it"),
         call(

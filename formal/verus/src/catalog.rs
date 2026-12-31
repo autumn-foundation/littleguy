@@ -49,6 +49,30 @@ pub fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) -> (r: b
     // mirror-end unwraps
 }
 
+// mirror: crates/littleguy-core/src/catalog.rs peels
+pub fn peels(
+    exact: bool,
+    inner_exact: bool,
+    wrapper: bool,
+    same: bool,
+    closed: bool,
+) -> (r: bool)
+    ensures
+        // A peel needs the exact form of both layers. So the history can
+        // show the call again as the model sent it.
+        r ==> exact && inner_exact,
+        // A peel never changes the tool. The outer name is `execute_tool`,
+        // which names no catalog tool, or the two names are the same.
+        r ==> wrapper || same,
+        // A peel never takes a real input from a tool that can read
+        // `arguments`.
+        r && !wrapper ==> closed,
+{
+    // mirror-begin peels
+    exact && inner_exact && (wrapper || (same && closed))
+    // mirror-end peels
+}
+
 // mirror: crates/littleguy-core/src/catalog.rs lists_skill
 pub fn lists_skill(lens_on: bool, kept: bool) -> (r: bool)
     ensures

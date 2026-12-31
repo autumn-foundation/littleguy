@@ -14,6 +14,10 @@
 //! - It writes each marked call in the history as the `execute_tool` call
 //!   that the model sent. It removes each mark.
 //!
+//! A model can wrap a call twice. The lens removes one extra wrapper when
+//! the call then means one thing only ([`call_of`]). The mark says how the
+//! model wrapped the call.
+//!
 //! A refine overlay can guide a catalog tool. The lens then shows the tool
 //! in the tool list, with the guidance. The meta tools do not see the
 //! request, so the lens notes such tools on each `discover_tools` and
@@ -39,7 +43,7 @@ use autumn_harvest_agent::{
     ErrorKind, TokenUsage, Tool, ToolContext, ToolDefinition, ToolEffect,
 };
 use littleguy_core::catalog::{
-    self as kernel, CORE_TOOLS, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, IN_TOOL_LIST,
+    self as kernel, CORE_TOOLS, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, IN_TOOL_LIST, Wrapping,
 };
 use serde_json::{Map, Value, json};
 
@@ -496,6 +500,14 @@ impl Execute {
         let Some(name) = input.get("name").and_then(Value::as_str) else {
             return refuse("`name` must be text: the name of a catalog tool");
         };
+        if name == EXECUTE_TOOL {
+            // The lens takes one extra wrapper off. This call has another
+            // form, so the message says what `name` must hold.
+            return refuse(format!(
+                "`name` must be the catalog tool to call, not `{EXECUTE_TOOL}`. \
+                 Give the input of that tool in `arguments`."
+            ));
+        }
         if !self.catalog.contains(name) {
             // The model gives the name, so the message does not repeat an
             // unknown one.
@@ -566,13 +578,92 @@ impl Tool for Execute {
 /// The lens can then write the same input back into the history. `None`
 /// means another form.
 fn exact(input: &Value) -> Option<(&str, &Map<String, Value>)> {
-    let object = input.as_object()?;
-    if object.len() != 2 {
+    exact_keys(input.as_object()?)
+}
+
+/// [`exact`] of the keys of an input.
+fn exact_keys(input: &Map<String, Value>) -> Option<(&str, &Map<String, Value>)> {
+    if input.len() != 2 {
         return None;
     }
-    let name = object.get("name")?.as_str()?;
-    let arguments = object.get("arguments")?.as_object()?;
+    let name = input.get("name")?.as_str()?;
+    let arguments = input.get("arguments")?.as_object()?;
     Some((name, arguments))
+}
+
+/// The keywords of a JSON Schema that can add a property which
+/// `properties` does not name.
+const OPEN_KEYWORDS: [&str; 6] = [
+    "$ref",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "patternProperties",
+    "additionalProperties",
+];
+
+/// Whether `{name, arguments}` is no input of a tool with `schema`: the
+/// schema lists its properties, `arguments` is not one of them, and no
+/// keyword can add one.
+///
+/// JSON Schema lets an input hold a property that the list does not name,
+/// unless `additionalProperties` is false. Few MCP servers set it. So with
+/// no such rule, `name` must be missing from the list too. An input of two
+/// keys that the tool does not know is a wrapper. An input with a known
+/// `name` can be real, so the lens keeps it.
+fn closed(schema: &Value) -> bool {
+    let strict = schema.get("additionalProperties") == Some(&Value::Bool(false));
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| {
+            !properties.contains_key("arguments") && (strict || !properties.contains_key("name"))
+        })
+        && OPEN_KEYWORDS.iter().all(|key| {
+            schema
+                .get(*key)
+                .is_none_or(|value| *value == Value::Bool(false))
+        })
+}
+
+/// The call that an `execute_tool` input means: the tool, its arguments and
+/// the wrapping. `None` means that the input does not have the exact form.
+///
+/// The lens takes off one extra wrapper, as [`kernel::peels`] decides. The
+/// schema of the tool in `catalog` says whether `{name, arguments}` can be
+/// a real input.
+fn call_of<'a>(
+    input: &'a Value,
+    catalog: &Catalog,
+) -> Option<(&'a str, &'a Map<String, Value>, Wrapping)> {
+    let (name, arguments) = exact(input)?;
+    let Some((inner, inner_arguments)) = exact_keys(arguments) else {
+        return Some((name, arguments, Wrapping::Once));
+    };
+    let wrapper = name == EXECUTE_TOOL;
+    let takes_none = catalog
+        .get(name)
+        .is_some_and(|entry| closed(&entry.definition.input_schema));
+    if !kernel::peels(true, true, wrapper, inner == name, takes_none) {
+        return Some((name, arguments, Wrapping::Once));
+    }
+    let wrapping = if wrapper {
+        Wrapping::Twice
+    } else {
+        Wrapping::Repeated
+    };
+    Some((inner, inner_arguments, wrapping))
+}
+
+/// The `execute_tool` input that the model sent for the call of `name` with
+/// `arguments`. The inverse of [`call_of`].
+fn wrapped(name: &str, arguments: &Value, wrapping: Wrapping) -> Value {
+    let once = json!({"name": name, "arguments": arguments});
+    match wrapping {
+        Wrapping::Once => once,
+        Wrapping::Twice => json!({"name": EXECUTE_TOOL, "arguments": once}),
+        Wrapping::Repeated => json!({"name": name, "arguments": once}),
+    }
 }
 
 /// Whether `tools` offers the three meta tools.
@@ -670,10 +761,10 @@ fn shown_part(part: &ContentPart) -> Option<ContentPart> {
             name,
             arguments,
         } => kernel::unmarked(id)
-            .map(|id| ContentPart::ToolCall {
+            .map(|(id, wrapping)| ContentPart::ToolCall {
                 id: id.to_owned(),
                 name: EXECUTE_TOOL.to_owned(),
-                arguments: json!({"name": name, "arguments": arguments}),
+                arguments: wrapped(name, arguments, wrapping),
             })
             .or_else(|| {
                 kernel::unnoted(id).map(|id| ContentPart::ToolCall {
@@ -686,6 +777,7 @@ fn shown_part(part: &ContentPart) -> Option<ContentPart> {
             tool_call_id,
             content,
         } => kernel::unmarked(tool_call_id)
+            .map(|(id, _)| id)
             .or_else(|| kernel::unnoted(tool_call_id))
             .map(|id| ContentPart::ToolResult {
                 tool_call_id: id.to_owned(),
@@ -733,10 +825,11 @@ pub fn shown(request: &ChatRequest, catalog: &Catalog) -> Option<ChatRequest> {
 }
 
 /// `part` as the engine reads it: an exact `execute_tool` call of a hidden,
-/// offered tool becomes the call of that tool, with a marked id. Each
-/// other part stays.
+/// offered tool becomes the call of that tool, with a marked id. So does
+/// such a call with one extra wrapper ([`call_of`]). Each other part stays.
 fn unwrap_part(
     part: ContentPart,
+    catalog: &Catalog,
     lens: bool,
     offered: &BTreeSet<&str>,
     hidden: &BTreeSet<&str>,
@@ -750,17 +843,17 @@ fn unwrap_part(
         return part;
     };
     if name == EXECUTE_TOOL {
-        let form = exact(&input);
-        let inner = form.map_or("", |(inner, _)| inner);
+        let form = call_of(&input, catalog);
+        let inner = form.map_or("", |(inner, ..)| inner);
         if kernel::unwraps(
             lens,
             offered.contains(inner),
             hidden.contains(inner),
             form.is_some(),
-        ) && let Some((inner, arguments)) = form
+        ) && let Some((inner, arguments, wrapping)) = form
         {
             return ContentPart::ToolCall {
-                id: kernel::marked(&id),
+                id: kernel::marked(&id, wrapping),
                 name: inner.to_owned(),
                 arguments: Value::Object(arguments.clone()),
             };
@@ -793,7 +886,7 @@ pub fn unwrapped(
     let guided = guided(request, catalog);
     content
         .into_iter()
-        .map(|part| note_part(unwrap_part(part, lens, &offered, &hidden), &guided))
+        .map(|part| note_part(unwrap_part(part, catalog, lens, &offered, &hidden), &guided))
         .collect()
 }
 

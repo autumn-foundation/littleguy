@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use autumn_harvest_agent::{LiveEvent, LiveSink};
-use littleguy_core::OpRunId;
+use littleguy_core::{MessageId, OpRunId};
 use tokio::sync::mpsc;
 
 use crate::protocol::Response;
@@ -322,7 +322,11 @@ impl Live {
             run: op.run.clone(),
             since_ms: op.since_ms,
             about: None,
-            message_id: taps.current.clone().filter(|_| ours),
+            message_id: taps
+                .current
+                .as_deref()
+                .filter(|_| ours)
+                .and_then(|id| MessageId::new(id).ok()),
             stopping: halts(&taps, op.run.as_str()),
         };
         drop(taps);
@@ -716,6 +720,6 @@ mod tests {
         live.expect("a:s2");
         live.send(&start("a:s2"));
         let now = live.running().unwrap();
-        assert_eq!(now.message_id.as_deref(), Some("m-1"));
+        assert_eq!(now.message_id, Some(MessageId::new("m-1").unwrap()));
     }
 }

@@ -1850,7 +1850,10 @@ mod asking {
                     }
                 };
                 let op = tokio::time::timeout(LONG, look).await.unwrap();
-                assert_eq!(op.message_id.as_deref(), Some("c-1"));
+                assert_eq!(
+                    op.message_id,
+                    Some(littleguy_core::MessageId::new("c-1").unwrap())
+                );
                 assert_eq!(
                     op.about.as_deref(),
                     cfg!(feature = "thread-steps").then_some("Running echo hi")

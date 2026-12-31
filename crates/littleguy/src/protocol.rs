@@ -2568,7 +2568,7 @@ pub struct RunningOp {
     /// The id of the message that it answers. A heartbeat has none, and so
     /// has work that goes on after a decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
+    pub message_id: Option<MessageId>,
     /// Whether the owner stopped it already.
     #[serde(default)]
     pub stopping: bool,

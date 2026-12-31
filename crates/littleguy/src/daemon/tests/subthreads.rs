@@ -50,9 +50,11 @@ impl AgentModel for Gated {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let held = littleguy_core::op_plan::before_tail(&request.messages)
+        let text = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
-            .is_some_and(|message| MemoryModel::text(message).starts_with("hold"));
+            .map(MemoryModel::text)
+            .unwrap_or_default();
+        let held = text.starts_with("hold");
         Box::pin(async move {
             let session = crate::telemetry::session_now();
             self.sessions.lock().unwrap().push(session);
@@ -61,6 +63,12 @@ impl AgentModel for Gated {
             }
             let system = request.messages.first().map(MemoryModel::text);
             let of_thread = system.is_some_and(|text| text.contains("side thread #"));
+            if of_thread && text.starts_with("refuse this") {
+                return Err(AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Provider,
+                    "HTTP 400: refused",
+                ));
+            }
             let next = (!of_thread)
                 .then(|| self.script.lock().unwrap().pop_front())
                 .flatten();
@@ -1010,6 +1018,50 @@ async fn reported(stores: &SqliteStores, turn: u64) {
     tokio::time::timeout(LONG, wait)
         .await
         .unwrap_or_else(|_| panic!("no report {key}"));
+}
+
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_second_message_reports_the_failure_and_keeps_the_first_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let open = json!({"action": "open", "name": "Job", "message": "first question"});
+        call(&handle, "c-1", "threads", &open).await;
+        reported(&stores, 1).await;
+        let more = json!({"action": "message", "thread": 1, "message": "refuse this"});
+        call(&handle, "c-2", "threads", &more).await;
+        reported(&stores, 2).await;
+        let wakes = stores.pending_wakes().unwrap();
+        let report = &wakes.last().unwrap().about;
+        assert!(
+            report.contains("It failed:") && report.contains("HTTP 400"),
+            "{report}"
+        );
+        assert!(!report.contains("first question"), "{report}");
+        let read = call(&handle, "c-3", "read_thread", &json!({"thread": 1})).await;
+        assert!(read.contains("first question"), "{read}");
+        assert!(
+            read.contains("last_error") && read.contains("HTTP 400"),
+            "{read}"
+        );
+        let retry = json!({"action": "message", "thread": 1, "message": "third question"});
+        call(&handle, "c-4", "threads", &retry).await;
+        reported(&stores, 3).await;
+        let wakes = stores.pending_wakes().unwrap();
+        let report = &wakes.last().unwrap().about;
+        assert!(
+            report.contains("outside") && !report.contains("failed"),
+            "{report}"
+        );
+        let read = call(&handle, "c-5", "read_thread", &json!({"thread": 1})).await;
+        assert!(
+            read.contains("ok: third question") && !read.contains("last_error"),
+            "{read}"
+        );
+    })
+    .await;
 }
 
 #[cfg(feature = "followups")]

@@ -264,8 +264,19 @@ impl Main {
             .and_then(|last| usize::try_from(last).ok())
             .unwrap_or(DEFAULT_TURNS)
             .clamp(1, MAX_TURNS);
-        let turns = host.turns(id).await.map_err(|error| failed(&error))?;
+        let conversation = host
+            .conversation(id)
+            .await
+            .map_err(|error| failed(&error))?;
+        let state = conversation.as_deref().map(super::Conversation::state);
+        let turns = super::super::turns_at(state);
         let mut answer = self.seen(&thread);
+        if let Some(state) = state
+            && let Some(turn) = self.stores.turn_of(id)?
+            && let Some(error) = super::report::failure_at(state, turn.failures_before)
+        {
+            answer["last_error"] = json!(error);
+        }
         answer["turns"] = json!(shown(&turns, find, last));
         match sides {
             Ok(sides) => answer["changed_files"] = json!(sides.changed()),
@@ -370,7 +381,7 @@ fn read_thread(main: &Main) -> Arc<dyn Tool> {
     FnTool::with_context(
         "read_thread",
         format!(
-            "Read a side thread: its state, what it does now, its turns and the files that it \
+            "Read a side thread: its state, what it does now, its turns, `last_error` if it failed, and the files that it \
              changed. Without `thread`, list the threads, also those that the owner opened. `find` keeps only the \
              turns with those words. `last` sets how many turns, {DEFAULT_TURNS} when left out \
              and at most {MAX_TURNS}. `file` reads one file of the thread in place of its turns."

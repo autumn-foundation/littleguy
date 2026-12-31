@@ -194,7 +194,8 @@ An op that an editor message starts gets the files of the editor:
   runs on the machine of the owner, outside every sandbox of littleguy.
   So it waits for a permission each time, in each mode, it offers no
   `allow_always`, and `[editor] run` is off by default: without it the
-  tool does not exist. The bridge uses the ACP `terminal/*` methods only
+  tool does not exist. The permission shows the whole call: each argument
+  is one quoted line, and a character that does not show is an escape. The bridge uses the ACP `terminal/*` methods only
   when the editor offers `terminal`, shows the terminal on the tool call,
   kills the command 8 minutes after its call, and releases the terminal.
   The tool gives the model the exit code and the end of the output, as

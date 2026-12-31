@@ -16,6 +16,7 @@
 //! - [`wire`] holds the lines of the littleguy protocol that the bridge
 //!   sends and reads.
 //! - [`bridge`] is the ACP agent.
+//! - [`command_text`] is the text of a command in its permission.
 //! - [`commands`] lists the slash commands of an editor.
 //! - [`text`] holds the pure kernels: the prompt text, the tool titles and
 //!   the answer that the stream missed.
@@ -23,6 +24,7 @@
 //!   reopens after a restart.
 
 pub mod bridge;
+pub mod command_text;
 pub mod commands;
 pub mod daemon;
 pub mod files;

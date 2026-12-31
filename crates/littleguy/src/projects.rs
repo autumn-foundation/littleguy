@@ -19,6 +19,8 @@
 //! folder. The kernel [`littleguy_core::project_sprite::route`] picks where
 //! each call runs.
 
+#[cfg(feature = "change-review")]
+pub mod change_review;
 pub mod files;
 #[cfg(feature = "mutants")]
 pub mod gate;
@@ -135,6 +137,9 @@ pub struct Projects {
     /// The mutant gate of a branch that changes tests, when it is on.
     #[cfg(feature = "mutants")]
     gate: Option<gate::Gate>,
+    /// The review of a branch before its PR, when the daemon gave one.
+    #[cfg(feature = "change-review")]
+    reviews: Option<change_review::Reviews>,
     /// The client of the project Sprites, when a project has one.
     #[cfg(feature = "project-sprite")]
     zerg: Option<Arc<zerg::Zerg>>,
@@ -211,6 +216,8 @@ impl Projects {
             secrets: Arc::new(secrets),
             #[cfg(feature = "mutants")]
             gate: None,
+            #[cfg(feature = "change-review")]
+            reviews: None,
             #[cfg(feature = "project-sprite")]
             zerg,
             attended: None,
@@ -1259,6 +1266,22 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
+impl Projects {
+    /// What the agent does after a push.
+    #[cfg_attr(
+        not(feature = "change-review"),
+        expect(clippy::unused_self, reason = "the build with the reviews reads it")
+    )]
+    const fn after_push(&self) -> &'static str {
+        #[cfg(feature = "change-review")]
+        if self.reviews.is_some() && self.config.review.on {
+            return "when the change is whole, call review_change and then open_pr, or push more \
+                    commits to the same topic";
+        }
+        "open a PR with open_pr, or push more commits to the same topic"
+    }
+}
+
 /// Commits the checkout and pushes it to the branch of `topic`.
 async fn push_branch(
     projects: &Projects,
@@ -1322,7 +1345,7 @@ async fn push_branch(
         "files_total": changes.len(),
         "files_cut": changes.len() > MAX_LISTED_FILES,
         "stat": cut(&stat, MAX_DIFF_CHARS),
-        "next": "open a PR with open_pr, or push more commits to the same topic",
+        "next": projects.after_push(),
     });
     if !committed {
         answer["note"] = json!(
@@ -1673,7 +1696,24 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the PR of `topic`, unless the mutant gate found no gain.
+impl Projects {
+    /// The commit that `branch` holds on the remote, after the last push or
+    /// sync.
+    async fn pushed_head(&self, git: &Git, branch: &str) -> Result<String, AgentError> {
+        let name = format!("refs/remotes/origin/{branch}");
+        git.ok(&["rev-parse", "--verify", "-q", &name], false)
+            .await
+            .map(|head| head.trim().to_owned())
+            .map_err(|_| {
+                refuse(format!(
+                    "{branch} was not pushed. Push it with propose_branch first"
+                ))
+            })
+    }
+}
+
+/// Opens the PR of `topic`, unless its head needs a review or the mutant
+/// gate found no gain.
 async fn gated_pr(
     projects: &Projects,
     project: &Project,
@@ -1685,41 +1725,41 @@ async fn gated_pr(
     // always the one that opens the PR.
     let git = projects.shared_git(project);
     let branch = projects.branch(topic);
-    let name = format!("refs/remotes/origin/{branch}");
-    let head = git.ok(&["rev-parse", "--verify", "-q", &name], false).await;
-    let Ok(head) = head else {
-        return Err(refuse(format!(
-            "{branch} was not pushed. Push it with propose_branch first"
-        )));
-    };
+    let head = projects.pushed_head(&git, &branch).await?;
     #[cfg(feature = "mutants")]
-    {
-        match projects.pr_gate_of(project, &branch, head.trim()).await? {
-            gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
-            gate::PrGate::Open { run, says } => {
-                let measuring = says.as_deref() == Some(gate::MEASURING);
-                let body = says.map_or_else(
-                    || body.to_owned(),
-                    |says| format!("{body}\n\n{}", redact(projects, &says)),
-                );
-                let opened = post_pr(projects, project, &branch, title, &body).await?;
-                if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
-                    projects.gate_opened(id, url);
-                    // The run can end before the store knows its PR. The
-                    // runner then found no PR to tell.
-                    if measuring {
-                        projects.tell_pr(id).await;
-                    }
-                }
-                Ok(opened)
-            }
+    let gate = match projects.pr_gate_of(project, &branch, &head).await? {
+        gate::PrGate::Refuse(why) => return Err(refuse(redact(projects, &why))),
+        gate::PrGate::Open { run, says } => (run, says),
+    };
+    let body = body.to_owned();
+    #[cfg(feature = "mutants")]
+    let body = match &gate.1 {
+        Some(says) => format!("{body}\n\n{}", redact(projects, says)),
+        None => body,
+    };
+    #[cfg(feature = "change-review")]
+    let body = match projects.pr_review_of(project, &branch, &head)? {
+        change_review::PrReview::Refuse(why) => return Err(refuse(redact(projects, &why))),
+        change_review::PrReview::Open(Some(says)) => format!("{body}\n\n{says}"),
+        change_review::PrReview::Open(None) => body,
+    };
+    #[cfg(not(any(feature = "mutants", feature = "change-review")))]
+    let _ = head;
+    let opened = post_pr(projects, project, &branch, title, &body).await?;
+    #[cfg(feature = "change-review")]
+    if let Some(url) = opened["url"].as_str() {
+        projects.reviews_opened(project, &branch, url);
+    }
+    #[cfg(feature = "mutants")]
+    if let ((Some(id), says), Some(url)) = (gate, opened["url"].as_str()) {
+        projects.gate_opened(id, url);
+        // The run can end before the store knows its PR. The runner then
+        // found no PR to tell.
+        if says.as_deref() == Some(gate::MEASURING) {
+            projects.tell_pr(id).await;
         }
     }
-    #[cfg(not(feature = "mutants"))]
-    {
-        let _ = head;
-        post_pr(projects, project, &branch, title, body).await
-    }
+    Ok(opened)
 }
 
 /// The most characters of one refusal of GitHub that a tool shows.
@@ -2207,8 +2247,10 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
         out.push(project_read(projects));
         out.push(project_edit(projects));
     }
+    out.push(propose_branch(projects));
+    #[cfg(feature = "change-review")]
+    out.extend(change_review::review_change(projects));
     out.extend([
-        propose_branch(projects),
         open_pr(projects),
         project_checks(projects),
         reviews::project_reviews(projects),

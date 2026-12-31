@@ -1284,19 +1284,22 @@ impl Threads {
             }
         };
         let answer = if runs(&request) {
-            // The owner writes, so the owner watches the turn, and it owes
-            // the main chat nothing. A decision goes on with the old turn.
-            if let Some((key, _)) = message_in(&request)
-                && daemon.waiting.is_none()
-            {
-                if let Err(error) = daemon.begin_thread_turn(stores, id, key, true, false).await {
-                    let _ = reply.send(refused(error.to_string()));
-                    return;
-                }
-                daemon.kit.presence.turn.watch(true);
-            }
             match stores.move_subthread(id, Event::Start, now_ms()) {
                 Ok(Moved::Done(_)) => {
+                    // The owner writes, so the owner watches the turn, and it owes
+                    // the main chat nothing. A decision goes on with the old turn.
+                    if let Some((key, _)) = message_in(&request)
+                        && daemon.waiting.is_none()
+                    {
+                        if let Err(error) =
+                            daemon.begin_thread_turn(stores, id, key, true, false).await
+                        {
+                            self.settle(daemon, stores, id).await;
+                            let _ = reply.send(refused(error.to_string()));
+                            return;
+                        }
+                        daemon.kit.presence.turn.watch(true);
+                    }
                     if let Some(name) = message_in(&request).and_then(|(_, text)| name_from(text))
                         && let Err(error) = stores.name_subthread(id, &name, true)
                     {

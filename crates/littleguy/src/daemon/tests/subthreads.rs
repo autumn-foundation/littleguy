@@ -1021,6 +1021,44 @@ async fn reported(stores: &SqliteStores, turn: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_archived_thread_keeps_its_failure_when_it_refuses_a_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let thread = new_thread(&handle, "open-1").await;
+        say(&handle, thread, "m-1", "first question").await;
+        let failed = ask(&handle, beside(thread, request("m-2", "refuse this"))).await;
+        assert!(
+            matches!(&failed, Response::NoAnswer { reason } if reason.contains("HTTP 400")),
+            "{failed:?}"
+        );
+        ask(&handle, Request::SubthreadArchive { thread }).await;
+        let refused = ask(&handle, beside(thread, request("m-3", "try again"))).await;
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("archived")),
+            "{refused:?}"
+        );
+        let restored = ask(&handle, Request::SubthreadRestore { thread }).await;
+        assert!(
+            matches!(restored, Response::Subthread { .. }),
+            "{restored:?}"
+        );
+        let read = call(
+            &handle,
+            "read-restored",
+            "read_thread",
+            &json!({"thread": 1}),
+        )
+        .await;
+        assert!(
+            read.contains("last_error") && read.contains("HTTP 400"),
+            "{read}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn replaying_a_message_keeps_the_failure_of_the_latest_turn() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = open_main(dir.path(), &open_tools(), &Arc::default());

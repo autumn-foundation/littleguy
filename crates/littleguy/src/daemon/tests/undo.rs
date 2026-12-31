@@ -931,7 +931,10 @@ async fn reconciliation_survives_the_checkpoint() {
     let next = daemon
         .handle_request(UID, request("u-3", "read again"))
         .await;
-    assert_eq!(reply_text(&next), "Done.", "{next:?}");
+    assert!(
+        reply_text(&next) == "Done.",
+        "expected completion after approval"
+    );
     assert!(model.answered("buy tea"));
 }
 

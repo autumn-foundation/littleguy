@@ -213,17 +213,17 @@ impl Op {
             }
             // The tool catalog sends a call of a tool behind it as
             // `execute_tool`, with the name of the tool in its arguments.
-            let (name, arguments) = if name == EXECUTE_TOOL {
-                (
-                    arguments
+            // The model can wrap a call twice, and the catalog runs it.
+            let (mut name, mut arguments) = (name.as_str(), arguments);
+            for _ in 0..2 {
+                if name == EXECUTE_TOOL {
+                    name = arguments
                         .get("name")
                         .and_then(Value::as_str)
-                        .unwrap_or(name),
-                    arguments.get("arguments").unwrap_or(arguments),
-                )
-            } else {
-                (name.as_str(), arguments)
-            };
+                        .unwrap_or(name);
+                    arguments = arguments.get("arguments").unwrap_or(arguments);
+                }
+            }
             self.called = true;
             self.project |= is_project_tool(name);
             if name == UPDATE_PLAN_TOOL

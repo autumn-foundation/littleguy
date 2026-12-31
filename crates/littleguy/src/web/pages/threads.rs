@@ -189,16 +189,24 @@ fn heading(entry: &SubthreadEntry, oob: bool) -> Markup {
 /// first model call, and in a build without `thread-spend`.
 async fn cost_of(web: &Owner, entry: &SubthreadEntry) -> Option<String> {
     let since_ms = entry.created_ms;
-    match ask(web, within(entry.id, Request::Spend { since_ms })).await {
-        Answer::Spend {
-            models, partial, ..
-        } if !models.is_empty() => {
-            let micros = models.iter().map(|row| row.cost_usd_micros).sum();
-            let floor = partial || models.iter().any(|row| row.unpriced_calls > 0);
-            Some(littleguy_core::diary::dollars(micros, floor))
-        }
-        _ => None,
+    cost_in(&ask(web, within(entry.id, Request::Spend { since_ms })).await)
+}
+
+/// The cost in the answer to a `spend` request. A purge can take each call
+/// of an old thread, so a partial answer with no row is still a floor.
+fn cost_in(answer: &Answer) -> Option<String> {
+    let Answer::Spend {
+        models, partial, ..
+    } = answer
+    else {
+        return None;
+    };
+    if models.is_empty() && !partial {
+        return None;
     }
+    let micros = models.iter().map(|row| row.cost_usd_micros).sum();
+    let floor = *partial || models.iter().any(|row| row.unpriced_calls > 0);
+    Some(littleguy_core::diary::dollars(micros, floor))
 }
 
 /// The cost so far of a thread, on its page (ADR
@@ -570,6 +578,18 @@ pub(super) async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_whose_calls_are_all_gone_still_shows_a_floor() {
+        let spend = |partial| Answer::Spend {
+            since_ms: 1,
+            models: Vec::new(),
+            partial,
+            threads: Vec::new(),
+        };
+        assert_eq!(cost_in(&spend(false)), None, "no call yet");
+        assert_eq!(cost_in(&spend(true)).as_deref(), Some("$0.00+"));
+    }
     use crate::protocol::Speaker;
 
     fn turns(texts: &[&str]) -> Vec<Turn> {

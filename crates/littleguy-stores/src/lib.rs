@@ -99,6 +99,7 @@ pub mod patches;
 pub mod plans;
 #[cfg(feature = "prompts")]
 pub mod prompt_evals;
+#[cfg(feature = "reflexes")]
 pub mod reflex_log;
 #[cfg(feature = "self-debug")]
 pub mod runlog;

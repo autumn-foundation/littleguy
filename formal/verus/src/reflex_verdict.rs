@@ -141,8 +141,9 @@ pub fn act(switch: Switch, verdict: Verdict, held: bool, said: bool, texts: u32)
         switch is Off || said ==> r is Rest,
         // A quiet reflex is silent unless the owner keeps it.
         verdict is Quiet && !(switch is Kept) ==> r is Rest,
-        // An op never gets more than three texts.
-        r is Speak ==> texts < MAX_TEXTS,
+        // An op never gets more than three texts, and a held op stops at the
+        // same number. So both arms do the same work.
+        texts >= MAX_TEXTS ==> r is Rest,
         // The held arm never sees the text.
         held ==> !(r is Speak),
         // A reflex that the owner keeps never stops because of a verdict.
@@ -151,13 +152,12 @@ pub fn act(switch: Switch, verdict: Verdict, held: bool, said: bool, texts: u32)
     // mirror-begin act
     if matches!(switch, Switch::Off)
         || said
+        || texts >= MAX_TEXTS
         || (matches!(verdict, Verdict::Quiet) && !matches!(switch, Switch::Kept))
     {
         Act::Rest
     } else if held {
         Act::Hold
-    } else if texts >= MAX_TEXTS {
-        Act::Rest
     } else {
         Act::Speak
     }

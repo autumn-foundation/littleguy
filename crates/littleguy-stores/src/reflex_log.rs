@@ -102,18 +102,27 @@ impl SqliteStores {
     /// Returns an error when the store cannot write.
     pub fn record_reflex(&self, said: &Said<'_>) -> Result<(), AgentError> {
         self.write(|tx| {
+            let chars = i64::try_from(said.chars).unwrap_or(i64::MAX);
+            // An upsert takes a new id even when it only updates. The trim
+            // counts ids, so it would then keep fewer ops.
+            let known = tx.execute(
+                "UPDATE reflex_log SET chars = chars + ?4, texts = texts + 1 \
+                 WHERE run = ?1 AND reflex = ?2 AND version = ?3",
+                params![said.run, said.reflex, said.version, chars],
+            )?;
+            if known > 0 {
+                return Ok(());
+            }
             tx.execute(
                 "INSERT INTO reflex_log (at_ms, reflex, version, run, held, chars, texts) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) \
-                 ON CONFLICT (run, reflex, version) DO UPDATE SET \
-                 chars = chars + excluded.chars, texts = texts + 1",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
                 params![
                     said.at_ms,
                     said.reflex,
                     said.version,
                     said.run,
                     said.held,
-                    i64::try_from(said.chars).unwrap_or(i64::MAX)
+                    chars
                 ],
             )?;
             tx.execute(
@@ -274,6 +283,20 @@ mod tests {
         stores.set_reflex("index", Switch::On).unwrap();
         let standing = stores.reflex_standing("index", 1, 2_000).unwrap();
         assert_eq!(standing, Standing::default());
+    }
+
+    #[test]
+    fn a_second_text_takes_no_id() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        for run in ["a", "a", "a", "b"] {
+            stores.record_reflex(&said(run, false, 1)).unwrap();
+        }
+        let last: i64 = stores
+            .read(
+                |conn| Ok(conn.query_row("SELECT max(id) FROM reflex_log", [], |row| row.get(0))?),
+            )
+            .unwrap();
+        assert_eq!(last, 2);
     }
 
     #[test]

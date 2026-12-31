@@ -185,6 +185,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
 | `prompts` | no | The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR `a-prompt-edit-proves-itself`). | none |
+| `reflexes` | no | What each reflex did, and the switch of the owner (`reflex_log`, ADR `a-reflex-answers-a-move`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
 | `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
 | `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `tokio`, `toml`, `autumn-plugin-aletheiadb/semantic-reasoning` |

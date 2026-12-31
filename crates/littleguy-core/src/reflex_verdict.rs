@@ -141,19 +141,19 @@ pub const fn held_back(hash: u64, hold_out: u64) -> bool {
 /// What a reflex does with a match.
 ///
 /// `said` says that it already spoke of this subject in the op, and
-/// `texts` counts the texts of the op so far.
+/// `texts` counts the texts of the op so far, held back or not. Both arms
+/// stop at the same number, so they do the same work.
 #[must_use]
 pub const fn act(switch: Switch, verdict: Verdict, held: bool, said: bool, texts: u32) -> Act {
     // mirror-begin act
     if matches!(switch, Switch::Off)
         || said
+        || texts >= MAX_TEXTS
         || (matches!(verdict, Verdict::Quiet) && !matches!(switch, Switch::Kept))
     {
         Act::Rest
     } else if held {
         Act::Hold
-    } else if texts >= MAX_TEXTS {
-        Act::Rest
     } else {
         Act::Speak
     }
@@ -230,5 +230,6 @@ mod tests {
         assert_eq!(act(Switch::Kept, works, false, false, 2), Act::Speak);
         assert_eq!(act(Switch::Kept, works, false, false, 3), Act::Rest);
         assert_eq!(act(Switch::Kept, works, true, false, 0), Act::Hold);
+        assert_eq!(act(Switch::On, works, true, false, 3), Act::Rest);
     }
 }

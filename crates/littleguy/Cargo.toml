@@ -353,7 +353,7 @@ reversibility = []
 # to the result of a tool call, with its switch and whether the text
 # changes what the assistant does. One task in four is held back to see
 # that (ADR `a-reflex-answers-a-move`). `index-reflex` is the first one.
-reflexes = []
+reflexes = ["littleguy-stores/reflexes"]
 # `lg sources` and the Sources page: the hosts that `web_fetch` read in a
 # window, from the fetch log, the most pages first, with the pages that
 # came back thin, and whether a browser would help (ADR

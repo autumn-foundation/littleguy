@@ -510,6 +510,8 @@ impl SpannedTool {
             lg.run = ctx.run_id.as_str(),
             lg.session = Empty,
             lg.repository = Empty,
+            // The tool fills it in (`littleguy_core::fault`).
+            lg.tool.fault = Empty,
             error.type = Empty,
         ));
         let started = Instant::now();

@@ -35,6 +35,7 @@ pub mod embed;
 pub mod entity;
 pub mod explore;
 pub mod fact_key;
+pub mod fault;
 pub mod find;
 pub mod folder_path;
 pub mod gate;

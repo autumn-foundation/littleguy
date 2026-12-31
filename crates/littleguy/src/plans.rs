@@ -52,6 +52,7 @@ use jiff::Timestamp;
 use littleguy_core::call_key;
 #[cfg(feature = "skills")]
 use littleguy_core::refusal::as_refusal;
+use littleguy_core::refusal::refused;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
 use littleguy_stores::plans::{Goal, Idea, Note};
@@ -175,7 +176,7 @@ fn read_goal(stores: &SqliteStores, goal: i64, now: i64) -> Result<Value, AgentE
     found
         .map(|row| json!({"goal": goal_json(row, now)}))
         .ok_or_else(|| {
-            refuse(format!(
+            refused(format!(
                 "no goal {goal} is active or proposed. list_plans with no goal lists them"
             ))
         })
@@ -190,7 +191,7 @@ fn read_idea(stores: &SqliteStores, idea: i64) -> Result<Value, AgentError> {
         .map(|open| json!({"idea": open}))
         .or_else(|| find(&plans.answered).map(|done| json!({"answered_idea": done})))
         .ok_or_else(|| {
-            refuse(format!(
+            refused(format!(
                 "no idea {idea} is open or newly answered. list_plans with no idea lists them"
             ))
         })
@@ -205,10 +206,10 @@ fn read_one(stores: &SqliteStores, input: &Value) -> Result<Option<Value>, Agent
         .filter(|name| !input[*name].is_null())
         .collect();
     if asked.len() > 1 {
-        return Err(AgentError::new(
-            ErrorKind::Tool,
-            format!("give only one of {} in a call", asked.join(", ")),
-        ));
+        return Err(refused(format!(
+            "give only one of {} in a call",
+            asked.join(", ")
+        )));
     }
     match asked.first() {
         #[cfg(feature = "plans")]

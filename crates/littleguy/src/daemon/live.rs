@@ -24,7 +24,7 @@ pub const LIVE_PIECES: usize = 256;
 /// Why a tool call of a stopped op fails, and why each of its editor calls
 /// ends. The model reads it, so it says what to do next.
 #[cfg(feature = "acp")]
-pub const STOPPED: &str = "The owner stopped this op in the editor. Call no more tools. \
+pub const STOPPED: &str = "The owner stopped this op. Call no more tools. \
                            End the turn with one short line.";
 
 /// One piece of a live answer, in order.

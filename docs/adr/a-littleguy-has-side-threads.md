@@ -66,6 +66,7 @@ conversation in the same file waits for the first one, whatever `lg` does.
 - **A message waits on disk.** Each message of the main chat is a row in
   `subthread_asks` with the key of its tool call. The call returns at once,
   and the thread runs its messages in order. A restart goes on with them.
+  A thread with a queued message cannot be archived, even before its turn starts.
 - **A report is a wake.** A turn that the main chat asked for ends with a wake
   that is due now, so the main chat goes on by itself. The report has no
   place in the count of chained wakes. A turn that the owner asked for gives
@@ -98,7 +99,7 @@ conversation in the same file waits for the first one, whatever `lg` does.
   own turn, and the thread starts with those.
 - **A loop is refused, not a number.** The same brief while its first thread
   is not archived, and the same message to one thread within an hour, are
-  refused.
+  refused. A message dropped before its turn does not count.
 - **A stop ends the turn soon, not at once.** A turn that runs calls no more
   tools. A turn that waits for the owner ends, with its request. Messages that
   wait are dropped, and no report comes.

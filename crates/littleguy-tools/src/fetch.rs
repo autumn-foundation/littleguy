@@ -13,6 +13,7 @@ use std::time::Duration;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::addr::is_public;
+use littleguy_core::fault::Fault;
 use reqwest::Url;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use serde_json::{Value, json};
@@ -124,12 +125,12 @@ impl FetchTool {
             }
             client.build()
         })
-        .map_err(|e| refuse(format!("the HTTP client did not start: {e}")))?;
+        .map_err(|e| broke(format!("the HTTP client did not start: {e}")))?;
         client
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| refuse(format!("{url} did not answer: {e}")))
+            .map_err(|e| broke(format!("{url} did not answer: {e}")))
     }
 
     /// The addresses of `url`, when each one may be reached.
@@ -148,7 +149,7 @@ impl FetchTool {
         let addrs: Vec<SocketAddr> = match url.host() {
             Some(Host::Domain(domain)) => tokio::net::lookup_host((domain, port))
                 .await
-                .map_err(|e| refuse(format!("{domain} did not resolve: {e}")))?
+                .map_err(|e| broke(format!("{domain} did not resolve: {e}")))?
                 .collect(),
             Some(Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
             Some(Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
@@ -222,6 +223,12 @@ impl FetchTool {
     }
 }
 
+/// The error of a request that the network or the site failed.
+fn broke(message: String) -> AgentError {
+    Fault::Service.mark();
+    refuse(message)
+}
+
 /// Whether a body of `content_type` is text. A missing type may be.
 fn is_text(content_type: &str) -> bool {
     let mime = content_type.split(';').next().unwrap_or_default().trim();
@@ -255,7 +262,7 @@ async fn read_capped(mut response: reqwest::Response) -> Result<(String, bool), 
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| refuse(format!("the page was cut off: {e}")))?
+        .map_err(|e| broke(format!("the page was cut off: {e}")))?
     {
         let room = MAX_BODY_BYTES - bytes.len();
         if chunk.len() >= room {
@@ -264,7 +271,7 @@ async fn read_capped(mut response: reqwest::Response) -> Result<(String, bool), 
                 || response
                     .chunk()
                     .await
-                    .map_err(|e| refuse(format!("the page was cut off: {e}")))?
+                    .map_err(|e| broke(format!("the page was cut off: {e}")))?
                     .is_some();
             return Ok((String::from_utf8_lossy(&bytes).into_owned(), cut));
         }

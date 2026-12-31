@@ -206,7 +206,7 @@ impl SqliteStores {
             }
             let repeated: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM subthread_asks \
-                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3)",
+                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3 AND state != 'stopped')",
                 params![id.get(), asker.now_ms.saturating_sub(REPEAT_MS), text],
                 |row| row.get(0),
             )?;
@@ -538,6 +538,28 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_thread_with_a_queued_message_refuses_archive() {
+        use crate::subthreads::Moved;
+
+        let stores = stores();
+        let id = opened(&stores, "c1", "fix the docs").id;
+        let first = stores.next_ask(id).unwrap().unwrap();
+        stores.end_ask(first.id).unwrap();
+        stores
+            .ask_subthread(id, "and the site", &asker("c2", 2))
+            .unwrap();
+
+        // The worker has not started the next turn yet.
+        let archive = || stores.move_subthread(id, Event::Archive, 3).unwrap();
+        assert!(matches!(archive(), Moved::Refused(t) if t.phase == Phase::Idle));
+        assert_eq!(stores.subthreads_with_work().unwrap(), [id]);
+        let next = stores.next_ask(id).unwrap().unwrap();
+        assert_eq!(next.text, "and the site");
+        stores.end_ask(next.id).unwrap();
+        assert!(matches!(archive(), Moved::Done(t) if t.phase == Phase::Archived));
+    }
+
+    #[test]
     fn a_wake_reaches_a_thread_of_the_owner_once_until_it_is_archived() {
         let stores = stores();
         let owned = stores
@@ -586,6 +608,8 @@ mod tests {
             Asked::Waits(two)
         );
         // An archived thread is out of the way.
+        let brief = stores.next_ask(one.id).unwrap().unwrap();
+        stores.end_ask(brief.id).unwrap();
         stores.move_subthread(one.id, Event::Archive, 12).unwrap();
         assert!(matches!(
             stores.ask_subthread(one.id, "x", &asker("c8", 13)).unwrap(),
@@ -646,6 +670,30 @@ mod tests {
             panic!("a marked chat opens a marked thread");
         };
         assert!(outside(second.id));
+    }
+
+    #[test]
+    fn a_stop_allows_a_new_send_of_only_the_dropped_message() {
+        let stores = stores();
+        let thread = opened(&stores, "c1", "one");
+        let id = thread.id;
+        let first = stores.next_ask(id).unwrap().unwrap();
+        stores.end_ask(first.id).unwrap();
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c2");
+        stores.stop_asked(id).unwrap();
+
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap(), None, "a replay stays dropped");
+        assert_eq!(
+            stores.ask_subthread(id, "one", &asker("c3", 3)).unwrap(),
+            Asked::Repeat(thread.clone())
+        );
+        assert_eq!(
+            stores.ask_subthread(id, "two", &asker("c4", 4)).unwrap(),
+            Asked::Waits(thread)
+        );
+        assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c4");
     }
 
     #[test]

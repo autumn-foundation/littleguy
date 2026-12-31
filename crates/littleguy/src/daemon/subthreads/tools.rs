@@ -220,6 +220,9 @@ impl Main {
         }
         match self.stores.move_subthread(id, Event::Archive, now_ms())? {
             Moved::Done(thread) => Ok(row(&thread)),
+            Moved::Refused(thread) if thread.phase == Phase::Idle => Err(refused(format!(
+                "side thread {id} has a queued message. Stop it first, or wait until its turn ends"
+            ))),
             Moved::Refused(thread) => Err(refused(format!(
                 "side thread {id} is {}. Stop it first, or wait until its turn ends",
                 entry_of(&thread).phase.label()

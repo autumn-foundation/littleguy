@@ -153,6 +153,10 @@ name = "logs_fixture"
 required-features = ["self-debug"]
 
 [[example]]
+name = "looks_fixture"
+required-features = ["session-cases"]
+
+[[example]]
 name = "subthreads_fixture"
 required-features = ["subthreads"]
 

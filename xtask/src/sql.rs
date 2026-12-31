@@ -50,6 +50,9 @@
 //! With `--council`, the run profiles the quiet ticks and the messages of a
 //! daemon with a council, after that many days (`sql/council.rs`).
 //!
+//! With `--looks`, the run profiles the nightly look for real cases of each
+//! kept skill, on the load log of that many days (`sql/looks.rs`).
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -73,6 +76,7 @@ use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 mod council;
 mod logs;
+mod looks;
 mod said;
 mod scripts;
 mod threads;
@@ -125,6 +129,10 @@ pub struct SqlArgs {
     /// alone, on the proposals of this many days and no history.
     #[arg(long, conflicts_with_all = ["turns", "skills", "scripts", "workspace", "ticks", "threads", "logs"])]
     pub council: Option<u32>,
+    /// Profile the nightly look for real cases of each kept skill alone, on
+    /// the load log of this many days. It takes about a minute.
+    #[arg(long, conflicts_with_all = ["turns", "skills", "scripts", "workspace", "ticks", "threads", "logs", "council"])]
+    pub looks: Option<u32>,
 }
 
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
@@ -816,6 +824,9 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     }
     if let Some(days) = args.council {
         return council::run(root, &lg_bin, &home, &log, days, args);
+    }
+    if let Some(days) = args.looks {
+        return looks::run(root, &lg_bin, &home, &log, days, args);
     }
     seed_plans(root, &home, args.turns)?;
     seed_news(root, &home, args.turns)?;

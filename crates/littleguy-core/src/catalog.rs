@@ -4,11 +4,12 @@
 //! tools wait in a catalog. The model finds one with `discover_tools`,
 //! reads it with `describe_tool`, and calls it with `execute_tool`.
 //!
-//! A model lens rewrites what the provider sees. Two verdicts decide it:
+//! A model lens rewrites what the provider sees. Three verdicts decide it:
 //!
 //! - [`hides`]: the lens removes a tool from the tool list.
 //! - [`unwraps`]: the lens turns an `execute_tool` call into a call of the
 //!   inner tool, before the engine reads it.
+//! - [`peels`]: the lens first removes one extra wrapper from such a call.
 //!
 //! Skills wait in a catalog too (ADR `skills-behind-a-catalog`). The skill
 //! lens keeps a core skill in the skill listing of the system prompt, as
@@ -18,7 +19,8 @@
 //! `formal/verus/src/catalog.rs` proves that a hidden tool is always a
 //! catalog tool, and never a core or meta tool. It also proves that an
 //! unwrap reaches only an offered tool that the lens hides, in the exact
-//! form. It proves that [`page`] lists each match once, in order. It
+//! form. It proves that a peel never changes the tool that the call names.
+//! It proves that [`page`] lists each match once, in order. It
 //! proves that [`fused`] keeps each match of the words or the meaning, and
 //! puts each tool whose name holds every query word first. Each body
 //! between the mirror markers matches the proof. `verus_mirror` fails when
@@ -116,6 +118,35 @@ pub const fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) ->
     // mirror-begin unwraps
     lens_on && offered && hidden && exact
     // mirror-end unwraps
+}
+
+/// Whether the lens removes one extra wrapper from an `execute_tool` call.
+///
+/// A model can wrap a call twice. The arguments of the call then have the
+/// form `{name, arguments}` again.
+///
+/// - `exact`: the input has the exact form, as for [`unwraps`].
+/// - `inner_exact`: its arguments have the exact form too.
+/// - `wrapper`: the outer name is `execute_tool`. That call has no other
+///   meaning, because `execute_tool` is not a catalog tool.
+/// - `same`: the two names are the same.
+/// - `closed`: the schema of the tool does not take the form
+///   `{name, arguments}`. So the form is not an input of the tool.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "each bool is one fact of the verdict, as the Verus proof states it"
+)]
+pub const fn peels(
+    exact: bool,
+    inner_exact: bool,
+    wrapper: bool,
+    same: bool,
+    closed: bool,
+) -> bool {
+    // mirror-begin peels
+    exact && inner_exact && (wrapper || (same && closed))
+    // mirror-end peels
 }
 
 /// Whether `name` can be a skill name: 1 to 64 of `a-z`, `0-9`, `_` and
@@ -369,22 +400,51 @@ pub fn fuse(query: &str, items: &[(&str, &str)], meaning: &[usize]) -> Vec<usize
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
-/// The mark at the end of the id of an unwrapped call. The lens adds it
-/// when it unwraps a call. The lens removes it before the provider reads
-/// the id. It uses only the characters of a provider id.
-pub const UNWRAP_MARK: &str = "_via_execute_tool";
-
-/// `id` with [`UNWRAP_MARK`].
-#[must_use]
-pub fn marked(id: &str) -> String {
-    format!("{id}{UNWRAP_MARK}")
+/// How the model wrapped a call that the lens unwrapped. The mark of the
+/// call id keeps it, so the history can show the call as the model sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrapping {
+    /// `execute_tool {name: X, arguments: {..}}`.
+    Once,
+    /// `execute_tool {name: execute_tool, arguments: {name: X, arguments: {..}}}`.
+    Twice,
+    /// `execute_tool {name: X, arguments: {name: X, arguments: {..}}}`.
+    Repeated,
 }
 
-/// The id of the model when `id` has [`UNWRAP_MARK`], else `None`.
+impl Wrapping {
+    /// Each wrapping.
+    pub const ALL: [Self; 3] = [Self::Once, Self::Twice, Self::Repeated];
+
+    /// The mark at the end of the id of the unwrapped call. The lens adds
+    /// it when it unwraps a call. The lens removes it before the provider
+    /// reads the id. It uses only the characters of a provider id. No mark
+    /// is the end of another one, so an id gives one wrapping.
+    #[must_use]
+    pub const fn mark(self) -> &'static str {
+        match self {
+            Self::Once => "_via_execute_tool",
+            Self::Twice => "_via_execute_tool_twice",
+            Self::Repeated => "_via_execute_tool_repeated",
+        }
+    }
+}
+
+/// `id` with the mark of `wrapping`.
 #[must_use]
-pub fn unmarked(id: &str) -> Option<&str> {
-    id.strip_suffix(UNWRAP_MARK)
-        .filter(|model| !model.is_empty())
+pub fn marked(id: &str, wrapping: Wrapping) -> String {
+    format!("{id}{}", wrapping.mark())
+}
+
+/// The id of the model and the wrapping, when `id` has a mark of
+/// [`Wrapping`], else `None`.
+#[must_use]
+pub fn unmarked(id: &str) -> Option<(&str, Wrapping)> {
+    Wrapping::ALL.into_iter().find_map(|wrapping| {
+        id.strip_suffix(wrapping.mark())
+            .filter(|model| !model.is_empty())
+            .map(|model| (model, wrapping))
+    })
 }
 
 /// The mark at the end of the id of a `discover_tools` or `describe_tool`
@@ -449,6 +509,20 @@ mod tests {
     fn the_lens_never_unwraps_to_a_shown_tool_or_an_inexact_call() {
         assert!(!unwraps(true, true, false, true));
         assert!(!unwraps(true, true, true, false));
+    }
+
+    #[test]
+    fn a_peel_needs_two_exact_layers() {
+        assert!(peels(true, true, true, false, false));
+        assert!(peels(true, true, false, true, true));
+        assert!(!peels(false, true, true, true, true));
+        assert!(!peels(true, false, true, true, true));
+    }
+
+    #[test]
+    fn a_peel_never_changes_the_named_tool_or_a_real_input() {
+        assert!(!peels(true, true, false, false, true));
+        assert!(!peels(true, true, false, true, false));
     }
 
     #[test]
@@ -533,11 +607,20 @@ mod tests {
 
     #[test]
     fn a_mark_goes_on_and_comes_off() {
-        assert_eq!(marked("toolu_1"), "toolu_1_via_execute_tool");
-        assert_eq!(unmarked(&marked("toolu_1")), Some("toolu_1"));
+        // A stored history holds this mark, so it never changes.
+        assert_eq!(
+            marked("toolu_1", Wrapping::Once),
+            "toolu_1_via_execute_tool"
+        );
         assert_eq!(unmarked("toolu_1"), None);
-        assert_eq!(unmarked(UNWRAP_MARK), None);
-        assert!(is_tool_name(UNWRAP_MARK));
+        for wrapping in Wrapping::ALL {
+            assert_eq!(
+                unmarked(&marked("toolu_1", wrapping)),
+                Some(("toolu_1", wrapping))
+            );
+            assert_eq!(unmarked(wrapping.mark()), None);
+            assert!(is_tool_name(wrapping.mark()));
+        }
     }
 
     #[test]
@@ -546,7 +629,7 @@ mod tests {
         assert_eq!(unnoted(&noted("toolu_1")), Some("toolu_1"));
         assert_eq!(unnoted("toolu_1"), None);
         assert_eq!(unnoted(NOTED_MARK), None);
-        assert_eq!(unnoted(&marked("toolu_1")), None);
+        assert_eq!(unnoted(&marked("toolu_1", Wrapping::Once)), None);
         assert_eq!(unmarked(&noted("toolu_1")), None);
         assert!(is_tool_name(NOTED_MARK));
     }
@@ -598,9 +681,10 @@ mod tests {
 
         /// The mark round-trips for each id.
         #[test]
-        fn a_mark_round_trips(id in "[A-Za-z0-9_-]{1,40}") {
-            let mark = marked(&id);
-            prop_assert_eq!(unmarked(&mark), Some(id.as_str()));
+        fn a_mark_round_trips(id in "[A-Za-z0-9_-]{1,40}", which in 0usize..3) {
+            let wrapping = Wrapping::ALL[which];
+            let mark = marked(&id, wrapping);
+            prop_assert_eq!(unmarked(&mark), Some((id.as_str(), wrapping)));
         }
     }
 

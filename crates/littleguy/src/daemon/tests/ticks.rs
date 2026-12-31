@@ -482,14 +482,26 @@ async fn a_tick_that_calls_memory_writes_nothing() {
 #[cfg(feature = "catalog")]
 const EXECUTE_SEND: &str = r#"use execute_tool {"name": "send", "arguments": {}}"#;
 
+/// [`EXECUTE_SEND`] with the extra wrapper that the lens takes off.
+#[cfg(feature = "catalog")]
+const EXECUTE_SEND_TWICE: &str =
+    r#"use execute_tool {"name": "execute_tool", "arguments": {"name": "send", "arguments": {}}}"#;
+
 /// A tick cannot act outside. A call through `execute_tool` meets the same
 /// rule as a call by name.
 #[cfg(feature = "catalog")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tick_cannot_act_outside_through_execute_tool() {
+    for prompt in [EXECUTE_SEND, EXECUTE_SEND_TWICE] {
+        Box::pin(a_tick_cannot_act_outside_with(prompt)).await;
+    }
+}
+
+#[cfg(feature = "catalog")]
+async fn a_tick_cannot_act_outside_with(prompt: &str) {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
-    let config = tick_config(TickWrites::Workspace, EXECUTE_SEND);
+    let config = tick_config(TickWrites::Workspace, prompt);
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(outside.calls(), 0, "the tick sent");
@@ -503,9 +515,7 @@ async fn a_tick_cannot_act_outside_through_execute_tool() {
     }
     // A person still sends through the catalog.
     clock.set("2026-11-14T13:30:00Z");
-    let answer = daemon
-        .handle_request(UID, request("p-2", EXECUTE_SEND))
-        .await;
+    let answer = daemon.handle_request(UID, request("p-2", prompt)).await;
     assert_eq!(reply_text(&answer), "got: done");
 }
 

@@ -8,7 +8,10 @@
 //! A lookup key joins its parts with [`SEP`], a unit separator. No scope,
 //! block or key that the engine makes holds that character.
 
-use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, NodeView, ReadTx, WriteTx};
+use autumn_plugin_aletheiadb::aletheiadb::Node;
+use autumn_plugin_aletheiadb::{
+    AletheiaDbError, EdgeView, NodeView, ReadTx, WriteTx, properties_to_json,
+};
 use serde_json::{Map, Value};
 
 use super::lookup::covered;
@@ -201,6 +204,20 @@ pub fn find_all(
         .into_iter()
         .map(|id| tx.node(id))
         .collect()
+}
+
+/// The view of `node` without its embedding, as if the node waits for one.
+///
+/// A vector in a view is one JSON number for each dimension, so it costs more
+/// than the rest of the node (ADR `a-search-leaves-the-vectors-in-the-store`).
+#[must_use]
+pub fn plain(node: &Node) -> NodeView {
+    let properties = node.properties.clone().builder().remove(EMBEDDING).build();
+    NodeView {
+        id: node.id.as_u64(),
+        label: node.label.to_string(),
+        properties: properties_to_json(&properties),
+    }
 }
 
 /// Runs `each` on every node with `label`, in id order. It holds one node

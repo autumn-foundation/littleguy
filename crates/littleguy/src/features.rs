@@ -23,7 +23,10 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 85] = [
+///
+/// It is a slice, so no count stands here. Two branches that each add a
+/// feature would write the same count, and the merge would not build.
+pub const ALL: &[Feature] = &[
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),

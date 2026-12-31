@@ -1731,17 +1731,18 @@ async fn gated_pr(
         gate::PrGate::Refuse(why) => return Err(refuse(redact(projects, &why))),
         gate::PrGate::Open { run, says } => (run, says),
     };
-    let mut body = body.to_owned();
+    let body = body.to_owned();
     #[cfg(feature = "mutants")]
-    if let Some(says) = &gate.1 {
-        body = format!("{body}\n\n{}", redact(projects, says));
-    }
+    let body = match &gate.1 {
+        Some(says) => format!("{body}\n\n{}", redact(projects, says)),
+        None => body,
+    };
     #[cfg(feature = "change-review")]
-    match projects.pr_review_of(project, &branch, &head)? {
+    let body = match projects.pr_review_of(project, &branch, &head)? {
         change_review::PrReview::Refuse(why) => return Err(refuse(redact(projects, &why))),
-        change_review::PrReview::Open(Some(says)) => body = format!("{body}\n\n{says}"),
-        change_review::PrReview::Open(None) => {}
-    }
+        change_review::PrReview::Open(Some(says)) => format!("{body}\n\n{says}"),
+        change_review::PrReview::Open(None) => body,
+    };
     #[cfg(not(any(feature = "mutants", feature = "change-review")))]
     let _ = head;
     let opened = post_pr(projects, project, &branch, title, &body).await?;

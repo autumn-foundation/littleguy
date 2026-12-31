@@ -1020,6 +1020,37 @@ async fn reported(stores: &SqliteStores, turn: u64) {
         .unwrap_or_else(|_| panic!("no report {key}"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn replaying_a_message_keeps_the_failure_of_the_latest_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let thread = new_thread(&handle, "open-1").await;
+        say(&handle, thread, "m-1", "first question").await;
+        let failed = ask(&handle, beside(thread, request("m-2", "refuse this"))).await;
+        assert!(
+            matches!(&failed, Response::NoAnswer { reason } if reason.contains("HTTP 400")),
+            "{failed:?}"
+        );
+        for (key, text) in [("m-2", "refuse this"), ("m-1", "first question")] {
+            let replay = ask(&handle, beside(thread, request(key, text))).await;
+            assert!(matches!(replay, Response::Duplicate { .. }), "{replay:?}");
+            let read = call(
+                &handle,
+                &format!("read-{key}"),
+                "read_thread",
+                &json!({"thread": 1}),
+            )
+            .await;
+            assert!(
+                read.contains("last_error") && read.contains("HTTP 400"),
+                "{read}"
+            );
+        }
+    })
+    .await;
+}
+
 #[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_second_message_reports_the_failure_and_keeps_the_first_turn() {

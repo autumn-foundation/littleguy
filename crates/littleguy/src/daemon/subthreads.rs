@@ -626,13 +626,17 @@ fn why_not(thread: &Subthread) -> Response {
     })
 }
 
-/// The text of a message in `request`, for the name of an untitled thread.
+/// The id and text of a message in `request`, for the name of an untitled thread.
 /// `None` when the request sends none.
-fn message_in(request: &Request) -> Option<&str> {
+fn message_in(request: &Request) -> Option<(&str, &str)> {
     match request {
-        Request::Chat { text, .. }
-        | Request::ChatStream { text, .. }
-        | Request::EditorChat { text, .. } => Some(text),
+        Request::Chat { message_id, text }
+        | Request::ChatStream {
+            message_id, text, ..
+        }
+        | Request::EditorChat {
+            message_id, text, ..
+        } => Some((message_id, text)),
         _ => None,
     }
 }
@@ -1282,8 +1286,10 @@ impl Threads {
         let answer = if runs(&request) {
             // The owner writes, so the owner watches the turn, and it owes
             // the main chat nothing. A decision goes on with the old turn.
-            if message_in(&request).is_some() && daemon.waiting.is_none() {
-                if let Err(error) = daemon.begin_thread_turn(stores, id, true, false).await {
+            if let Some((key, _)) = message_in(&request)
+                && daemon.waiting.is_none()
+            {
+                if let Err(error) = daemon.begin_thread_turn(stores, id, key, true, false).await {
                     let _ = reply.send(refused(error.to_string()));
                     return;
                 }
@@ -1291,7 +1297,7 @@ impl Threads {
             }
             match stores.move_subthread(id, Event::Start, now_ms()) {
                 Ok(Moved::Done(_)) => {
-                    if let Some(name) = message_in(&request).and_then(name_from)
+                    if let Some(name) = message_in(&request).and_then(|(_, text)| name_from(text))
                         && let Err(error) = stores.name_subthread(id, &name, true)
                     {
                         tracing::warn!(%id, %error, "a side thread got no name");
@@ -1378,7 +1384,7 @@ impl Threads {
         }
         // The peer op that sets the label can itself count as a failure.
         daemon
-            .begin_thread_turn(stores, id, ask.attended, owes)
+            .begin_thread_turn(stores, id, &ask.key, ask.attended, owes)
             .await?;
         let request = Request::Chat {
             message_id: ask.key,
@@ -1826,10 +1832,21 @@ impl Daemon {
         &mut self,
         stores: &SqliteStores,
         id: SubthreadId,
+        key: &str,
         attended: bool,
         owes: bool,
     ) -> Result<()> {
         let agent = self.assistant().clone();
+        // A retry (including an ask recovered before end_ask) runs no new
+        // op. Leave the original turn intact, including its report obligation.
+        if littleguy_stores::runtime_state::has_signal_key(
+            self.owner_reads.as_ref(),
+            AGENT_WORKFLOW_NAME,
+            agent.as_str(),
+            key,
+        )? {
+            return Ok(());
+        }
         let before = self
             .op_state(&agent)
             .await?

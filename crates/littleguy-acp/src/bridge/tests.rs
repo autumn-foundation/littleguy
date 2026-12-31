@@ -2226,3 +2226,77 @@ async fn an_edit_that_writes_ends_whole_after_its_cancel() {
     editor.until(id).await;
     assert_eq!(script.seen().len(), 1, "no one waits for an answer");
 }
+
+/// Runs `command` with `args` through the bridge, and allows it. Returns
+/// the permission request and the request that starts the command.
+async fn allowed_run(command: &str, args: &[&str]) -> (Value, Value) {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![editor_call(EditorOp::Run {
+            command: command.to_owned(),
+            args: args.iter().map(|arg| String::from(*arg)).collect(),
+        })])
+        .call(Response::Answered);
+    let mut editor = start(script);
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    editor.prompt(&session, "check it").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    let create = editor.asked("terminal/create").await;
+    (ask, create)
+}
+
+/// All text of the permission request `ask`: its title and its content.
+fn shown_to_the_owner(ask: &Value) -> String {
+    let call = &ask["params"]["toolCall"];
+    let mut text = call["title"].as_str().unwrap().to_owned();
+    for part in call["content"].as_array().into_iter().flatten() {
+        text.push('\n');
+        text.push_str(part["content"]["text"].as_str().unwrap_or_default());
+    }
+    text
+}
+
+/// The permission is the only guard of a command on the machine of the
+/// owner. So a long start must not hide the end of the command.
+#[tokio::test]
+async fn a_permission_shows_the_whole_command_that_runs() {
+    let script = format!("cargo test {}; echo SENTINEL", "-q ".repeat(100));
+    let (ask, create) = allowed_run("sh", &["-c", &script]).await;
+    assert_eq!(create["params"]["args"], json!(["-c", script]));
+    let shown = shown_to_the_owner(&ask);
+    assert!(shown.contains("echo SENTINEL"), "cut: {shown}");
+}
+
+/// A control or bidi character can draw another command over the real one.
+#[tokio::test]
+async fn a_permission_marks_the_characters_that_do_not_show() {
+    let script = "echo SENTINEL\r\u{1b}[2Kcargo test\u{202e}\u{200b}\u{3164}\n`x`";
+    let (ask, create) = allowed_run("sh", &["-c", script]).await;
+    assert_eq!(create["params"]["args"], json!(["-c", script]));
+    let shown = shown_to_the_owner(&ask);
+    for hidden in ['\r', '\u{1b}', '\u{202e}', '\u{200b}', '\u{3164}'] {
+        assert!(!shown.contains(hidden), "{hidden:?} is raw in {shown:?}");
+    }
+    for mark in ["\\r", "\\u001b", "\\u202e", "\\u200b", "\\u3164"] {
+        assert!(shown.contains(mark), "no {mark} in {shown}");
+    }
+    let title = ask["params"]["toolCall"]["title"].as_str().unwrap();
+    assert!(!title.contains('\n'), "two lines: {title}");
+    assert_eq!(title.matches('`').count(), 2, "an open code span: {title}");
+}
+
+/// `rm "a b"` and `rm a b` remove other files.
+#[tokio::test]
+async fn a_permission_shows_where_each_argument_ends() {
+    let (one, _) = allowed_run("rm", &["a b"]).await;
+    let (two, _) = allowed_run("rm", &["a", "b"]).await;
+    assert_ne!(shown_to_the_owner(&one), shown_to_the_owner(&two));
+}

@@ -1337,13 +1337,18 @@ impl Kit {
     }
 
     /// The guard of `config`: the tools and rules that make a call wait.
-    fn guard(
+    /// `tools` are the tools of the assistant, before the catalog hides
+    /// any: one of them can reach the index of the owner.
+    pub(super) fn guard(
         &self,
         config: &Config,
         flow: autumn_harvest_agent::flow::FlowRules,
         sandbox: Option<crate::sandbox::Runtime>,
         always: crate::guard::Always,
+        tools: &[Arc<dyn autumn_harvest_agent::Tool>],
     ) -> crate::guard::Guard {
+        #[cfg(not(feature = "index-reflex"))]
+        let _ = tools;
         crate::guard::Guard {
             timeout: Duration::from_secs(config.approvals.timeout_secs),
             flow,
@@ -1372,6 +1377,8 @@ impl Kit {
                     alerts: self.job_alerts(config),
                     waker: self.thread_bell(),
                 }),
+            #[cfg(feature = "index-reflex")]
+            index: crate::reflexes::index::Index::of(tools, &self.untrusted).map(Arc::new),
             live: Arc::clone(&self.live),
         }
     }
@@ -1498,7 +1505,7 @@ impl Kit {
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
         let guard = approvals
             .is_some()
-            .then(|| self.guard(config, flow, runtime, always));
+            .then(|| self.guard(config, flow, runtime, always, tools.all()));
         let approver = config.approvals.approver.clone();
         // The main chat warns once for the threads too.
         if !self.is_seated() {

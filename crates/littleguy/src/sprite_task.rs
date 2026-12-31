@@ -712,6 +712,12 @@ mod tests {
              ship",
         ),
         (
+            "littleguy/src/durability/ship_hold.rs",
+            1,
+            "the watch of a fleet holds from a failed ship until one works; \
+             it only waits else",
+        ),
+        (
             "littleguy/src/jobs.rs",
             1,
             "each job holds its own task, `lg-job-<id>`",

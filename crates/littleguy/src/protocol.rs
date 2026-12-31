@@ -2963,6 +2963,18 @@ pub struct ModelSpend {
     pub unpriced_calls: u64,
 }
 
+/// What one side thread spent in a window (ADR
+/// `a-side-thread-shows-its-cost`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSpend {
+    /// The number of the thread.
+    pub thread: SubthreadId,
+    /// Its name, as a list shows it.
+    pub name: String,
+    /// One row for each model that it called, the most expensive first.
+    pub models: Vec<ModelSpend>,
+}
+
 /// The profile sections that an op in a wait does not see yet. The op
 /// finishes on the profile of its start, and the next message uses the new
 /// one (issue #487).
@@ -3430,6 +3442,11 @@ pub enum Response {
         /// keeps, so older calls may be gone.
         #[serde(default)]
         partial: bool,
+        /// What each side thread spent, the most expensive first. The rows
+        /// of `models` hold it already. An older lg, and a build without
+        /// `thread-spend`, give none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        threads: Vec<ThreadSpend>,
     },
     /// What wakes the assistant in a window, the soonest first.
     Ahead {
@@ -4765,10 +4782,15 @@ mod tests {
                 unpriced_calls: 0,
             }],
             partial: true,
+            threads: vec![ThreadSpend {
+                thread: SubthreadId::new(3).unwrap(),
+                name: String::from("Docs"),
+                models: Vec::new(),
+            }],
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
-        // An answer of an older daemon names no `partial`.
+        // An answer of an older daemon names no `partial` and no thread.
         assert_eq!(
             serde_json::from_str::<Response>(r#"{"kind":"spend","since_ms":1,"models":[]}"#)
                 .unwrap(),
@@ -4776,6 +4798,7 @@ mod tests {
                 since_ms: 1,
                 models: Vec::new(),
                 partial: false,
+                threads: Vec::new(),
             }
         );
     }

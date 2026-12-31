@@ -384,8 +384,10 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::sources::DEFAULT_DAYS)]
         days: u32,
     },
-    /// Show what the assistant spent on models, by model, from its cost
-    /// ledger (ADR spend-of-an-agent).
+    /// Show what the assistant spent on models, by model and by chat, from
+    /// its cost ledger (ADR spend-of-an-agent). The chats show when a side
+    /// thread ran in the window. The line of the main chat holds the ticks
+    /// and the skill trials too (ADR a-side-thread-shows-its-cost).
     Spend {
         /// The window in days, up to now, 1 at least. The ledger keeps the
         /// runs of `[runs] keep_days`, and the answer says when the window
@@ -2275,7 +2277,7 @@ async fn open_memory(
     };
     #[cfg(feature = "notes")]
     if config.tools.files {
-        reconcile_notes(&stores, config, db).await;
+        reconcile_notes(&stores, config, db, durable).await;
     }
     (Some(stores), None)
 }
@@ -2310,18 +2312,20 @@ async fn open_aletheia(
     memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await
 }
 
-/// Brings the note mirror level with `memory.db` (ADR 0050). It runs before
-/// the daemon starts, so no note tool writes while it compares the stores.
-/// A failure only logs: the notes stay in `memory.db`, and the next start
-/// tries again.
+/// Brings the note mirror level with `memory.db`, or with the tenant database
+/// of `durable` (ADR 0050). It runs before the daemon starts, so no note tool
+/// writes while it compares the stores. A failure only logs: the notes stay
+/// in their database, and the next start tries again.
 #[cfg(all(feature = "aletheia", feature = "notes"))]
 async fn reconcile_notes(
     stores: &Arc<littleguy_stores::aletheia::AletheiaStores>,
     config: &littleguy_core::Config,
     db: &Path,
+    durable: Option<&HostDurability>,
 ) {
     let mirror = notes::AletheiaNotes::new(stores, config.owner.as_str());
-    let record = match littleguy_stores::SqliteStores::open(memory::path_for(db)) {
+    let (tenant, _) = tenant_files(durable);
+    let record = match memory::open(db, tenant.as_deref()) {
         Ok(record) => record,
         Err(error) => {
             tracing::warn!(%error, "the note mirror waits for the next start");
@@ -2330,7 +2334,7 @@ async fn reconcile_notes(
     };
     match mirror.reconcile(&record).await {
         Ok(0) => {}
-        Ok(count) => tracing::info!(count, "the note mirror caught up with memory.db"),
+        Ok(count) => tracing::info!(count, "the note mirror caught up with the notes"),
         Err(error) => tracing::warn!(%error, "the note mirror waits for the next start"),
     }
 }
@@ -4454,7 +4458,7 @@ mod tests {
         let model = build_model(&args, Path::new("lg.db"), |_| Some(String::from("k"))).unwrap();
         assert_eq!(
             model.model_id(),
-            Some("claude-opus-5-5+effort=high+fallbacks=default")
+            Some("claude-opus-5-5+effort:high+fallbacks:default")
         );
     }
 

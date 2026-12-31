@@ -364,6 +364,10 @@ pub const ALL: [Feature; 85] = [
         name: "thread-picker",
         on: cfg!(feature = "thread-picker"),
     },
+    Feature {
+        name: "thread-spend",
+        on: cfg!(feature = "thread-spend"),
+    },
 ];
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A

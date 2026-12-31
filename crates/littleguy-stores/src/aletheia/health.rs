@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb::core::interning::GLOBAL_INTERNER;
+use autumn_plugin_aletheiadb::aletheiadb::{PropertyValue, ReadOps as _, SimilarityQuery};
 use autumn_plugin_aletheiadb::{
-    AletheiaDb, AletheiaDbError, HistoryEntry, NodeView, ReadTx, Result as DbResult, SemanticQuery,
-    SimilarityHit, WriteTx,
+    AletheiaDb, AletheiaDbError, AletheiaTime, HistoryEntry, NodeView, ReadTx, Result as DbResult,
+    SimilarityHit, WriteTx, aletheiadb,
 };
 use littleguy_core::awake_limit::{awake_left, slice};
 use littleguy_core::latency::{self, Histogram};
@@ -26,8 +27,9 @@ use serde_json::{Map, Value};
 
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT, TOOL,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT, TOOL, plain,
 };
+use super::lookup::covered;
 use super::{AletheiaStores, CALL_TIMEOUT_MS, agent, now_ms};
 use crate::memory_health::{
     CallStats, Disk, Health, History, LabelCount, LastError, MemoryEdge, MemoryNode, NodeDetail,
@@ -193,6 +195,20 @@ fn awake_since(started: Instant) -> Duration {
         .saturating_sub(sql_profile::global().paused_within(started, now))
 }
 
+/// One search of the vector index.
+#[derive(Debug, Clone)]
+pub(crate) struct Search {
+    /// The vector to search by.
+    pub embedding: Vec<f32>,
+    /// How many nodes to find.
+    pub k: usize,
+    /// The label of the nodes, or every label. The engine refuses a label
+    /// together with a time.
+    pub label: Option<&'static str>,
+    /// The past time to search as of, or now.
+    pub as_of: Option<AletheiaTime>,
+}
+
 /// The client of AletheiaDB, with each call counted.
 #[derive(Debug)]
 pub(crate) struct Db {
@@ -256,17 +272,59 @@ impl Db {
         self.calls.fail(Kind::Write, message);
     }
 
-    /// [`AletheiaDb::semantic_search`], counted.
-    pub(crate) async fn semantic_search(
+    /// The nodes closest to `search`, closest first, counted. It answers as
+    /// [`AletheiaDb::semantic_search`] does, but each node is [`plain`].
+    pub(crate) async fn semantic_search(&self, search: Search) -> DbResult<Vec<SimilarityHit>> {
+        let run = self.inner.with_engine("semantic_search", move |engine| {
+            let mut query = SimilarityQuery::from_embedding(search.embedding)
+                .k(search.k)
+                .property(EMBEDDING);
+            if let Some(label) = search.label {
+                query = query.with_label(label);
+            }
+            if let Some(at) = search.as_of {
+                query = query.at_time(at.inner());
+            }
+            engine
+                .similarity_search(query)?
+                .into_iter()
+                .map(|(id, score)| {
+                    // The node may be gone now, so a past search reads it as
+                    // it was then.
+                    let node = search.as_of.map_or_else(
+                        || engine.get_node(id),
+                        |at| engine.get_node_at_time(id, at.inner(), at.inner()),
+                    )?;
+                    Ok(SimilarityHit {
+                        node: plain(&node),
+                        score,
+                    })
+                })
+                .collect::<Result<Vec<_>, aletheiadb::Error>>()
+        });
+        self.timed(Kind::Search, "semantic_search", run).await
+    }
+
+    /// Each node with `label` whose `property` equals `value`, in id order and
+    /// in one snapshot, counted as a read. Each node is [`plain`].
+    pub(crate) async fn find_plain(
         &self,
-        query: &SemanticQuery,
-    ) -> DbResult<Vec<SimilarityHit>> {
-        self.timed(
-            Kind::Search,
-            "semantic_search",
-            self.inner.semantic_search(query),
-        )
-        .await
+        label: &'static str,
+        property: &'static str,
+        value: &str,
+    ) -> DbResult<Vec<NodeView>> {
+        debug_assert!(covered(label, property), "{label}.{property} has no index");
+        let value = PropertyValue::from(value);
+        let run = self.inner.with_engine("read", move |engine| {
+            engine.read(|tx| {
+                let mut ids = tx.find_nodes_by_property(label, property, &value);
+                ids.sort_unstable();
+                ids.into_iter()
+                    .map(|id| tx.get_node(id).map(|node| plain(&node)))
+                    .collect::<Result<Vec<_>, aletheiadb::Error>>()
+            })
+        });
+        self.timed(Kind::Read, "read", run).await
     }
 
     /// [`AletheiaDb::get_node`], counted. Only tests read one node by id.
@@ -637,8 +695,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use autumn_harvest_agent::memory::{EditKey, MemoryStore as _};
+    use autumn_plugin_aletheiadb::SemanticQuery;
     use littleguy_core::embed::HashingEmbedder;
 
+    use super::super::graph::find_all;
+    use super::super::tests::{add, embedder, replace, scope, store};
     use super::*;
 
     /// The guards of the test holder that are alive.
@@ -687,6 +749,78 @@ mod tests {
             .await
             .unwrap();
         assert!(in_engine >= 1, "an engine call runs under a guard");
+    }
+
+    /// The view of the plugin with its embedding taken out.
+    fn bare(mut node: NodeView) -> NodeView {
+        let vector = node.properties.remove(EMBEDDING);
+        assert!(vector.is_some_and(|v| v.is_array()), "{:?}", node.label);
+        node
+    }
+
+    /// A search and a read of the store answer as those of the plugin do,
+    /// now and as of a past time, but no node carries its vector.
+    #[tokio::test]
+    async fn a_search_and_a_read_leave_only_the_vector_out() {
+        let stores = store().await;
+        for (n, text) in ["green tea", "black tea", "a green bicycle"]
+            .iter()
+            .enumerate()
+        {
+            let key = EditKey::new(format!("k{n}"));
+            stores.apply(&scope(), add(text), &key).await.unwrap();
+        }
+        let then = AletheiaTime::from_unix_micros(now_ms() * 1_000 + 999).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let change = replace("green tea", "mint tea");
+        let key = EditKey::new("k9");
+        stores.apply(&scope(), change, &key).await.unwrap();
+        let words = [String::from("green tea")];
+        let vector = embedder().embed(&words).await.unwrap().remove(0);
+
+        for (label, as_of, k) in [
+            (None, None, 10),
+            (Some(FACT), None, 2),
+            (Some(EPISODE), None, 10),
+            (None, Some(then), 10),
+        ] {
+            let mut query = SemanticQuery::new(vector.clone()).with_k(k);
+            if let Some(label) = label {
+                query = query.with_label(label);
+            }
+            if let Some(as_of) = as_of {
+                query = query.as_of(as_of);
+            }
+            let whole = stores.db.inner.semantic_search(&query).await.unwrap();
+            let search = Search {
+                embedding: vector.clone(),
+                k,
+                label,
+                as_of,
+            };
+            let found = stores.db.semantic_search(search).await.unwrap();
+            assert_eq!(whole.is_empty(), label == Some(EPISODE));
+            let pairs = |hits: Vec<SimilarityHit>| -> Vec<(NodeView, u32)> {
+                hits.into_iter()
+                    .map(|hit| (hit.node, hit.score.to_bits()))
+                    .collect()
+            };
+            let whole: Vec<_> = pairs(whole)
+                .into_iter()
+                .map(|(node, score)| (bare(node), score))
+                .collect();
+            assert_eq!(pairs(found), whole, "{label:?} {as_of:?}");
+        }
+
+        let place = scope().as_str().to_owned();
+        let plain = stores.db.find_plain(FACT, "scope", &place).await.unwrap();
+        let whole = stores
+            .db
+            .read(move |tx| find_all(tx, FACT, "scope", &place))
+            .await
+            .unwrap();
+        assert_eq!(plain.len(), 4, "the replaced fact keeps its node");
+        assert_eq!(plain, whole.into_iter().map(bare).collect::<Vec<_>>());
     }
 
     /// Regression for the ticks of 2026-12-28: a Sprite paused in the middle

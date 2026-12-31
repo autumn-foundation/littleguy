@@ -19,6 +19,7 @@ use smop::prelude::*;
 mod answers;
 mod pages;
 mod pushes;
+mod recalls;
 mod replica;
 mod threads;
 
@@ -86,6 +87,13 @@ pub struct DaemonArgs {
     /// of one read.
     #[arg(long, default_value_t = 0)]
     pub reads: u32,
+    /// How many times the owner searches the memory after the messages,
+    /// through `lg recall`. The `recall` tool of the assistant takes the same
+    /// path. The messages then spread over topics, and the agent has 30
+    /// skills. With callgrind the profile holds only the searches, and the
+    /// summary prints the cost of one.
+    #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "idle", "pages", "pushes", "reads", "restart", "thread"])]
+    pub recalls: u32,
     /// How many times a browser tab of the owner opens the chat and polls
     /// after the messages. An open tab polls once a minute, so these
     /// requests repeat all day. The summary prints the cost of one page
@@ -431,6 +439,9 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         text.push_str(&rig.section());
     }
     fs::write_string(&config, text)?;
+    if args.recalls > 0 {
+        recalls::add_skills(&home)?;
+    }
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
@@ -468,7 +479,12 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         send(&lg, &home, &socket, args.pushes, pushes::message)?;
         pushes::check(&home, args.pushes)?;
     } else if !args.restart {
-        send(&lg, &home, &socket, args.messages, trip_message)?;
+        let text = if args.recalls > 0 {
+            topic_message
+        } else {
+            trip_message
+        };
+        send(&lg, &home, &socket, args.messages, text)?;
     }
     println!(
         "{} messages after {:.1}s",
@@ -479,25 +495,11 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         },
         start.elapsed().as_secs_f64()
     );
-    if args.thread > 0 {
-        ask(&lg, &home, &socket, &["threads", "new", "Trip"])?;
-    }
-    for n in 0..args.thread {
-        let id = format!("cli-thread-{n}");
-        let text = trip_message(n);
-        let to = ["--thread", threads::FIRST, "--message-id", &id];
-        ask(&lg, &home, &socket, &[&["chat", &text][..], &to].concat())?;
-    }
-    for _ in 0..args.reads {
-        for (command, _) in OWNER_READS {
-            ask(&lg, &home, &socket, &[command])?;
-        }
-    }
-    if args.pages > 0 {
-        let mut tab = pages::Tab::sign_in(&ask(&lg, &home, &socket, &["ui"])?)?;
-        for _ in 0..args.pages {
-            tab.visit()?;
-        }
+    owner_phases(&lg, &home, &socket, args)?;
+    if args.recalls > 0 {
+        let search = |n| ask(&lg, &home, &socket, &["recall", &topic_message(n)]).map(drop);
+        let profiled = (args.tool == Tool::Callgrind).then_some((&out, daemon.child.id()));
+        recalls::run(args.recalls, profiled, search)?;
     }
     if args.idle > 0 {
         std::thread::sleep(Duration::from_secs(args.idle));
@@ -505,6 +507,31 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     }
     daemon.stop()?;
     summarize(&out, args)
+}
+
+/// Runs the messages to a side thread, the reads and the pages of `args`.
+fn owner_phases(lg: &Path, home: &Path, socket: &Path, args: &DaemonArgs) -> Result<()> {
+    if args.thread > 0 {
+        ask(lg, home, socket, &["threads", "new", "Trip"])?;
+    }
+    for n in 0..args.thread {
+        let id = format!("cli-thread-{n}");
+        let text = trip_message(n);
+        let to = ["--thread", threads::FIRST, "--message-id", &id];
+        ask(lg, home, socket, &[&["chat", &text][..], &to].concat())?;
+    }
+    for _ in 0..args.reads {
+        for (command, _) in OWNER_READS {
+            ask(lg, home, socket, &[command])?;
+        }
+    }
+    if args.pages > 0 {
+        let mut tab = pages::Tab::sign_in(&ask(lg, home, socket, &["ui"])?)?;
+        for _ in 0..args.pages {
+            tab.visit()?;
+        }
+    }
+    Ok(())
 }
 
 /// The model of the profiled daemon.
@@ -820,7 +847,11 @@ fn count_of(line: &str) -> Option<u64> {
 fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
     match args.tool {
         Tool::Callgrind => {
-            let profile = out.join("daemon.callgrind.out");
+            let profile = if args.recalls > 0 {
+                recalls::profile(out)
+            } else {
+                out.join("daemon.callgrind.out")
+            };
             let summary = sh::cmd("callgrind_annotate")
                 .args(["--inclusive=yes", "--threshold=99"])
                 .arg(&profile)
@@ -872,6 +903,7 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
                 .chain(threads::lines(&tree, args.thread))
                 .chain(replica::lines(&tree))
                 .chain(pushes::lines(&tree, args.pushes))
+                .chain(recalls::line(&tree, args.recalls))
             {
                 let _ = writeln!(head, "{line}");
             }

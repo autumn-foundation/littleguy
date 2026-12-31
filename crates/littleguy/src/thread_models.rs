@@ -274,7 +274,7 @@ mod tests {
         let high = Some(ModelReasoning::High);
         assert_eq!(
             built(ModelProvider::Claude, Some("claude-sonnet-5-5"), high),
-            Ok(Some(String::from("claude-sonnet-5-5+effort=high")))
+            Ok(Some(String::from("claude-sonnet-5-5+effort:high")))
         );
         let off = built(ModelProvider::Claude, None, Some(ModelReasoning::None));
         assert!(off.unwrap_err().contains("no off switch"));

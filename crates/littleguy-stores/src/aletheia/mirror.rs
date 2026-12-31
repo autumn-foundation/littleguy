@@ -22,14 +22,14 @@ use std::collections::BTreeMap;
 
 use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::memory::MemoryScope;
-use autumn_plugin_aletheiadb::{NodeView, SemanticQuery};
+use autumn_plugin_aletheiadb::NodeView;
 use serde_json::Value;
 
 use super::edges::link;
 use super::graph::{
-    EMBEDDING, GOAL, IDEA, NOTE, SCRIPT, SKILL, TOOL, find_all, find_one, join, patch, props, text,
-    vector,
+    EMBEDDING, GOAL, IDEA, NOTE, SCRIPT, SKILL, TOOL, find_one, join, patch, props, text, vector,
 };
+use super::health::Search;
 use super::recall::MAX_SEARCH;
 use super::{AletheiaStores, REPLACES, agent, now_ms};
 
@@ -224,18 +224,16 @@ impl AletheiaStores {
         kind: Mirrored,
         scope: &MemoryScope,
     ) -> Result<BTreeMap<String, String>, AgentError> {
-        let label = kind.label();
-        let scope = scope.as_str().to_owned();
-        self.db
-            .read(move |tx| {
-                Ok(find_all(tx, label, "scope", &scope)?
-                    .iter()
-                    .filter(|node| is_live(node))
-                    .filter_map(|node| Some((text(node, "name")?, text(node, "text")?)))
-                    .collect())
-            })
+        let nodes = self
+            .db
+            .find_plain(kind.label(), "scope", scope.as_str())
             .await
-            .map_err(|e| agent(&e))
+            .map_err(|e| agent(&e))?;
+        Ok(nodes
+            .iter()
+            .filter(|node| is_live(node))
+            .filter_map(|node| Some((text(node, "name")?, text(node, "text")?)))
+            .collect())
     }
 
     /// Brings the mirror of `scope` level with `record`, the notes of
@@ -305,12 +303,15 @@ impl AletheiaStores {
         // Other scopes and old versions share the label, so ask for more.
         let mut want = limit * 4 + 16;
         loop {
-            let search = SemanticQuery::new(embedding.clone())
-                .with_k(want)
-                .with_label(kind.label());
+            let search = Search {
+                embedding: embedding.clone(),
+                k: want,
+                label: Some(kind.label()),
+                as_of: None,
+            };
             let hits = self
                 .db
-                .semantic_search(&search)
+                .semantic_search(search)
                 .await
                 .map_err(|e| agent(&e))?;
             // The index gives the closest first. A score of zero or less

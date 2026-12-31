@@ -384,8 +384,10 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::sources::DEFAULT_DAYS)]
         days: u32,
     },
-    /// Show what the assistant spent on models, by model, from its cost
-    /// ledger (ADR spend-of-an-agent).
+    /// Show what the assistant spent on models, by model and by chat, from
+    /// its cost ledger (ADR spend-of-an-agent). The chats show when a side
+    /// thread ran in the window. The line of the main chat holds the ticks
+    /// and the skill trials too (ADR a-side-thread-shows-its-cost).
     Spend {
         /// The window in days, up to now, 1 at least. The ledger keeps the
         /// runs of `[runs] keep_days`, and the answer says when the window
@@ -4456,7 +4458,7 @@ mod tests {
         let model = build_model(&args, Path::new("lg.db"), |_| Some(String::from("k"))).unwrap();
         assert_eq!(
             model.model_id(),
-            Some("claude-opus-5-5+effort=high+fallbacks=default")
+            Some("claude-opus-5-5+effort:high+fallbacks:default")
         );
     }
 

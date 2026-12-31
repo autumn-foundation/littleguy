@@ -912,6 +912,51 @@ async fn the_spend_counts_the_threads() {
     .await;
 }
 
+/// ADR `a-side-thread-shows-its-cost`.
+#[cfg(feature = "thread-spend")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_spend_names_each_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        let two = new_thread(&handle, "k-2").await;
+        let quiet = new_thread(&handle, "k-3").await;
+        ask(&handle, request("c-1", "hello")).await;
+        say(&handle, one, "c-2", "hello").await;
+        say(&handle, two, "c-3", "sort the docs").await;
+        say(&handle, two, "c-4", "again").await;
+        let calls = |models: &[crate::protocol::ModelSpend]| -> u64 {
+            models.iter().map(|row| row.calls).sum()
+        };
+        let Response::Spend {
+            models, threads, ..
+        } = ask(&handle, Request::Spend { since_ms: 0 }).await
+        else {
+            panic!("the spend comes back");
+        };
+        let mut each: Vec<_> = threads
+            .iter()
+            .map(|one| (one.thread, one.name.as_str(), calls(&one.models)))
+            .collect();
+        each.sort_unstable();
+        assert_eq!(each, [(one, "hello", 1), (two, "sort the docs", 2)]);
+        assert_eq!(calls(&models), 4, "the rows of the models hold them all");
+        // One thread alone, and one with no message yet.
+        for (thread, expected) in [(one, 1), (two, 2), (quiet, 0)] {
+            let request = Request::InSubthread {
+                thread,
+                request: Box::new(Request::Spend { since_ms: 0 }),
+            };
+            let Response::Spend { models, .. } = ask(&handle, request).await else {
+                panic!("the spend of {thread} comes back");
+            };
+            assert_eq!(calls(&models), expected, "{thread}");
+        }
+    })
+    .await;
+}
+
 /// A config whose tools each stand in the request, so the model calls them.
 fn open_tools() -> Config {
     let mut config = config();

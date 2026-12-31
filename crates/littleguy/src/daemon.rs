@@ -12966,6 +12966,7 @@ mod tests {
                 since_ms: 0,
                 models: Vec::new(),
                 partial: true,
+                threads: Vec::new(),
             }
         );
         daemon.handle_request(UID, request("s-1", "hello")).await;
@@ -12990,6 +12991,7 @@ mod tests {
                 since_ms: later,
                 models: Vec::new(),
                 partial: false,
+                threads: Vec::new(),
             }
         );
         assert!(matches!(

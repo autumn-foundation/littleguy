@@ -119,6 +119,21 @@ pub const ENGINE_TOOLS: [&str; 7] = [
     crate::sandbox::TOOL,
 ];
 
+/// The key that a reflex adds to the result of a call (ADR
+/// `a-reflex-answers-a-move`). It holds a list with the source and the text
+/// of each one. The index reflex adds outside text, whichever tool the call
+/// names.
+pub const REFLEX_KEY: &str = "reflexes";
+
+/// Whether `content`, the text of a tool result, holds the text of a reflex.
+///
+/// The key with its quotes is enough. A script that prints it gives escaped
+/// quotes. A result that lost its end still counts, and a wrong match only
+/// marks too much.
+fn holds_reflex(content: &str) -> bool {
+    content.contains(&format!("\"{REFLEX_KEY}\":"))
+}
+
 impl Untrusted {
     /// Whether the conversation holds untrusted input.
     #[must_use]
@@ -203,7 +218,11 @@ impl Untrusted {
         let seen = transcript
             .iter()
             .flat_map(|message| &message.content)
-            .any(|part| matches!(part, ContentPart::ToolCall { name, .. } if marks(name)));
+            .any(|part| match part {
+                ContentPart::ToolCall { name, .. } => marks(name),
+                ContentPart::ToolResult { content, .. } => holds_reflex(content),
+                ContentPart::Text(_) => false,
+            });
         self.seen.store(seen, Ordering::SeqCst);
     }
 }
@@ -347,6 +366,10 @@ pub struct Guard {
     /// The jobs that a long run on a project Sprite goes to.
     #[cfg(all(feature = "project-sprite", feature = "jobs"))]
     pub background: Option<crate::projects::sprite_jobs::Background>,
+    /// The index of the owner, which answers the code searches of
+    /// `run_code` (ADR `a-code-search-asks-the-index`).
+    #[cfg(feature = "index-reflex")]
+    pub index: Option<crate::reflexes::index::Index>,
     /// The live taps, which see each `run_code` call as they see the calls
     /// of the other tools.
     pub live: Arc<crate::daemon::live::Live>,
@@ -399,7 +422,7 @@ impl Guard {
 
     /// The `run_code` tool: the tool of `[sandbox]`, which a project
     /// Sprite wraps when a project has one.
-    fn code_tool(&self) -> Option<Arc<dyn Tool>> {
+    fn code_tool(&mut self) -> Option<Arc<dyn Tool>> {
         let local = crate::sandbox::tool(
             crate::sandbox::share(self.sandbox.as_ref()),
             self.host.as_deref(),
@@ -410,7 +433,13 @@ impl Guard {
             let code = crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects));
             #[cfg(feature = "jobs")]
             let code = code.with_jobs(self.background.clone());
-            return Some(code.shared());
+            let code = code.shared();
+            #[cfg(feature = "index-reflex")]
+            if let Some(index) = self.index.take() {
+                let projects = Arc::clone(projects);
+                return Some(crate::reflexes::Reflexed::wrap(code, projects, index));
+            }
+            return Some(code);
         }
         local
     }
@@ -418,22 +447,29 @@ impl Guard {
     /// `tool` with each call in the traces and in the live taps. The guard
     /// adds `run_code` after the other tools got their wrappers. So without
     /// this one, no chat shows the call, no tick log names it and no stop of
-    /// the editor ends it (issues #760 and #761).
+    /// the editor ends it (issues #760 and #761). It also gets its span and
+    /// its metrics here.
     fn seen(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
         #[cfg(feature = "self-debug")]
         let tool = crate::trace::Traced::wrap(tool, self.live.traces());
-        crate::watched::Watched::wrap(tool, &self.live)
+        let tool = crate::watched::Watched::wrap(tool, &self.live);
+        crate::telemetry::SpannedTool::wrap(tool)
+    }
+
+    /// The `run_code` tool as the harness gets it.
+    pub fn run_code(&mut self) -> Option<Arc<dyn Tool>> {
+        self.code_tool().map(|tool| self.seen(tool))
     }
 
     /// Gives the harness the `run_code` tool and the flow rules, and the
     /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
     pub fn apply(
-        self,
+        mut self,
         mut harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
-        let code_tool = self.code_tool().map(|tool| self.seen(tool));
+        let code_tool = self.run_code();
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
             (true, _) if self.code_unasked => Code::Never,

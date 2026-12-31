@@ -180,3 +180,69 @@ async fn a_project_sprite_gives_jobs_and_a_wake_with_no_jobs_section() {
     #[cfg(feature = "followups")]
     assert!(daemon.kit.job_waker(&config).unwrap().is_some());
 }
+
+/// The daemon gives `run_code` the index of the owner (ADR
+/// `a-code-search-asks-the-index`): the search runs on the project Sprite,
+/// its result stays, and the answer comes beside it.
+#[cfg(feature = "index-reflex")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
+    use autumn_harvest_agent::{FnTool, RunId, ToolContext, ToolEffect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config();
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        Extras::default(),
+    )
+    .unwrap();
+    let (rig, _fake) = crate::projects::sprite::tests::sprite_rig(false).await;
+    rig.ok("project_sync", serde_json::json!({"project": "app"}))
+        .await;
+    daemon.kit.sprite_projects = Some(Arc::clone(&rig.projects));
+    let index = FnTool::new(
+        crate::reflexes::index::TOOL,
+        "The index.",
+        serde_json::json!({}),
+        |_| async {
+            Ok(serde_json::json!({"ok": true, "anchors": [
+                {"name": "a", "repo_relative_path": "src/lib.rs", "span": {"start_line": 1}}
+            ]}))
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared();
+    let mut guard = daemon.kit.guard(
+        &config,
+        config.flow.rules(),
+        None,
+        crate::guard::Always::default(),
+        &[index],
+    );
+    let code = guard.run_code().unwrap();
+    let search = |script: &'static str, call: &'static str| {
+        let code = &code;
+        async move {
+            let input = serde_json::json!({"project": "app", "runtime": "bash", "code": script});
+            let ctx = ToolContext::new(RunId::new("r1"), call);
+            code.execute(input, &ctx).await.unwrap()
+        }
+    };
+    // `a` is too short for a name, so this search stays as it is.
+    let plain = search("grep -rn 'fn a' src", "c1").await;
+    assert!(
+        plain["stdout"].as_str().unwrap().contains("fn a()"),
+        "{plain}"
+    );
+    assert!(plain.get(crate::guard::REFLEX_KEY).is_none());
+    assert!(!daemon.kit.untrusted.seen());
+    let named = search("grep -rn route_gate src; echo done", "c2").await;
+    assert_eq!(named["stdout"], "done\n");
+    let text = named[crate::guard::REFLEX_KEY][0]["text"].as_str().unwrap();
+    assert!(text.contains("`a` is at src/lib.rs:1."), "{text}");
+    assert!(daemon.kit.untrusted.seen());
+}

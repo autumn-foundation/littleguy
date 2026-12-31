@@ -50,6 +50,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.11", optional = true }
 similar = { version = "2", optional = true }
+# The index reflex waits for a few answers at once.
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tower = { version = "0.5", optional = true, default-features = false, features = ["util"] }
@@ -100,7 +102,7 @@ disk = ["dep:fs4"]
 # each request, and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "change-review", "project-sprite", "durability"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "change-review", "project-sprite", "index-reflex", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -494,6 +496,12 @@ change-review = ["projects", "littleguy-stores/change-reviews"]
 # Git, the edit kernel and every check of a branch stay in lg (ADR
 # `a-project-runs-on-its-own-sprite`). Needs `projects`.
 project-sprite = ["projects", "dep:reqwest_13", "reqwest_13/json", "reqwest_13/stream", "dep:base64", "littleguy-core/pq-tls"]
+# A `grep` or an `rg` for a symbol in `run_code` with `project` gets what
+# the shared index knows about that symbol: its place, its callers, its
+# tests and its past failures. The index is the `index-read` server of
+# `[[mcp.server]]` (ADR `a-code-search-asks-the-index`). Needs
+# `project-sprite` and `mcp`.
+index-reflex = ["project-sprite", "mcp", "dep:futures-util"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships
 # with the runtime to a directory or an S3-compatible store, and comes

@@ -383,6 +383,70 @@ fn a_new_copy_of_old_index_files_is_the_newest() {
     assert!(copy("9000000000003").join("vector").is_dir());
 }
 
+/// Runs a store on `dir` that saves its indexes in the background each
+/// second. It appends the episodes of `range`, and closes when the saved
+/// files hold each write. The close then writes no file.
+async fn write_and_idle(dir: &Path, range: std::ops::Range<usize>) {
+    use autumn_plugin_aletheiadb::aletheiadb::storage::{
+        index_persistence::manifest::load_manifest, wal::LSN, wal::segment_reader,
+    };
+    let mut config = db_config(
+        dir.to_string_lossy().into_owned(),
+        embedder().dimensions(),
+        TEST_HISTORY,
+    );
+    let policies = "[persistence.policies]\nvector.time_interval_secs = 1\n\
+         graph.time_interval_secs = 1\ntemporal.time_interval_secs = 1\n\
+         strings.time_interval_secs = 1";
+    config
+        .database
+        .extend(policies.parse::<toml::Table>().unwrap());
+    let db = AletheiaDb::open(config).await.unwrap();
+    let store = AletheiaStores::on_fleet(db, dir, embedder(), TEST_HISTORY, 0)
+        .await
+        .unwrap();
+    for n in range {
+        let (id, key) = (format!("e{n}"), EditKey::new(format!("k{n}")));
+        store
+            .append(&log_scope(), &key, episode(&id, TOPICS[n]), 200)
+            .await
+            .unwrap();
+    }
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let saved = load_manifest(&dir.join("indexes/indexes/manifest.idx"));
+        let Ok(saved) = saved else { continue };
+        let later = segment_reader::read_entries_from_dir(&dir.join("wal"), LSN(saved.lsn));
+        if later.unwrap().is_empty() {
+            return;
+        }
+    }
+    panic!("no background save holds the writes");
+}
+
+/// A save in the background writes the vectors before the nodes. Since
+/// AletheiaDB 0.7 a close after it writes nothing, when nothing changed. An
+/// agent that idles before each upgrade must not fill its index each time.
+#[tokio::test]
+async fn an_idle_close_after_a_background_save_keeps_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    write_and_idle(&path, 0..8).await;
+    let indexes = path.join("indexes").join("indexes");
+    let time = |file: PathBuf| std::fs::metadata(file).unwrap().modified().unwrap();
+    assert!(
+        time(vectors(&path).join(EMBEDDING).join("current.usearch"))
+            <= time(indexes.join("graph").join("adjacency.idx")),
+        "the save wrote the nodes last"
+    );
+    drop_unordered(&path).unwrap();
+    assert!(vectors(&path).exists(), "the index files stay");
+    let (db, index) = ready(&path, TEST_HISTORY).await;
+    assert_eq!(index, Index::Kept);
+    drop(db);
+    assert_eq!(best(&path, TEST_HISTORY).await, TOPICS);
+}
+
 #[test]
 fn only_a_save_that_ended_keeps_its_vector_files() {
     let dir = tempfile::tempdir().unwrap();

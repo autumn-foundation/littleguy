@@ -441,16 +441,25 @@ impl AletheiaStores {
                     .filter(|label| label.nodes > 0)
                     .collect();
                 let historical = &stats.historical;
+                // The counts of the engine are those of the tier in memory.
+                let (cold_nodes, cold_edges) = stats.cold_storage.details.map_or((0, 0), |cold| {
+                    (cold.node_versions_stored, cold.edge_versions_stored)
+                });
+                let flushes = engine.history_flush_stats();
                 Ok::<_, AletheiaDbError>(EngineStats {
                     nodes: count(stats.current.node_count),
                     edges: count(stats.current.edge_count),
                     vectors: count(planner.vector_count()),
                     labels,
                     versions: Versions {
-                        node_versions: count(historical.total_node_versions),
-                        edge_versions: count(historical.total_edge_versions),
+                        node_versions: count(historical.total_node_versions)
+                            .saturating_add(cold_nodes),
+                        edge_versions: count(historical.total_edge_versions)
+                            .saturating_add(cold_edges),
                         anchors: count(historical.anchor_count),
                         deltas: count(historical.delta_count),
+                        on_disk: cold_nodes.saturating_add(cold_edges),
+                        flush_error: flushes.and_then(|flushes| flushes.last_error),
                     },
                     wal: Wal {
                         durability: stats.wal.durability_mode.clone(),

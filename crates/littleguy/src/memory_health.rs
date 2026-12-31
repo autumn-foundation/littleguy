@@ -83,9 +83,16 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
     let versions = &health.versions;
     let _ = writeln!(
         out,
-        "history: {} node versions, {} edge versions ({} whole, {} deltas)",
-        versions.node_versions, versions.edge_versions, versions.anchors, versions.deltas
+        "history: {} node versions, {} edge versions ({} on disk; in memory {} whole, {} deltas)",
+        versions.node_versions,
+        versions.edge_versions,
+        versions.on_disk,
+        versions.anchors,
+        versions.deltas
     );
+    if let Some(error) = &versions.flush_error {
+        let _ = writeln!(out, "the last move of old versions to disk failed: {error}");
+    }
     match &health.history {
         Some(history) => {
             let _ = writeln!(
@@ -303,7 +310,11 @@ pub async fn sample_if_due(
     }
     // The counts come first, with no SQLite connection held. Only the
     // INSERT holds the connection.
-    let sample = memory.health().await?.sample(now_ms);
+    let health = memory.health().await?;
+    if let Some(error) = &health.versions.flush_error {
+        tracing::warn!(%error, "old memory versions stay in memory: the move to disk failed");
+    }
+    let sample = health.sample(now_ms);
     off_the_runtime(stores, move |stores| stores.record_memory_sample(&sample)).await?;
     Ok(true)
 }
@@ -364,6 +375,19 @@ mod tests {
             .await
             .unwrap();
         memory
+    }
+
+    #[test]
+    fn the_text_names_the_versions_on_disk_and_a_failed_move() {
+        let mut health = littleguy_stores::memory_health::Health::default();
+        health.versions.node_versions = 7;
+        health.versions.on_disk = 5;
+        let text = render(&health);
+        assert!(text.contains("7 node versions, 0 edge versions (5 on disk"));
+        assert!(!text.contains("failed"), "{text}");
+        health.versions.flush_error = Some(String::from("the disk is full"));
+        let text = render(&health);
+        assert!(text.contains("old versions to disk failed: the disk is full"));
     }
 
     #[tokio::test]

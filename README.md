@@ -542,9 +542,16 @@ got. Set the old model back to roll back a move that has not switched yet
 what it removes, so `recall` no longer finds it now. The history stays, as
 AletheiaDB keeps it immutable.
 
-AletheiaDB 0.6 opens a directory of 0.4 or 0.5 in place. 0.5 can open it
-again, but 0.4 cannot. To keep a way back to an `lg` on 0.4, stop `lg serve`
-and copy `memory.aletheia` before the upgrade.
+AletheiaDB 0.7 opens a directory of 0.4 to 0.6 in place. None of them can
+open it again, even when 0.7 wrote nothing. To keep a way back to an older
+`lg`, stop `lg serve` and copy `memory.aletheia` before the upgrade.
+
+The memory keeps each version of each fact. A version that is one hour old
+and no longer current moves to sorted files on disk, in
+`memory.aletheia/cold.redb.sorted`. AletheiaDB does this in the background
+once a minute, and each read gives the same answer. `lg memory` shows how
+many versions are on disk. The files are a part of the memory, so do not
+delete them ([ADR](docs/adr/old-history-goes-to-disk.md)).
 
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,

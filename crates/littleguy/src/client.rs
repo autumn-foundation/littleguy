@@ -18,8 +18,8 @@ use crate::protocol::{
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
+use crate::protocol::{ModelSpend, SubthreadEntry, SubthreadOpener, ThreadSpend};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
-use crate::protocol::{SubthreadEntry, SubthreadOpener};
 
 /// The prefix of each message id of the web and the CLI. The history shows
 /// only the turns whose key starts with it.
@@ -544,8 +544,11 @@ pub fn render(response: &Response) -> (String, bool) {
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
         Response::Spend {
-            models, partial, ..
-        } => (render_spend(models, *partial), true),
+            models,
+            partial,
+            threads,
+            ..
+        } => (render_spend(models, threads, *partial), true),
         Response::Ahead {
             now_ms,
             hours,
@@ -1766,31 +1769,94 @@ fn render_ahead(
     lines.join("\n")
 }
 
-/// One line for each model, then the total. A cost with unpriced calls is
-/// a floor, so it carries a `+`. A `partial` window starts before the
-/// oldest call that the ledger keeps, and a last line says so.
-fn render_spend(models: &[crate::protocol::ModelSpend], partial: bool) -> String {
-    use littleguy_core::diary::dollars;
+/// The threads that the spend names. It sums the rest in one line.
+const SPEND_THREADS: usize = 10;
 
-    let mut lines: Vec<String> = models
-        .iter()
-        .map(|row| {
-            format!(
-                "{}: {}, {} in, {} out, {}",
-                row.model,
-                counted(row.calls, "call"),
-                row.input_tokens,
-                row.output_tokens,
-                dollars(row.cost_usd_micros, row.unpriced_calls > 0)
-            )
-        })
-        .collect();
+/// The sum of `rows`, under the name `model`.
+fn sum_spend<'a>(model: String, rows: impl IntoIterator<Item = &'a ModelSpend>) -> ModelSpend {
+    let mut sum = ModelSpend {
+        model,
+        calls: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 0,
+        unpriced_calls: 0,
+    };
+    for row in rows {
+        sum.calls += row.calls;
+        sum.input_tokens += row.input_tokens;
+        sum.output_tokens += row.output_tokens;
+        sum.cost_usd_micros += row.cost_usd_micros;
+        sum.unpriced_calls += row.unpriced_calls;
+    }
+    sum
+}
+
+/// One row of the spend. A cost with unpriced calls is a floor, so it
+/// carries a `+`.
+fn spend_line(row: &ModelSpend) -> String {
+    format!(
+        "{}: {}, {} in, {} out, {}",
+        row.model,
+        counted(row.calls, "call"),
+        row.input_tokens,
+        row.output_tokens,
+        littleguy_core::diary::dollars(row.cost_usd_micros, row.unpriced_calls > 0)
+    )
+}
+
+/// One line for each chat (ADR `a-side-thread-shows-its-cost`): the main
+/// chat with `total` less the threads, then each thread with the models that
+/// it called. The lines add up to the total.
+fn spend_by_chat(total: &ModelSpend, threads: &[ThreadSpend]) -> Vec<String> {
+    use littleguy_core::thread_spend::rest;
+
+    let all = sum_spend(String::new(), threads.iter().flat_map(|one| &one.models));
+    let main = ModelSpend {
+        model: String::from("main chat"),
+        calls: rest(total.calls, all.calls),
+        input_tokens: rest(total.input_tokens, all.input_tokens),
+        output_tokens: rest(total.output_tokens, all.output_tokens),
+        cost_usd_micros: rest(total.cost_usd_micros, all.cost_usd_micros),
+        unpriced_calls: rest(total.unpriced_calls, all.unpriced_calls),
+    };
+    let (named, more) = threads.split_at(threads.len().min(SPEND_THREADS));
+    let mut lines = vec![String::from("by chat:"), format!("  {}", spend_line(&main))];
+    lines.extend(named.iter().map(|one| {
+        let models: Vec<&str> = one.models.iter().map(|row| row.model.as_str()).collect();
+        let name = format!(
+            "{} {} [{}]",
+            one.thread,
+            one_line(&one.name),
+            models.join(", ")
+        );
+        format!("  {}", spend_line(&sum_spend(name, &one.models)))
+    }));
+    if !more.is_empty() {
+        let name = counted(more.len() as u64, "more thread");
+        let rows = more.iter().flat_map(|one| &one.models);
+        lines.push(format!("  {}", spend_line(&sum_spend(name, rows))));
+    }
+    lines
+}
+
+/// One line for each model, then the total, then one line for each chat when
+/// a side thread ran. A `partial` window starts before the oldest call that
+/// the ledger keeps, and a last line says so.
+fn render_spend(models: &[ModelSpend], threads: &[ThreadSpend], partial: bool) -> String {
+    let mut lines: Vec<String> = models.iter().map(spend_line).collect();
     if models.is_empty() {
         lines.push(String::from("no model calls in this window"));
     } else {
-        let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
-        let floor = models.iter().any(|row| row.unpriced_calls > 0);
-        lines.push(format!("total: {}", dollars(total, floor)));
+        let total = sum_spend(String::from("total"), models);
+        let floor = total.unpriced_calls > 0;
+        lines.push(format!(
+            "total: {}",
+            littleguy_core::diary::dollars(total.cost_usd_micros, floor)
+        ));
+        if !threads.is_empty() {
+            lines.extend(spend_by_chat(&total, threads));
+        }
     }
     if partial {
         lines.push(String::from(
@@ -3210,8 +3276,11 @@ mod tests {
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {
-        assert_eq!(render_spend(&[], false), "no model calls in this window");
-        let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
+        assert_eq!(
+            render_spend(&[], &[], false),
+            "no model calls in this window"
+        );
+        let row = |model: &str, cost, unpriced| ModelSpend {
             model: model.to_owned(),
             calls: 3,
             input_tokens: 900,
@@ -3222,6 +3291,7 @@ mod tests {
         assert_eq!(
             render_spend(
                 &[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)],
+                &[],
                 false
             ),
             "sonnet: 3 calls, 900 in, 120 out, $1.234567\n\
@@ -3230,18 +3300,72 @@ mod tests {
         );
         // An unpriced call makes the cost a floor.
         assert_eq!(
-            render_spend(&[row("free", 0, 2)], false),
+            render_spend(&[row("free", 0, 2)], &[], false),
             "free: 3 calls, 900 in, 120 out, $0.00+\ntotal: $0.00+"
         );
-        let one = crate::protocol::ModelSpend {
+        let one = ModelSpend {
             calls: 1,
             ..row("one", 1, 0)
         };
         assert_eq!(
-            render_spend(&[one], true),
+            render_spend(&[one], &[], true),
             "one: 1 call, 900 in, 120 out, $0.000001\n\
              total: $0.000001\n\
              the ledger keeps the runs of [runs] keep_days only, so older calls may be gone"
+        );
+    }
+
+    /// ADR `a-side-thread-shows-its-cost`: the lines of the chats add up to
+    /// the total.
+    #[test]
+    fn the_spend_shows_each_chat() {
+        let row = |model: &str, cost, unpriced| ModelSpend {
+            model: model.to_owned(),
+            calls: 2,
+            input_tokens: 900,
+            output_tokens: 120,
+            cost_usd_micros: cost,
+            unpriced_calls: unpriced,
+        };
+        let thread = |id, name: &str, models| ThreadSpend {
+            thread: littleguy_core::SubthreadId::new(id).unwrap(),
+            name: name.to_owned(),
+            models,
+        };
+        let models = [
+            row("opus", 6_000, 0),
+            row("haiku (threads)", 0, 2),
+            row("sonnet (threads)", 3_000, 0),
+        ];
+        let threads = [
+            thread(4, "Docs\n#9 fake", vec![row("sonnet", 3_000, 0)]),
+            thread(2, "Tests", vec![row("haiku", 0, 2)]),
+        ];
+        let text = render_spend(&models, &threads, false);
+        let (_, chats) = text.split_once("total: $0.009+\n").unwrap();
+        let lines: Vec<&str> = chats.lines().collect();
+        assert_eq!(lines.len(), 4, "a name adds no line: {text}");
+        assert_eq!(lines[0], "by chat:");
+        assert_eq!(lines[1], "  main chat: 2 calls, 900 in, 120 out, $0.006");
+        assert!(lines[2].starts_with("  #4 Docs"), "{text}");
+        assert!(lines[2].ends_with(" [sonnet]: 2 calls, 900 in, 120 out, $0.003"));
+        assert_eq!(
+            lines[3],
+            "  #2 Tests [haiku]: 2 calls, 900 in, 120 out, $0.00+"
+        );
+        // A long list ends with the sum of the rest.
+        let many: Vec<_> = (1..=12)
+            .map(|id| thread(id, "T", vec![row("sonnet", 1_000, 0)]))
+            .collect();
+        let all: Vec<_> = many.iter().flat_map(|one| one.models.clone()).collect();
+        let text = render_spend(&all, &many, false);
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("  #")).count(),
+            10
+        );
+        assert!(
+            text.ends_with("\n  2 more threads: 4 calls, 1800 in, 240 out, $0.002"),
+            "{text}"
         );
     }
 

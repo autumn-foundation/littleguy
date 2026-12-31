@@ -185,6 +185,35 @@ fn heading(entry: &SubthreadEntry, oob: bool) -> Markup {
     }
 }
 
+/// What the thread of `entry` spent since it opened. `None` before its
+/// first model call, and in a build without `thread-spend`.
+async fn cost_of(web: &Owner, entry: &SubthreadEntry) -> Option<String> {
+    let since_ms = entry.created_ms;
+    match ask(web, within(entry.id, Request::Spend { since_ms })).await {
+        Answer::Spend {
+            models, partial, ..
+        } if !models.is_empty() => {
+            let micros = models.iter().map(|row| row.cost_usd_micros).sum();
+            let floor = partial || models.iter().any(|row| row.unpriced_calls > 0);
+            Some(littleguy_core::diary::dollars(micros, floor))
+        }
+        _ => None,
+    }
+}
+
+/// The cost so far of a thread, on its page (ADR
+/// `a-side-thread-shows-its-cost`). With `oob`, it replaces the one of the
+/// page from an htmx answer. The element is there with no cost too, so the
+/// first cost has a place.
+fn cost(cost: Option<&str>, oob: bool) -> Markup {
+    html! {
+        span #thread-cost.state hidden[cost.is_none()] hx-swap-oob=[oob.then_some("true")]
+            title="What this thread spent on model calls. A + means that some calls have no price or are gone" {
+            @if let Some(cost) = cost { (cost) " so far" }
+        }
+    }
+}
+
 /// The links of the list, for a page that asks again.
 #[get("/threads")]
 pub(super) async fn list(
@@ -197,17 +226,18 @@ pub(super) async fn list(
         Err(refused) => return *refused,
     };
     // The old list stays when the daemon gives none.
-    listed(&web).await.map_or_else(
-        || StatusCode::NO_CONTENT.into_response(),
-        |entries| {
-            let shown = entries.iter().find(|entry| Some(entry.id) == open.open);
-            html! {
-                (links(&entries, open.open))
-                @if let Some(entry) = shown { (heading(entry, true)) }
-            }
-            .into_response()
-        },
-    )
+    let Some(entries) = listed(&web).await else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let shown = entries.iter().find(|entry| Some(entry.id) == open.open);
+    html! {
+        (links(&entries, open.open))
+        @if let Some(entry) = shown {
+            (heading(entry, true))
+            (cost(cost_of(&web, entry).await.as_deref(), true))
+        }
+    }
+    .into_response()
 }
 
 /// Opens a new thread, and goes to it. Its first message names it. A model
@@ -339,6 +369,7 @@ pub(super) async fn show(
     };
     let count = unread::count(&web).await;
     let cards = pending(&web, Some(id)).await;
+    let spent = cost_of(&web, &entry).await;
     let base = path(id);
     let body = html! {
         (bar(csrf.token(), "/threads", count))
@@ -346,7 +377,7 @@ pub(super) async fn show(
         div.room {
             (beside(&web, csrf.token(), Some(id)).await)
             (conversation(&Room {
-                head: Some(&head(&entry, csrf.token())),
+                head: Some(&head(&entry, spent.as_deref(), csrf.token())),
                 turns: &html! {
                     @match &answer {
                         Answer::Thread { .. } if turns.is_empty() => p.empty {
@@ -374,8 +405,8 @@ pub(super) async fn show(
     page(&title, Some(csrf.token()), &body).into_response()
 }
 
-/// The name of a thread, and what the owner can do with it.
-fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
+/// The name of a thread, what it `spent`, and what the owner can do with it.
+fn head(entry: &SubthreadEntry, spent: Option<&str>, csrf: &str) -> Markup {
     let base = path(entry.id);
     let archived = entry.phase == SubthreadPhase::Archived;
     let (action, label) = if archived {
@@ -390,6 +421,7 @@ fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
             @if let Some(model) = &entry.model {
                 span.state.model title="The model of this thread" { (model.line()) }
             }
+            (cost(spent, false))
             details {
                 summary { "Rename" }
                 form method="post" action={ (base) "/name" } {

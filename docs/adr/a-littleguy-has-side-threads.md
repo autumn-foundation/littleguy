@@ -73,7 +73,8 @@ conversation in the same file waits for the first one, whatever `lg` does.
   no report: the owner reads the answer in the thread. With `[tools] plans`
   off there is no wake, and the main chat reads the thread itself.
 - **The owner's threads stay with the owner.** The main chat reads a thread
-  that the owner opened, but it never writes there. "Send to main chat" puts a
+  that the owner opened, and writes there only while the owner watches (ADR
+  `the-main-chat-writes-to-the-threads-of-the-owner`). "Send to main chat" puts a
   message in the box of the main chat that names the thread, and the owner
   sends it. `lg threads send 3` does the same.
 - **No thread has more rights than the run that asked.** A turn that a

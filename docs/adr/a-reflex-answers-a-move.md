@@ -1,0 +1,239 @@
+# ADR: A reflex answers a move
+
+## Status
+
+Proposed, 2026-12-31. Mark asked whether littleguy has tool hooks, and
+said "I don't just want to copy stuff". Then: "I love reflexes, we should
+put customizable reflexes into littleguy. That actually gets pretty cool
+with how skills work too?" Nothing here is built, except that the index
+thread builds the first built-in reflex now: a `grep` for a symbol also
+gets the answer of the shared index.
+
+## Context
+
+The agents skip help that they can see. `autumn-coder` has the five main
+index tools in each model call, and called none in its last 1,200 or so.
+The same holds for skills. A skill reaches a run in three ways today, and
+each one has a gap:
+
+| Way | Gap |
+|---|---|
+| The listing | Shows the core skills only (ADR `skills-behind-a-catalog`) |
+| `discover_skills` | The model must think of it |
+| The gate (ADR `a-gate-picks-the-context`) | Reads the message, before the work starts. It never runs on a tick |
+
+So a skill that says how to fix a linker error does not show up when the
+linker fails, twenty calls into a heartbeat. The message never named a
+linker. The failure is the signal, and nothing listens for it.
+
+Other work:
+
+- **Claude Code hooks** can add text after a tool call, and a skill can
+  bring hooks. Those start only once the skill is loaded. A hook matches a
+  tool name, or an argument with a pattern, and usually runs a program.
+  We found no measure of its effect in the part of the docs that we read.
+- **Replit** puts short reminders at the end of the trace. It reports that
+  this moved the agent more than the system prompt did, that the return
+  fell after three or four reminders at once, and that the cached prompt
+  stayed whole. This is a company report, not a controlled study.
+- **arXiv 2611.10884** finds that a reminder does not keep an agent on a
+  procedure. A state machine at the tool calls does. So a reflex is no
+  rule. A thing that must not happen belongs in the permissions.
+
+## Decision
+
+**A reflex notices what the agent does, and adds a short text to the
+result of that call.** It has three parts: `when`, `then` and `expect`.
+**The skill holds the how. The reflex holds the when.**
+
+```toml
+# skills/fix-linking/reflexes.toml
+[[reflex]]
+name = "linker-fails"
+when = { move = "fails", command = "cargo *", output = "linking with .* failed" }
+then = { skill = "fix-linking" }
+```
+
+The next model call then reads, inside the result of the failed build:
+
+```json
+"reflexes": [{"from": "skill fix-linking", "text": "The skill fix-linking is for this: a Rust link step that fails on a Sprite. Read it with load_skill."}]
+```
+
+This turns the order of a skill hook around. There, a loaded skill starts
+its hooks. Here, the reflex is what brings the skill in.
+
+### A reflex sees moves, not tools
+
+An agent searches code with `grep_files`, or with `rg` inside a script of
+`run_code`, or in a job. A rule on tool names misses most of these. So
+`littleguy_core::moves` reads a call and its result, and says what the
+agent did:
+
+| Move | Fields |
+|---|---|
+| `searches` | `pattern`, `symbol` (it looks like a name in code), `path` |
+| `reads` | `path` |
+| `edits` | `path` |
+| `runs` | `command` |
+| `fails` | `command`, `output` |
+| `calls` | `tool`: any call, for what the others miss |
+
+One script can hold several moves. The reader is code, with no model. A
+script that it cannot read gives `calls` only, never a guess.
+
+`times = 3` asks for the third such move on the same subject in one op,
+such as the third edit of one file. That is a pattern of calls. The count
+is in memory, so a restart starts it again.
+
+Patterns use the `regex` crate, which has no slow patterns. The size of a
+pattern and the text that it reads are bounded.
+
+### What it may do
+
+| `then` | What it adds | Who may write it |
+|---|---|---|
+| `skill = "name"` | The name of the skill and its description | A skill, the owner |
+| `say = "..."` | A fixed text of at most 600 characters | A skill, the owner |
+| `ask = { tool, with }` | The answer of a read-only tool, cut to 600 characters, within 2 seconds | The owner, a built-in |
+
+**A reflex only adds.** It never blocks, changes or repeats a call. The
+permission model stays the one place that says no (ADR
+`one-permission-model`). It also runs no program of its own.
+
+**It keeps quiet by habit.** A reflex speaks once per subject in an op,
+and at most three texts reach one op. With nothing to add, it says
+nothing. A failure or a late answer is silent, and the result of the
+call goes on as it is.
+
+### Where reflexes come from
+
+1. **Built in**: code in `crates/littleguy/src/reflexes/`. The index
+   reflex is the first. It runs only where its tool exists.
+2. **A skill**: `reflexes.toml` beside its `SKILL.md`. `SKILL.md` stays
+   the plain format that other tools read. `propose_skill` and `add_skill`
+   take the reflexes, and a retire takes them away with the folder.
+3. **The owner**: a form on the Workspace page and in zerg, with no
+   command line. Each reflex has an on switch there, whatever its source.
+
+### Try it on the past first
+
+The runtime database keeps each tool call for `[runs] keep_days`. So
+before a reflex starts, littleguy runs its `when` over those calls, with
+no model and no cost. The owner sees "would have spoken in 6 of 212 ops"
+and up to three of the calls. The assistant gets the same answer from
+`propose_skill`. A `when` that never matched is not refused,
+since the case may be new. The page says that it never matched.
+
+### Does it change anything
+
+Each reflex has an `expect`: a move that should follow, or one that should
+stop. For `then.skill` it is a `load_skill` of that skill, and nobody has
+to write it. The index reflex can expect no second search for the same
+symbol.
+
+- **One op in four is held back.** The reflex matches, stays silent and
+  writes its row. The hash of the op and the reflex picks the arm, so a
+  retry gets the same one.
+- **`reflex_log`** in `memory.db` has one row per reflex and op: the arm,
+  the characters added, and whether the expected thing came within the
+  next ten calls. The daemon reads that from the transcript when the op
+  ends, with the same `moves` code. A row holds no text of the call.
+- **`reflex_verdict`** is a kernel with a Verus proof. It compares the two
+  shares. Under 20 held ops it says `measuring`. After that, a difference
+  of 10 points or more is `works`, and less is `quiet`.
+- **A quiet reflex stops speaking** when it is built in or comes from a
+  skill. The page shows why, and the owner can turn it on again. A reflex
+  of the owner never stops by itself. The page only shows its numbers.
+  A change of the text starts a new measure.
+
+This is a filter for the useless, not a proof. We computed how it errs at
+20 held and 60 shown ops:
+
+| Share that did it: held, shown | Ends as `works` |
+|---|---|
+| 30%, 30% (no effect) | 22% |
+| 10%, 10% (no effect) | 11% |
+| 30%, 50% | 81% |
+| 20%, 60% | over 99% |
+
+It says that the agent acts differently, not that the work is better. For
+a skill, the eval gate says whether the skill helps (ADR
+`a-skill-proves-its-gain`). The two together answer both questions. A
+trial of a skill holds no reflex back.
+
+### Trust
+
+A reflex text sits in a tool result, and the model did not ask for it. So:
+
+- **The call picks, it never writes.** A page or a log can hold words that
+  match an `output` pattern. It can then make an accepted text appear, but
+  it cannot put a word in it. A `{pattern}` or a `{path}` in a text comes
+  from the arguments of the call, never from its result.
+- **The text of a reflex is part of the skill.** The vet reads it with the
+  body (ADR `a-skill-is-vetted-for-its-use`). The digests of the vet, of
+  the evals and of a draft cover it. So a new reflex on a kept skill is a
+  revision, and goes through the same gates.
+- **A skill never brings an `ask`.** It would send the words of the agent
+  to a tool, with nobody there. The council could accept such a skill with
+  no owner. So a skill with an `ask` does not load.
+- **An `ask` passes the rules that a call passes.** A call inside a wrapper
+  skips the tool policy of the engine. So `ask` takes only a tool with the
+  effect `read_only`, never one that always waits for approval, and never a
+  tool that sends the words to the open web, such as `web_fetch`.
+- **An outside answer marks the conversation.** The index servers carry
+  `untrusted_input`, but `run_code` counts as clean (`guard.rs`). So the
+  wrapper marks the conversation before it adds such an answer. The reset
+  at the start of an op reads the mark from the transcript by tool name, so
+  it must also look for the outside text of a reflex. The flow rules of the
+  engine read fixed labels. So a tool that such a reflex can answer carries
+  the label of the asked tool too.
+
+### Where it sits
+
+One wrapper, `Reflexed`, around each tool and around `run_code`, which the
+guard adds later. It runs the call and then adds one `reflexes` key to a
+JSON object. A result of another shape, or an error, gets nothing in the
+first version. The engine stores the result, so a replay reads the same
+text and asks nothing again. The prompt prefix never changes, so the cache
+holds. The mask hides an old reflex with its result.
+
+The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
+`hold_out` (4, and 0 holds nothing back) and `off`, a list of names.
+
+## Options
+
+| Option | Result |
+|---|---|
+| Hooks that run a program, as in other harnesses | Rejected. A skill that an agent wrote would bring code that runs on each call. A declared reflex can be read, vetted and tried on the past |
+| A model that watches each call | Later, as an optional second check. It adds time and money to each call, and patterns may be enough |
+| More skills in the listing, or a louder prompt | Rejected. The agents had the index tools in sight and did not use them |
+| A reflex that can block | Rejected. That is a second permission model |
+| No hold-out | Rejected. We would see that the agent loaded the skill, but not whether it would have anyway |
+
+## Consequences
+
+- A skill works in the middle of a task, and on a heartbeat. The gate does
+  neither.
+- One time in four, a good reflex stays silent. That is the price of
+  knowing. An owner can set `hold_out = 0`.
+- A rare reflex may stay at `measuring` for months. It keeps speaking.
+- With `[sandbox] approve = "untrusted"`, an index answer makes the next
+  attended `run_code` wait for the owner. That follows from the label, as
+  it does when the model calls the index itself.
+- zerg needs its own ADR: the page, the owner form, the schema, and the
+  reflexes of a shared skill.
+
+## Build order
+
+1. The index reflex, in its own PR (in work). Its reader of shell scripts
+   becomes the first part of `moves`.
+2. `moves`, the wrapper, `reflex_log`, the hold-out and `reflex_verdict`
+   with its proof. The index reflex moves onto them.
+3. `reflexes.toml` in a skill, with the vet, the digests and
+   `propose_skill`. The try on the past.
+4. The owner form and the Reflexes page here, then in zerg.
+5. **Learned reflexes.** After the nightly reflection, code looks for a
+   skill that runs loaded after the same kind of move, in three ops or
+   more. It drafts the reflex for that skill. The draft goes through the
+   gates above.

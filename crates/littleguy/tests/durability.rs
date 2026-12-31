@@ -391,6 +391,15 @@ fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
     );
     assert!(exists(&other.path("fleet/memory/mark.aletheia/data")));
     assert!(!text.contains("the memory does not open"), "{text}");
+    // The port serves before the tenant database opens, so a page can say
+    // what a slow open does (ADR `a-start-shows-its-steps`).
+    let at = |words: &str| {
+        text.find(words)
+            .ok_or_else(|| format!("no `{words}`: {text}"))
+    };
+    let step = at("the open of the tenant database")?;
+    assert!(at("the pages serve")? < step, "{text}");
+    assert!(step < at("the tenant database is durable")?, "{text}");
     Ok(())
 }
 

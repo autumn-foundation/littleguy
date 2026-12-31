@@ -125,13 +125,20 @@ pub const ENGINE_TOOLS: [&str; 7] = [
 /// names.
 pub const REFLEX_KEY: &str = "reflexes";
 
-/// Whether `content`, the text of a tool result, holds the text of a reflex.
+/// The key of the rules of a repository in the result of a call (ADR
+/// `a-repository-brings-its-rules`). They are outside text too.
+pub const HOUSE_RULES_KEY: &str = "house_rules";
+
+/// Whether `content`, the text of a tool result, holds the text of a reflex
+/// or the rules of a repository.
 ///
 /// The key with its quotes is enough. A script that prints it gives escaped
 /// quotes. A result that lost its end still counts, and a wrong match only
 /// marks too much.
-fn holds_reflex(content: &str) -> bool {
-    content.contains(&format!("\"{REFLEX_KEY}\":"))
+fn holds_added(content: &str) -> bool {
+    [REFLEX_KEY, HOUSE_RULES_KEY]
+        .iter()
+        .any(|key| content.contains(&format!("\"{key}\":")))
 }
 
 impl Untrusted {
@@ -220,7 +227,7 @@ impl Untrusted {
             .flat_map(|message| &message.content)
             .any(|part| match part {
                 ContentPart::ToolCall { name, .. } => marks(name),
-                ContentPart::ToolResult { content, .. } => holds_reflex(content),
+                ContentPart::ToolResult { content, .. } => holds_added(content),
                 ContentPart::Text(_) => false,
             });
         self.seen.store(seen, Ordering::SeqCst);
@@ -434,6 +441,8 @@ impl Guard {
             #[cfg(feature = "jobs")]
             let code = code.with_jobs(self.background.clone());
             let code = code.shared();
+            #[cfg(feature = "house-rules")]
+            let code = crate::projects::house_rules::ruled(code, projects);
             #[cfg(feature = "index-reflex")]
             if let Some(index) = &self.index {
                 let projects = Arc::clone(projects);

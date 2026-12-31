@@ -207,7 +207,7 @@ impl Git {
     /// # Errors
     ///
     /// Returns why git did not run, or its stderr when it failed.
-    #[cfg(feature = "project-sprite")]
+    #[cfg(any(feature = "project-sprite", feature = "house-rules"))]
     pub async fn bytes_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
         use tokio::io::AsyncWriteExt as _;
         let mut command = self.command(args, false);

@@ -41,6 +41,7 @@ pub mod gate;
 pub mod grant_reach;
 pub mod held;
 pub mod house_keys;
+pub mod house_rules;
 pub mod ics;
 pub mod ids;
 pub mod lately;

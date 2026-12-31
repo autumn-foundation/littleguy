@@ -706,6 +706,10 @@ impl Kit {
         #[cfg(feature = "projects")]
         if let Some(projects) = self.projects_of(config) {
             tools = tools.with(crate::projects::tools(&projects));
+            #[cfg(feature = "house-rules")]
+            if let Some(rules) = &projects.house_rules {
+                tools = tools.with_house_rules(Arc::clone(rules));
+            }
         }
         #[cfg(feature = "scripts")]
         {
@@ -918,6 +922,15 @@ impl Kit {
         // of its project (the route kernel of each tool).
         let projects =
             projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
+        // The rules of each repository join the results of its tools (ADR
+        // `a-repository-brings-its-rules`).
+        #[cfg(feature = "house-rules")]
+        let projects = projects.map(|projects| {
+            let mark = Arc::clone(&self.untrusted);
+            projects.with_house_rules(Arc::new(crate::projects::house_rules::HouseRules::new(
+                mark,
+            )))
+        });
         // Each conversation has a checkout of its own.
         #[cfg(feature = "subthreads")]
         let projects = projects

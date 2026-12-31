@@ -25,6 +25,8 @@ pub mod files;
 #[cfg(feature = "mutants")]
 pub mod gate;
 pub mod git;
+#[cfg(feature = "house-rules")]
+pub mod house_rules;
 pub mod issues;
 pub mod no_change;
 pub mod reviews;
@@ -147,6 +149,9 @@ pub struct Projects {
     /// switch of its project. `None` takes each run as watched: the tick
     /// rule is then off, and the engine keeps each tick read-only.
     attended: Option<Arc<crate::ticks::Attended>>,
+    /// The rules of the repositories, for the results of the tools.
+    #[cfg(feature = "house-rules")]
+    pub house_rules: Option<Arc<house_rules::HouseRules>>,
     /// The store of the no-change verdicts (ADR `no-change-is-a-pass`).
     /// Without it, `no_change_needed` is not offered.
     verdicts: Option<Arc<littleguy_stores::SqliteStores>>,
@@ -221,6 +226,8 @@ impl Projects {
             #[cfg(feature = "project-sprite")]
             zerg,
             attended: None,
+            #[cfg(feature = "house-rules")]
+            house_rules: None,
             verdicts: None,
             #[cfg(feature = "subthreads")]
             conversation: None,
@@ -241,6 +248,26 @@ impl Projects {
     pub fn with_attended(mut self, attended: Arc<crate::ticks::Attended>) -> Self {
         self.attended = Some(attended);
         self
+    }
+
+    /// The tools, with the rules of each repository in their results (ADR
+    /// `a-repository-brings-its-rules`).
+    #[cfg(feature = "house-rules")]
+    #[must_use]
+    pub fn with_house_rules(mut self, rules: Arc<house_rules::HouseRules>) -> Self {
+        self.house_rules = Some(rules);
+        self
+    }
+
+    /// `text`, the description of a tool where work on a project starts,
+    /// with what `lg` says about the rules of a repository.
+    fn told_rules(&self, text: String) -> String {
+        #[cfg(feature = "house-rules")]
+        if self.house_rules.is_some() {
+            return format!("{text} {}", house_rules::TOLD);
+        }
+        let _ = self;
+        text
     }
 
     /// Whether a person watches the run `run`.
@@ -886,10 +913,10 @@ fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::with_context(
         "project_sync",
-        told(projects, "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
+        projects.told_rules(told(projects, "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
          checkout then moves to the head of the base. Name `topic` to go on with a branch that \
          you pushed before (`lg/<you>/<topic>`). A checkout with changes keeps them and only \
-         fetches, unless you set `discard` to throw them away."),
+         fetches, unless you set `discard` to throw them away.")),
         json!({
             "type": "object",
             "properties": {
@@ -2243,6 +2270,14 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
     if projects.config.any_sprite() {
         out.extend(sprite::tools(projects));
     }
+    #[cfg(feature = "house-rules")]
+    let out = out
+        .into_iter()
+        .map(|tool| match tool.name() {
+            "project_sync" | "project_read" | "project_edit" => house_rules::ruled(tool, projects),
+            _ => tool,
+        })
+        .collect();
     out
 }
 

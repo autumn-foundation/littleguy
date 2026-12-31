@@ -60,6 +60,7 @@ fn wrappers() -> Vec<&'static str> {
         ("SameTools", true),
         ("WithProfile", true),
         ("Planned", cfg!(feature = "op-plan")),
+        ("Shown", cfg!(feature = "house-rules")),
         ("WithRule", cfg!(feature = "stale-notes")),
         ("Lens", cfg!(feature = "catalog")),
         ("Dropping", cfg!(feature = "skills")),
@@ -83,6 +84,10 @@ async fn every_wrapper_of_the_stack_keeps_the_id_the_price_and_the_stream() {
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let tools = crate::tools::Tools::new(&config.tools, &dir.path().join("lg.db"), None, None);
+    #[cfg(feature = "house-rules")]
+    let tools = tools.with_house_rules(Arc::new(crate::projects::house_rules::HouseRules::new(
+        Arc::default(),
+    )));
     let provider: Arc<dyn AgentModel> = Arc::new(Provider);
     let model = stacked(
         warmed(&provider, &config),

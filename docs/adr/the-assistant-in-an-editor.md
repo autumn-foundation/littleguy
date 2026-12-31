@@ -318,7 +318,9 @@ the `editor_chat` and `editor_answer` requests, the editor tools and
 that the editor cancelled. It answers at once, beside the loop, because
 the op holds the loop. It stops the op only while that message drives,
 and answers `stopped {stopped}`. A stop of a message whose op ended
-stops nothing.
+stops nothing. The message can also be a `chat_stream` with no editor. The
+Stop button of the zerg chat relies on that, so do not limit it to editors
+(zerg ADR `the-owner-stops-a-chat`).
 
 - Each editor call that waits ends with a failure, because the editor no
   longer listens.

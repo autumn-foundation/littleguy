@@ -12,7 +12,7 @@
 
 use autumn_harvest_agent::AgentError;
 use littleguy_core::SubthreadId;
-use littleguy_core::subthread::{Marks, Phase, joined};
+use littleguy_core::subthread::{Marks, Phase, joined, may_write};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::SqliteStores;
@@ -20,6 +20,10 @@ use super::subthreads::{COLUMNS, Opener, Subthread, find, phase_text, subthread}
 
 /// How long the same message to one thread counts as a loop.
 pub const REPEAT_MS: i64 = 60 * 60 * 1_000;
+
+/// What a message of the main chat says first in a thread of the owner. The
+/// owner reads the chat of that thread, and did not write these words.
+pub const PASSED_ON: &str = "The main chat passes this on for the owner:\n\n";
 
 /// One message from the main chat that waits for its turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +58,7 @@ pub enum Asked {
     Waits(Subthread),
     /// This thread has the same message already.
     Repeat(Subthread),
-    /// The owner opened the thread, so only the owner writes in it.
+    /// The owner opened the thread, and this call may not touch it.
     OfOwner(Subthread),
     /// The thread is archived.
     Archived(Subthread),
@@ -178,9 +182,12 @@ impl SqliteStores {
         })
     }
 
-    /// Sends `text` from the main chat to the thread `id`, which the
-    /// assistant opened. The thread keeps the marks of the message. The same text again within [`REPEAT_MS`] is a
-    /// loop, and it is refused.
+    /// Sends `text` from the main chat to the thread `id`. The thread keeps
+    /// the marks of the message. The same text again within [`REPEAT_MS`] is
+    /// a loop, and it is refused.
+    ///
+    /// In a thread that the owner opened, [`may_write`] decides, and the
+    /// message starts with [`PASSED_ON`].
     ///
     /// # Errors
     ///
@@ -198,9 +205,12 @@ impl SqliteStores {
             let Some(thread) = find(tx, id)? else {
                 return Ok(Asked::Unknown);
             };
-            if thread.opener == Opener::Owner {
+            let of_owner = thread.opener == Opener::Owner;
+            if !may_write(of_owner, asker.attended, asker.marks.colleague) {
                 return Ok(Asked::OfOwner(thread));
             }
+            let passed_on = of_owner.then(|| format!("{PASSED_ON}{text}"));
+            let text = passed_on.as_deref().unwrap_or(text);
             if thread.phase == Phase::Archived {
                 return Ok(Asked::Archived(thread));
             }
@@ -228,7 +238,8 @@ impl SqliteStores {
     /// the row, or `None` when no such thread takes a message.
     ///
     /// The owner opened most threads that work on their own. So this works
-    /// on a thread of either opener, where [`Self::ask_subthread`] does not.
+    /// on a thread of either opener, and no person has to watch, as
+    /// [`Self::ask_subthread`] needs there.
     ///
     /// # Errors
     ///
@@ -595,17 +606,35 @@ mod tests {
     }
 
     #[test]
-    fn the_main_chat_writes_only_in_its_own_threads() {
+    fn the_main_chat_writes_to_the_owner_threads_only_while_the_owner_watches() {
         let stores = stores();
         let owned = stores
             .open_subthread("k", None, Opener::Owner, (None, None), 1)
             .unwrap();
-        assert!(matches!(
-            stores
-                .ask_subthread(owned.id, "x", &asker("c1", 2))
-                .unwrap(),
-            Asked::OfOwner(_)
-        ));
+        let heartbeat = Asker {
+            attended: false,
+            ..asker("c0", 2)
+        };
+        let colleague = Asker {
+            marks: Marks {
+                outside: false,
+                colleague: true,
+            },
+            ..asker("c0", 2)
+        };
+        for refused in [heartbeat, colleague] {
+            let answer = stores.ask_subthread(owned.id, "x", &refused).unwrap();
+            assert!(matches!(answer, Asked::OfOwner(_)), "{answer:?}");
+        }
+        assert_eq!(stores.next_ask(owned.id).unwrap(), None);
+        assert_eq!(stores.turn_of(owned.id).unwrap().unwrap().marks, CLEAN);
+        let sent = stores.ask_subthread(owned.id, "x", &asker("c1", 2));
+        assert_eq!(sent.unwrap(), Asked::Waits(owned.clone()));
+        let ask = stores.next_ask(owned.id).unwrap().unwrap();
+        assert_eq!(ask.text, format!("{PASSED_ON}x"));
+        let again = stores.ask_subthread(owned.id, "x", &asker("c3", 3));
+        assert_eq!(again.unwrap(), Asked::Repeat(owned.clone()), "a loop");
+        // The stop and the archive stay with the owner.
         assert!(matches!(
             stores.stop_asked(owned.id).unwrap(),
             Asked::OfOwner(_)

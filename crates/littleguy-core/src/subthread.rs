@@ -153,6 +153,19 @@ pub const fn attended(by_main: bool, watched: bool) -> bool {
     // mirror-end attended
 }
 
+/// Whether the main chat may write in a side thread (ADR
+/// `the-main-chat-writes-to-the-threads-of-the-owner`).
+///
+/// `of_owner` says that the owner opened the thread, `watched` that a person
+/// watches the run that writes, and `colleague` that its conversation holds
+/// a message from an agent that is not the owner.
+#[must_use]
+pub const fn may_write(of_owner: bool, watched: bool, colleague: bool) -> bool {
+    // mirror-begin may_write
+    !of_owner || (watched && !colleague)
+    // mirror-end may_write
+}
+
 /// Whether a daemon that closes keeps its profile for the next daemon of
 /// its side thread (ADR `a-thread-keeps-the-profile-it-read`).
 ///
@@ -275,6 +288,16 @@ mod tests {
         assert!(attended(false, false), "the owner wrote it");
         assert!(attended(true, true));
         assert!(!attended(true, false), "a heartbeat asked");
+    }
+
+    #[test]
+    fn only_a_watched_run_writes_in_a_thread_of_the_owner() {
+        assert!(may_write(true, true, false), "the owner asked for it");
+        assert!(!may_write(true, false, false), "a heartbeat");
+        assert!(!may_write(true, true, true), "a colleague");
+        for (watched, colleague) in [(false, false), (false, true), (true, true)] {
+            assert!(may_write(false, watched, colleague), "its own thread");
+        }
     }
 
     #[test]

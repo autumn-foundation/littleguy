@@ -1361,8 +1361,8 @@ impl Threads {
         ) {
             return Ok(false);
         }
-        // The main chat asks only its own threads. In a thread of the owner,
-        // the message is a wake of that thread, and the owner reads it there.
+        // In a thread of the owner, the message is a wake of that thread or
+        // one that the main chat passes on. The owner reads the answer there.
         let owes = stores
             .subthread(id)?
             .is_some_and(|thread| thread.opener == Opener::Assistant);

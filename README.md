@@ -2245,6 +2245,11 @@ cannot run, such as one with no key, opens no thread
 thread shows its cost so far
 ([ADR](docs/adr/a-side-thread-shows-its-cost.md)).
 
+Ask the main chat to pass a message on, and it writes to the threads that you
+name: "tell each open thread of littleguy to pull main". It does so only when
+you ask, never on a heartbeat. Each thread answers in its own chat
+([ADR](docs/adr/the-main-chat-writes-to-the-threads-of-the-owner.md)).
+
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).

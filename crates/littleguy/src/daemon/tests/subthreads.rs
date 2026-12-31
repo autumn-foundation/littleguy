@@ -1076,6 +1076,45 @@ async fn the_main_chat_gives_a_thread_a_job_and_takes_its_files() {
     .await;
 }
 
+/// ADR `the-main-chat-writes-to-the-threads-of-the-owner`: one request of
+/// the owner to the main chat reaches the threads that the owner opened, and
+/// brings them no mark. A heartbeat reaches none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_chat_passes_a_message_on_to_the_threads_of_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let ids = [
+            new_thread(&handle, "k-1").await,
+            new_thread(&handle, "k-2").await,
+        ];
+        let list = call(&handle, "c-1", "threads", &json!({"action": "list"})).await;
+        assert_eq!(list.matches(r#""opened_by":"owner""#).count(), 2, "{list}");
+        for (n, id) in ids.into_iter().enumerate() {
+            let pull = json!({"action": "message", "thread": id.get(), "message": "pull main"});
+            let sent = call(&handle, &format!("m-{n}"), "threads", &pull).await;
+            assert!(sent.contains("Read its answer later"), "{sent}");
+            let wait = async {
+                while turns_of(&handle, id).await < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(LONG, wait).await.unwrap();
+            let shown = ask(&handle, beside(id, Request::Thread)).await;
+            let shown = format!("{shown:?}");
+            assert!(shown.contains("The main chat passes this on"), "{shown}");
+            assert!(shown.contains("pull main"), "{shown}");
+            let turn = stores.turn_of(id).unwrap().unwrap();
+            assert!(!turn.owes && !turn.marks.outside, "{turn:?}");
+        }
+        let stop = json!({"action": "stop", "thread": ids[0].get()});
+        let stop = call(&handle, "c-2", "threads", &stop).await;
+        assert!(stop.contains("only the owner stops"), "{stop}");
+    })
+    .await;
+}
+
 /// The main chat writes a file and opens a thread in one turn. The engine
 /// did not commit that file yet, and the thread starts with it.
 #[cfg(feature = "followups")]
@@ -1117,8 +1156,8 @@ async fn a_thread_starts_with_the_files_of_the_turn_that_opens_it() {
     .await;
 }
 
-/// The owner reads the answer in the thread, so only a turn that the main
-/// chat asked for gives a report.
+/// The owner reads the answer in the thread, so a thread of the owner gives
+/// no report, also after a message that the main chat passed on.
 #[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_of_the_owner_gives_no_report() {
@@ -1129,13 +1168,20 @@ async fn a_turn_of_the_owner_gives_no_report() {
         let owned = new_thread(&handle, "k-1").await;
         say(&handle, owned, "c-1", "hello").await;
         let write = json!({"action": "message", "thread": 1, "message": "more"});
-        let refused = call(&handle, "c-2", "threads", &write).await;
-        assert!(refused.contains("only the owner writes"), "{refused}");
+        call(&handle, "c-2", "threads", &write).await;
+        let wait = async {
+            while turns_of(&handle, owned).await < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(LONG, wait).await.unwrap();
+        // The thread comes to rest after its report, if it gives one.
+        until(&handle, owned, SubthreadPhase::Idle).await;
         let folder = stores.subthreads().unwrap()[0].folder();
-        assert_eq!(
-            stores.wake_by_key(&format!("thread:{folder}:1")).unwrap(),
-            None
-        );
+        for turn in 1..=2 {
+            let key = format!("thread:{folder}:{turn}");
+            assert_eq!(stores.wake_by_key(&key).unwrap(), None, "{key}");
+        }
     })
     .await;
 }

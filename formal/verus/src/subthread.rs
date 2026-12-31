@@ -180,6 +180,19 @@ pub fn attended(by_main: bool, watched: bool) -> (r: bool)
     // mirror-end attended
 }
 
+// mirror: crates/littleguy-core/src/subthread.rs may_write
+pub fn may_write(of_owner: bool, watched: bool, colleague: bool) -> (r: bool)
+    ensures
+        // Only a run that the owner watches, with no word of a colleague,
+        // writes in a thread that the owner opened.
+        of_owner ==> r == (watched && !colleague),
+        !of_owner ==> r,
+{
+    // mirror-begin may_write
+    !of_owner || (watched && !colleague)
+    // mirror-end may_write
+}
+
 pub open spec fn keeps_profile_spec(due: bool) -> bool {
     !due
 }

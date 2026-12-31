@@ -91,7 +91,8 @@ task. The kernel `change_review` holds the rule, and Verus proves it:
 Three rounds is the rule of Mark for Codex: what a fourth round would find
 goes in an issue. The PR closes the rounds, so a later change under the
 same branch name starts again. The same head gets the same review back and
-spends nothing.
+spends nothing. Two conversations that ask for the same branch at once take
+turns, so one review serves both.
 
 A model that is down does not hold work back either. The review then counts
 with no reviewer, and the PR says so.

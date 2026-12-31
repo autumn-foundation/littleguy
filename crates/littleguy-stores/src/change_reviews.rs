@@ -40,8 +40,6 @@ pub struct NewChangeReview<'a> {
 /// A kept review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeReview {
-    /// The row id.
-    pub id: i64,
     /// The project.
     pub project: String,
     /// The branch.
@@ -62,20 +60,19 @@ pub struct ChangeReview {
     pub pr_url: Option<String>,
 }
 
-const COLUMNS: &str = "id, project, branch, head, fork, round, risk, angles, at_ms, pr_url";
+const COLUMNS: &str = "project, branch, head, fork, round, risk, angles, at_ms, pr_url";
 
 fn review(row: &Row<'_>) -> rusqlite::Result<ChangeReview> {
     Ok(ChangeReview {
-        id: row.get(0)?,
-        project: row.get(1)?,
-        branch: row.get(2)?,
-        head: row.get(3)?,
-        fork: row.get(4)?,
-        round: row.get(5)?,
-        risk: row.get(6)?,
-        angles: row.get(7)?,
-        at_ms: row.get(8)?,
-        pr_url: row.get(9)?,
+        project: row.get(0)?,
+        branch: row.get(1)?,
+        head: row.get(2)?,
+        fork: row.get(3)?,
+        round: row.get(4)?,
+        risk: row.get(5)?,
+        angles: row.get(6)?,
+        at_ms: row.get(7)?,
+        pr_url: row.get(8)?,
     })
 }
 

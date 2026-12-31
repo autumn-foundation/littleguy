@@ -233,6 +233,22 @@ async fn the_same_head_gets_the_same_review_back() {
 }
 
 #[tokio::test]
+async fn two_reviews_of_one_head_at_once_are_one_round() {
+    let model = Scripted::new(|_| Ok(say(NOTHING)));
+    let (rig, stores) = review_rig(&model);
+    push(&rig, "fn n() {}\n").await;
+    let (first, second) = tokio::join!(
+        rig.ok("review_change", topic()),
+        rig.ok("review_change", topic()),
+    );
+    assert_eq!(first, second);
+    assert_eq!(first["round"], 1);
+    assert_eq!(model.calls(), Angle::ALL.len());
+    let rows = stores.open_change_reviews("app", "lg/mark/fix").unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
 async fn a_moved_branch_needs_a_new_round_until_the_last_one() {
     let model = Scripted::new(|_| Ok(say(NOTHING)));
     let (rig, _) = review_rig(&model);

@@ -19,8 +19,10 @@ pub mod reviewers;
 pub mod risk;
 pub mod stamp;
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, AgentModel, FnTool, Tool, ToolEffect};
@@ -114,6 +116,35 @@ fn rounds(
     Ok(last.into_iter().filter(|row| row.head == head).collect())
 }
 
+/// The most time that a review may wait for another one of its branch and
+/// still start its own. Past it, the ten minutes that the engine gives a
+/// tool call would end first.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// A git folder and a branch in it.
+type BranchKey = (PathBuf, String);
+
+/// One lock per branch under review. It is static, because a config reload
+/// builds new [`Projects`] while a review runs.
+static RUNNING: LazyLock<Mutex<HashMap<BranchKey, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// The turn of one review on `branch`. Conversations share the branches, and
+/// two reviews at once would read the same rounds, pay twice and pass the
+/// last round.
+async fn turn(meta_dir: &Path, branch: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        running.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(
+            running
+                .entry((meta_dir.to_owned(), branch.to_owned()))
+                .or_default(),
+        )
+    };
+    lock.lock_owned().await
+}
+
 fn count(rows: &[ChangeReview]) -> u32 {
     u32::try_from(rows.len()).unwrap_or(u32::MAX)
 }
@@ -193,6 +224,9 @@ impl Projects {
             .ok_or_else(|| refuse("the owner turned the review off. Open the PR with open_pr"))?;
         let git = self.shared_git(project);
         let branch = self.branch(topic);
+        let asked = tokio::time::Instant::now();
+        let _turn = turn(&git.meta_dir, &branch).await;
+        let waited = asked.elapsed();
         let head = self.pushed_head(&git, &branch).await?;
         let rows = rounds(&reviews.stores, project, &branch, &head)?;
         // The same head gets the same review back. Only a reviewer that
@@ -207,6 +241,12 @@ impl Projects {
             return Err(refuse(format!(
                 "{branch} had {MAX_ROUNDS} rounds of review. Open the PR now. When a big bug is \
                  left, file it as an issue"
+            )));
+        }
+        if waited > MAX_WAIT {
+            return Err(refuse(format!(
+                "this call waited for another review of {branch}, which does not cover its \
+                 head. Call review_change again"
             )));
         }
         let base = format!("refs/remotes/origin/{}", needed_base(&git, project).await?);

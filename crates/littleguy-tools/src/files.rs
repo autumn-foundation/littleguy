@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect, WorkspaceHandle};
+use littleguy_core::refusal::as_refusal;
 use serde_json::{Value, json};
 
 use change::FileChange;
@@ -104,7 +105,7 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
              its size in characters, and `offset` starts a window further in. Read on \
              until `offset` plus the characters you got reaches `length`.",
             read_schema(),
-            |input, ctx| async move { read(&input, &ctx) },
+            |input, ctx| async move { read(&input, &ctx).map_err(as_refusal) },
         )
         .effect(ToolEffect::ReadOnly)
         .idempotent()
@@ -116,7 +117,7 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
             "List the files of your workspace, with their sizes. The files on the disk of the \
              machine are not in it.",
             json!({"type": "object", "properties": {}}),
-            |_input, ctx| async move { list(&ctx) },
+            |_input, ctx| async move { list(&ctx).map_err(as_refusal) },
         )
         .effect(ToolEffect::ReadOnly)
         .idempotent()

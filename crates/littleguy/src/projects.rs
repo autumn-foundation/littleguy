@@ -1926,35 +1926,14 @@ fn shown_name(projects: &Projects, name: &[u8]) -> String {
     }
 }
 
-/// Keep the end of a redacted log, reserving at most 1/8 of the character
-/// budget for Rust failures buried by later suites or cleanup.
+/// The last `max` characters of `text`, with a note when it was cut.
 fn tail(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return text.to_owned();
     }
-    let mut start = count - max;
-    let mut remaining = max / 8;
-    let mut failures = String::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        if offset >= start {
-            break;
-        }
-        let len = line.chars().count();
-        offset += len;
-        if len <= remaining
-            && (line.trim_end().ends_with(" ... FAILED") || line.contains(" panicked at "))
-        {
-            failures.push_str(line);
-            remaining -= len;
-            // Inspect newly displaced lines too. Moving by the full line
-            // length also avoids duplicating a failure across the cut.
-            start += len;
-        }
-    }
-    let kept = text.chars().skip(start).collect::<String>();
-    format!("{failures}[the first {start} characters are cut]\n{kept}")
+    let kept: String = text.chars().skip(count - max).collect();
+    format!("[the first {} characters are cut]\n{kept}", count - max)
 }
 
 /// The CI of the branch of `topic`.

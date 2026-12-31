@@ -538,6 +538,28 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_thread_with_a_queued_message_refuses_archive() {
+        use crate::subthreads::Moved;
+
+        let stores = stores();
+        let id = opened(&stores, "c1", "fix the docs").id;
+        let first = stores.next_ask(id).unwrap().unwrap();
+        stores.end_ask(first.id).unwrap();
+        stores
+            .ask_subthread(id, "and the site", &asker("c2", 2))
+            .unwrap();
+
+        // The worker has not started the next turn yet.
+        let archive = || stores.move_subthread(id, Event::Archive, 3).unwrap();
+        assert!(matches!(archive(), Moved::Refused(t) if t.phase == Phase::Idle));
+        assert_eq!(stores.subthreads_with_work().unwrap(), [id]);
+        let next = stores.next_ask(id).unwrap().unwrap();
+        assert_eq!(next.text, "and the site");
+        stores.end_ask(next.id).unwrap();
+        assert!(matches!(archive(), Moved::Done(t) if t.phase == Phase::Archived));
+    }
+
+    #[test]
     fn a_wake_reaches_a_thread_of_the_owner_once_until_it_is_archived() {
         let stores = stores();
         let owned = stores
@@ -586,6 +608,8 @@ mod tests {
             Asked::Waits(two)
         );
         // An archived thread is out of the way.
+        let brief = stores.next_ask(one.id).unwrap().unwrap();
+        stores.end_ask(brief.id).unwrap();
         stores.move_subthread(one.id, Event::Archive, 12).unwrap();
         assert!(matches!(
             stores.ask_subthread(one.id, "x", &asker("c8", 13)).unwrap(),

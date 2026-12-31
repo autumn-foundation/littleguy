@@ -3035,11 +3035,9 @@ async fn start_owner(
         if let (Some(text), Some(file)) = (&text, &file) {
             paths::write_env_config(file, text)?;
         }
-        // The runtime is open now, so it can ship beside its tenant (ADR 0053).
-        #[cfg(feature = "durability")]
-        if let Some(host) = durable {
-            host.durability.ship_runtime()?;
-        }
+        // The config folder publishes the first view of the daemon, which
+        // reads the next wake from the runtime file.
+        steps.enter("the read of the next wake");
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).
         // They read a copy of the config that runs: each reload writes it
@@ -3128,6 +3126,36 @@ async fn start_owner(
     Ok((started, pages, parts))
 }
 
+/// Ships the runtime of `durable` beside its tenant (ADR 0053) once the
+/// daemon listens.
+///
+/// The first ship folds the WAL into the runtime file and copies the whole
+/// file, which is gigabytes on a busy agent. On the disk of a Sprite, that
+/// work can hold up each later step of the start (ADR
+/// `a-start-leaves-the-disk-to-itself`). The daemon runs no job before it
+/// listens, so no turn waits longer for its ship. The daemon drops its
+/// `durable` when it ends, so [`close_files`] has the last one.
+#[cfg(feature = "durability")]
+fn ship_after_start<F: Send + Sync + 'static>(
+    mut started: Started,
+    durable: Arc<OpenFiles<F>>,
+) -> Started {
+    started.daemon = started.daemon.with_after_start(move || {
+        if let Some((Some(host), _)) = durable.get() {
+            host.durability.ship_runtime()?;
+        }
+        Ok(())
+    });
+    started
+}
+
+/// A build with no durability ships nothing.
+#[cfg(not(feature = "durability"))]
+fn ship_after_start<F>(started: Started, durable: Arc<OpenFiles<F>>) -> Started {
+    drop(durable);
+    started
+}
+
 /// Runs the daemon until `stop`, then waits for it to end.
 async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<()> {
     let stopped = async move { stop.notified().await };
@@ -3204,10 +3232,11 @@ fn set_slow_sql() -> Result<()> {
     Ok(())
 }
 
+/// The durable files that a start opens, and their fence.
+type OpenFiles<F> = std::sync::OnceLock<(Option<HostDurability>, Option<F>)>;
+
 /// Closes the durable files that the start opened, and returns their fence.
-async fn close_files<F: Clone + Send + Sync>(
-    durable: Arc<std::sync::OnceLock<(Option<HostDurability>, Option<F>)>>,
-) -> Option<F> {
+async fn close_files<F: Clone + Send + Sync>(durable: Arc<OpenFiles<F>>) -> Option<F> {
     match Arc::try_unwrap(durable).map(std::sync::OnceLock::into_inner) {
         Ok(Some((files, fence))) => {
             close_durability(files).await;
@@ -3321,7 +3350,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
                 #[cfg(feature = "chat-relay")]
                 relay: host.relay,
             });
-            drop(task_durable);
+            let started = ship_after_start(started, task_durable);
             run_owner(started, stop).await
         })
     })

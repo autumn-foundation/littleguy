@@ -154,8 +154,9 @@ pub enum Request {
     /// stops. Each editor call of the op that waits ends at once, and each
     /// later tool call of the op fails without running. A call of the op
     /// that waits for a decision ends with an interrupt. The model may
-    /// still finish its turn. It answers at once, beside the loop. Only
-    /// the owner may.
+    /// still finish its turn. It answers at once, beside the loop. The
+    /// message can also be a `chat_stream`: the Stop button of zerg sends
+    /// this. Only the owner may.
     EditorStop {
         /// The id of the editor message or decision whose op stops.
         message_id: String,

@@ -1379,6 +1379,8 @@ impl Kit {
                 }),
             #[cfg(feature = "index-reflex")]
             index: crate::reflexes::index::Index::of(tools, &self.untrusted).map(Arc::new),
+            #[cfg(feature = "index-reflex")]
+            measure: crate::reflexes::measure::Measure::new(self.stores.clone()),
             live: Arc::clone(&self.live),
         }
     }

@@ -595,6 +595,7 @@ pub fn render(response: &Response) -> (String, bool) {
             render_reversibility(mode, counters.as_deref(), demoted),
             true,
         ),
+        Response::Reflexes { reflexes } => (render_reflexes(reflexes), true),
         Response::Shelf {
             now_ms,
             days,
@@ -1467,6 +1468,33 @@ fn render_rhythm(
     lines.join("\n")
 }
 
+/// The reflexes for `lg reflexes`: what each one does, its switch and
+/// whether its text changes anything.
+fn render_reflexes(reflexes: &[crate::protocol::ReflexView]) -> String {
+    if reflexes.is_empty() {
+        return String::from("This build has no reflex.");
+    }
+    let mut lines = Vec::new();
+    for reflex in reflexes {
+        let [shown, held] = reflex.lines();
+        lines.push(format!(
+            "{} [{}]: {}",
+            reflex.name,
+            reflex.switch.word(),
+            reflex.state()
+        ));
+        lines.push(format!("  when {}, {}", reflex.when, reflex.then));
+        lines.push(format!("  the aim: {}", reflex.expect));
+        lines.push(format!("  {shown}"));
+        lines.push(format!("  {held}"));
+        lines.push(format!(
+            "  {} characters added, {} tasks too new to count",
+            reflex.chars, reflex.young
+        ));
+    }
+    lines.join("\n")
+}
+
 /// The reversibility counters (ADR `write-reversibility-in-shadow`): the
 /// mode, each demoted tool with its clear, the share of the calls that
 /// `enforce` stops, then each cell and rule that stops one.
@@ -2308,6 +2336,35 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_reflexes_show_their_switch_and_their_numbers() {
+        use littleguy_core::reflex_verdict::{Arms, Switch, Verdict};
+
+        let text = render_reflexes(&[crate::protocol::ReflexView {
+            name: String::from("index"),
+            when: String::from("it searches"),
+            then: String::from("the index answers"),
+            expect: String::from("no second search"),
+            switch: Switch::On,
+            verdict: Verdict::Works,
+            arms: Arms {
+                shown: 60,
+                shown_did: 45,
+                held: 20,
+                held_did: 8,
+            },
+            young: 2,
+            chars: 900,
+        }]);
+        assert!(
+            text.starts_with("index [measured]: On. It works."),
+            "{text}"
+        );
+        assert!(text.contains("With the text: 45 of 60 tasks (75%)"));
+        assert!(text.contains("Held back: 8 of 20 tasks (40%)"));
+        assert_eq!(render_reflexes(&[]), "This build has no reflex.");
+    }
+
     #[test]
     fn a_thread_line_says_what_the_thread_does_now() {
         let mut entry = super::SubthreadEntry {

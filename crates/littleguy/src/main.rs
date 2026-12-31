@@ -355,6 +355,14 @@ enum Command {
         #[command(subcommand)]
         command: Option<ReversibilityCommand>,
     },
+    /// Show the reflexes: the short texts that `lg` adds to the result of a
+    /// tool call, and whether each one changes what the assistant does (ADR
+    /// `a-reflex-answers-a-move`). With `set`, turn the switch of one.
+    Reflexes {
+        /// Without a command, it shows the reflexes and changes nothing.
+        #[command(subcommand)]
+        command: Option<ReflexesCommand>,
+    },
     /// Show the diary: what each local day cost, beside the ticks that ran
     /// on their own that day (ADR `the-owner-reads-the-diary`).
     Diary {
@@ -616,6 +624,27 @@ enum ReversibilityCommand {
         /// The tool, from `lg reversibility`.
         tool: String,
     },
+}
+
+/// The `lg reflexes` commands.
+#[derive(Debug, Subcommand)]
+enum ReflexesCommand {
+    /// Turn the switch of a reflex: `off`, `measured` (one task in four is
+    /// held back, and a useless text goes quiet) or `always`.
+    Set {
+        /// The reflex, from `lg reflexes`.
+        name: String,
+        /// `off`, `measured` or `always`. `measured` starts its numbers
+        /// again from zero.
+        #[arg(value_parser = reflex_switch)]
+        switch: littleguy_core::reflex_verdict::Switch,
+    },
+}
+
+/// The switch position that `word` names.
+fn reflex_switch(word: &str) -> Result<littleguy_core::reflex_verdict::Switch, String> {
+    littleguy_core::reflex_verdict::Switch::of_word(word)
+        .ok_or_else(|| String::from("use off, measured or always"))
 }
 
 /// The `lg refine` commands. Each one needs a `[refine]` section.
@@ -3505,6 +3534,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
+        Command::Reflexes { command: None } => ask(&socket, &Request::Reflexes).await,
+        Command::Reflexes {
+            command: Some(ReflexesCommand::Set { name, switch }),
+        } => ask(&socket, &Request::SetReflex { name, switch }).await,
         Command::Reversibility { command: None } => ask(&socket, &Request::Reversibility).await,
         Command::Reversibility {
             command: Some(ReversibilityCommand::Clear { tool }),
@@ -3888,6 +3921,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(snapshot.folder, std::path::absolute(&data).unwrap());
+    }
+
+    #[test]
+    fn reflexes_shows_them_or_turns_one_switch() {
+        use littleguy_core::reflex_verdict::Switch;
+
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        assert!(matches!(
+            command(&["lg", "reflexes"]).unwrap(),
+            Command::Reflexes { command: None }
+        ));
+        assert!(matches!(
+            command(&["lg", "reflexes", "set", "index", "always"]).unwrap(),
+            Command::Reflexes {
+                command: Some(ReflexesCommand::Set { name, switch: Switch::Kept })
+            } if name == "index"
+        ));
+        assert!(command(&["lg", "reflexes", "set", "index", "on"]).is_err());
+        assert!(command(&["lg", "reflexes", "set", "index"]).is_err());
     }
 
     #[test]

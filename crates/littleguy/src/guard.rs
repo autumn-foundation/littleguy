@@ -370,6 +370,10 @@ pub struct Guard {
     /// `run_code` (ADR `a-code-search-asks-the-index`).
     #[cfg(feature = "index-reflex")]
     pub index: Option<Arc<crate::reflexes::index::Index>>,
+    /// Whether that reflex speaks, and what it changes (ADR
+    /// `a-reflex-answers-a-move`).
+    #[cfg(feature = "index-reflex")]
+    pub measure: crate::reflexes::measure::Measure,
     /// The live taps, which see each `run_code` call as they see the calls
     /// of the other tools.
     pub live: Arc<crate::daemon::live::Live>,
@@ -437,10 +441,12 @@ impl Guard {
             #[cfg(feature = "index-reflex")]
             if let Some(index) = &self.index {
                 let projects = Arc::clone(projects);
+                let measure = self.measure.clone();
                 return Some(crate::reflexes::Reflexed::wrap(
                     code,
                     projects,
                     Arc::clone(index),
+                    measure,
                 ));
             }
             return Some(code);

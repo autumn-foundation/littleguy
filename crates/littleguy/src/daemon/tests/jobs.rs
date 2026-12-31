@@ -224,11 +224,14 @@ async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
         &[index],
     );
     let code = guard.run_code().unwrap();
+    // The first op that is not held back.
+    let run = crate::reflexes::measure::tests::runs(1, 0).0.remove(0);
+    let run = &run;
     let search = |script: &'static str, call: &'static str| {
         let code = &code;
         async move {
             let input = serde_json::json!({"project": "app", "runtime": "bash", "code": script});
-            let ctx = ToolContext::new(RunId::new("r1"), call);
+            let ctx = ToolContext::new(RunId::new(run.as_str()), call);
             code.execute(input, &ctx).await.unwrap()
         }
     };

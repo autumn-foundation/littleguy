@@ -779,6 +779,25 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     profile.heartbeat(beat)
 }
 
+/// The reflexes of the build with the numbers of `stores` (ADR
+/// `a-reflex-answers-a-move`).
+#[cfg(feature = "reflexes")]
+fn reflex_list(stores: Option<&SqliteStores>) -> Result<Response> {
+    reflexes::list(stores)
+}
+
+/// A build without reflexes has no list.
+#[cfg(not(feature = "reflexes"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with reflexes reads the stores, which can fail"
+)]
+fn reflex_list(_stores: Option<&SqliteStores>) -> Result<Response> {
+    Ok(Response::Off {
+        message: crate::features::missing("the reflexes", "reflexes"),
+    })
+}
+
 /// The answer to a request that decides nothing yet: its text, or why it
 /// did not go through.
 fn noted(answer: Result<String, String>) -> Response {
@@ -2559,6 +2578,7 @@ impl Daemon {
             Request::ReversibilityClear { .. } => Ok(Response::Off {
                 message: crate::features::missing("reversibility", "reversibility"),
             }),
+            Request::SetReflex { name, switch } => self.set_reflex(&name, switch),
             Request::Reload => self
                 .reload_file()
                 .map(|merge| reload::reloaded(&merge, self.held_sections())),
@@ -2590,6 +2610,7 @@ impl Daemon {
             | Request::Rhythm { .. }
             | Request::BriefWait { .. }
             | Request::Shelf { .. }
+            | Request::Reflexes
             | Request::Sources { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
@@ -3370,6 +3391,31 @@ impl Daemon {
             let state = query.await?;
             Ok(reversibility::answer(&config, state.as_ref()))
         }
+    }
+
+    /// Turns the switch of the reflex `name` to `switch`.
+    #[cfg(feature = "reflexes")]
+    fn set_reflex(
+        &mut self,
+        name: &str,
+        switch: littleguy_core::reflex_verdict::Switch,
+    ) -> Result<Response> {
+        let stores = self.kit.stores()?;
+        reflexes::set(&stores, name, switch)
+    }
+
+    /// No reflex has a switch in a build without them.
+    #[cfg(not(feature = "reflexes"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reflexes opens the stores of the daemon"
+    )]
+    fn set_reflex(
+        &self,
+        _name: &str,
+        _switch: littleguy_core::reflex_verdict::Switch,
+    ) -> Result<Response> {
+        reflex_list(None)
     }
 
     /// Reversibility is off in a build without it.
@@ -6676,6 +6722,8 @@ mod prompts;
 mod reads;
 #[cfg(feature = "refine")]
 mod refine;
+#[cfg(feature = "reflexes")]
+mod reflexes;
 mod reload;
 #[cfg(feature = "camel")]
 mod replies;

@@ -679,6 +679,16 @@ pub enum Request {
         /// The tool.
         tool: String,
     },
+    /// The reflexes of the assistant, and whether each one changes what the
+    /// assistant does (ADR `a-reflex-answers-a-move`). Only the owner may.
+    Reflexes,
+    /// Turn the switch of one reflex. Only the owner may.
+    SetReflex {
+        /// The name of the reflex.
+        name: String,
+        /// The new position. `measured` starts its numbers again from zero.
+        switch: littleguy_core::reflex_verdict::Switch,
+    },
     /// The pages that `web_fetch` read in the last `days` days, host by
     /// host, and whether the thin ones call for a browser (ADR
     /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
@@ -2650,6 +2660,68 @@ pub struct ApprovalEntry {
     pub connect: Option<ConnectNeed>,
 }
 
+/// One reflex: what it does, its switch and its numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflexView {
+    /// Its name.
+    pub name: String,
+    /// What the assistant does that it answers.
+    pub when: String,
+    /// What it adds.
+    pub then: String,
+    /// What should happen after it in the same task.
+    pub expect: String,
+    /// The position of its switch.
+    pub switch: littleguy_core::reflex_verdict::Switch,
+    /// What the numbers say.
+    pub verdict: littleguy_core::reflex_verdict::Verdict,
+    /// The tasks where it spoke and where it was held back.
+    pub arms: littleguy_core::reflex_verdict::Arms,
+    /// The tasks that are too young to count.
+    pub young: u64,
+    /// The characters that it added so far.
+    pub chars: u64,
+}
+
+impl ReflexView {
+    /// What the reflex does now, in one line.
+    #[must_use]
+    pub fn state(&self) -> String {
+        use littleguy_core::reflex_verdict::{MIN_ARM, Switch, Verdict};
+
+        match (self.switch, self.verdict) {
+            (Switch::Off, _) => String::from("Off."),
+            (Switch::Kept, _) => {
+                String::from("Always on. No task is held back, so nothing is measured.")
+            }
+            (Switch::On, Verdict::Measuring) => {
+                format!("On. Still measuring: a verdict needs {MIN_ARM} tasks of each kind.")
+            }
+            (Switch::On, Verdict::Works) => String::from("On. It works."),
+            (Switch::On, Verdict::Quiet) => {
+                String::from("Silent. Its text changes too little, so it stopped.")
+            }
+        }
+    }
+
+    /// The numbers in words, one line for the tasks with the text and one
+    /// for those without it.
+    #[must_use]
+    pub fn lines(&self) -> [String; 2] {
+        let line = |what: &str, ops: u64, did: u64| {
+            // A share for a person. The verdict compares whole counts.
+            did.saturating_mul(100).checked_div(ops).map_or_else(
+                || format!("{what}: no task yet"),
+                |share| format!("{what}: {did} of {ops} tasks ({share}%)"),
+            )
+        };
+        [
+            line("With the text", self.arms.shown, self.arms.shown_did),
+            line("Held back", self.arms.held, self.arms.held_did),
+        ]
+    }
+}
+
 /// A tool that did more than its class says, so each of its calls reads as
 /// one that nobody can take back (ADR `the-owner-undoes-a-step`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3307,6 +3379,11 @@ pub enum Response {
         /// The tools whose class the engine does not trust now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         demoted: Vec<DemotedTool>,
+    },
+    /// The reflexes of the build, with their switches and their numbers.
+    Reflexes {
+        /// The reflexes, by name.
+        reflexes: Vec<ReflexView>,
     },
     /// The pages that `web_fetch` read in a window, host by host.
     Sources {
@@ -5048,6 +5125,42 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(line.contains(r#""standing":"idle""#));
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_reflex_requests_and_answer_round_trip() {
+        use littleguy_core::reflex_verdict::{Arms, Switch, Verdict};
+
+        for (request, wire) in [
+            (Request::Reflexes, r#"{"kind":"reflexes"}"#),
+            (
+                Request::SetReflex {
+                    name: String::from("index"),
+                    switch: Switch::Kept,
+                },
+                r#"{"kind":"set_reflex","name":"index","switch":"always"}"#,
+            ),
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(line, wire);
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+        let answer = Response::Reflexes {
+            reflexes: vec![ReflexView {
+                name: String::from("index"),
+                when: String::from("w"),
+                then: String::from("t"),
+                expect: String::from("e"),
+                switch: Switch::On,
+                verdict: Verdict::Measuring,
+                arms: Arms::default(),
+                young: 1,
+                chars: 40,
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(line.contains(r#""switch":"measured","verdict":"measuring""#));
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

@@ -15,11 +15,15 @@
 //! - The log is [`Met`]: one line for each call that the trigger met, also
 //!   when the reflex added nothing. It never holds the script.
 //!
+//! [`measure::Measure`] says whether the reflex speaks at all, and holds
+//! back one op in four to see whether the text changes anything.
+//!
 //! [`Reflexed`] joins them around `run_code`. It never changes or stops the
 //! call. The question goes out beside the call, so a fast index costs no
 //! time, and a slow one costs [`PATIENCE`] at most.
 
 pub mod index;
+pub mod measure;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,11 +31,13 @@ use std::time::{Duration, Instant};
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext};
 use littleguy_core::moves::{self, Move, Search};
 use littleguy_core::reflex::{End, end};
+use littleguy_core::reflex_verdict::Act;
 use serde_json::{Value, json};
 
 use crate::guard::REFLEX_KEY;
 use crate::projects::Projects;
 use index::{Index, Reply};
+use measure::Measure;
 
 /// The longest wait for the answer, from the start of the call.
 pub const PATIENCE: Duration = Duration::from_secs(2);
@@ -41,6 +47,7 @@ pub struct Reflexed {
     inner: Arc<dyn Tool>,
     projects: Arc<Projects>,
     index: Arc<Index>,
+    measure: Measure,
 }
 
 impl std::fmt::Debug for Reflexed {
@@ -55,6 +62,8 @@ impl std::fmt::Debug for Reflexed {
 struct Met<'a> {
     run: &'a str,
     project: &'a str,
+    /// What the reflex does in this op: it speaks, holds or rests.
+    act: Act,
     /// The searches of files in the script.
     searches: usize,
     /// The names of code that they look for.
@@ -75,6 +84,11 @@ impl Met<'_> {
             reflex = "index",
             run = self.run,
             project = self.project,
+            act = match self.act {
+                Act::Speak => "speak",
+                Act::Hold => "hold",
+                Act::Rest => "rest",
+            },
             searches = self.searches,
             names = self.names,
             asked = self.asked,
@@ -88,13 +102,20 @@ impl Met<'_> {
 }
 
 impl Reflexed {
-    /// `inner`, the `run_code` of `projects`, with the answers of `index`.
+    /// `inner`, the `run_code` of `projects`, with the answers of `index`
+    /// as `measure` lets them through.
     #[must_use]
-    pub fn wrap(inner: Arc<dyn Tool>, projects: Arc<Projects>, index: Arc<Index>) -> Arc<dyn Tool> {
+    pub fn wrap(
+        inner: Arc<dyn Tool>,
+        projects: Arc<Projects>,
+        index: Arc<Index>,
+        measure: Measure,
+    ) -> Arc<dyn Tool> {
         Arc::new(Self {
             inner,
             projects,
             index,
+            measure,
         })
     }
 
@@ -131,7 +152,18 @@ impl Reflexed {
             }
         }
         let run = ctx.run_id.as_str();
-        let asked = self.index.fresh(run, repo, &names);
+        let act = if names.is_empty() {
+            Act::Rest
+        } else {
+            self.measure.search(run)
+        };
+        // A held op asks too. So it waits as long as the others, and it
+        // counts only when there was a text to hold back.
+        let asked = if act == Act::Rest {
+            Vec::new()
+        } else {
+            self.index.fresh(run, repo, &names)
+        };
         let count = asked.len();
         let call = std::pin::pin!(self.inner.execute(input, ctx));
         let ask = std::pin::pin!(self.index.ask(run, repo, asked.clone(), PATIENCE));
@@ -149,10 +181,16 @@ impl Reflexed {
                 self.index.forget(run, repo, name);
             }
         }
+        let mut added_bytes = 0;
         let result = result.map(|mut value| {
             if end == End::Added
                 && let Some(fields) = value.as_object_mut()
             {
+                self.measure.said(run, act, reply.text.chars().count());
+                if act == Act::Hold {
+                    return value;
+                }
+                added_bytes = reply.text.len();
                 // The answer is outside text. The mark comes first, so no
                 // later call can read the text without it.
                 self.index.mark();
@@ -166,16 +204,13 @@ impl Reflexed {
         Met {
             run,
             project,
+            act,
             searches: searches.len(),
             names: names.len(),
             asked: count,
             end,
             known: &reply.known,
-            added_bytes: if end == End::Added {
-                reply.text.len()
-            } else {
-                0
-            },
+            added_bytes,
             waited,
         }
         .log();

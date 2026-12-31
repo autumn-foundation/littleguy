@@ -81,7 +81,7 @@ fs4 = { version = "1.1", optional = true, default-features = false }
 win32job = "2.1"
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources", "subthreads", "thread-notices", "thread-steps", "thread-connects", "thread-picker", "thread-spend", "session-cases", "skill-improve"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "reflexes", "sources", "subthreads", "thread-notices", "thread-steps", "thread-connects", "thread-picker", "thread-spend", "session-cases", "skill-improve"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit`, and `[editor]` (ADR
@@ -349,6 +349,11 @@ shelf = ["gate"]
 # `mode = "enforce"` turns the gate on, and the owner undoes a step from
 # an approval card or with `lg undo` (ADR `the-owner-undoes-a-step`).
 reversibility = []
+# `lg reflexes` and the Reflexes page: each reflex, which adds a short text
+# to the result of a tool call, with its switch and whether the text
+# changes what the assistant does. One task in four is held back to see
+# that (ADR `a-reflex-answers-a-move`). `index-reflex` is the first one.
+reflexes = []
 # `lg sources` and the Sources page: the hosts that `web_fetch` read in a
 # window, from the fetch log, the most pages first, with the pages that
 # came back thin, and whether a browser would help (ADR
@@ -500,8 +505,8 @@ project-sprite = ["projects", "dep:reqwest_13", "reqwest_13/json", "reqwest_13/s
 # the shared index knows about that symbol: its place, its callers, its
 # tests and its past failures. The index is the `index-read` server of
 # `[[mcp.server]]` (ADR `a-code-search-asks-the-index`). Needs
-# `project-sprite` and `mcp`.
-index-reflex = ["project-sprite", "mcp", "dep:futures-util"]
+# `reflexes`, `project-sprite` and `mcp`.
+index-reflex = ["reflexes", "project-sprite", "mcp", "dep:futures-util"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships
 # with the runtime to a directory or an S3-compatible store, and comes

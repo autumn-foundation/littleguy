@@ -40,6 +40,23 @@ fn config() -> TestResult<String> {
 /// counts, the listing of the tab and the unread count.
 const FEW: u64 = 16;
 
+/// The views of a tab that [`quietest`] takes.
+const VIEWS: usize = 5;
+
+/// The fewest runs of [`VIEWS`] views, each count on its own.
+///
+/// The clock of the daemon turns each second and shares the counts of the
+/// profile. A turn during one view adds its statements to that view. It never
+/// takes one away, and a statement of the page itself is in every view.
+fn quietest(mut view: impl FnMut() -> TestResult<(u64, u64)>) -> TestResult<(u64, u64)> {
+    let mut fewest = view()?;
+    for _ in 1..VIEWS {
+        let (all, listing) = view()?;
+        fewest = (fewest.0.min(all), fewest.1.min(listing));
+    }
+    Ok(fewest)
+}
+
 /// A running `lg serve`. A drop kills it.
 struct Running(Child);
 
@@ -109,6 +126,16 @@ fn runs(socket: &Path) -> TestResult<(u64, u64)> {
 }
 
 #[test]
+fn a_clock_turn_during_one_view_does_not_count() -> TestResult {
+    let mut views = [(22, 1), (10, 0), (10, 0), (24, 1), (11, 0)].into_iter();
+    let fewest = quietest(|| views.next().ok_or_else(|| "no view".into()))?;
+    assert_eq!(fewest, (10, 0));
+    // A listing that the page itself reads is in every view.
+    assert_eq!(quietest(|| Ok((22, 1)))?, (22, 1));
+    Ok(())
+}
+
+#[test]
 fn a_tab_reads_no_listing_of_another_tab() -> TestResult {
     let home = tempfile::tempdir()?;
     let file = home.path().join("lg.toml");
@@ -155,12 +182,12 @@ fn a_tab_reads_no_listing_of_another_tab() -> TestResult {
         Ok((after.0 - before.0, after.1 - before.1))
     };
     for tab in ["files", "notes", "goals", "ideas"] {
-        let (all, listing) = view(tab)?;
+        let (all, listing) = quietest(|| view(tab))?;
         assert_eq!(listing, 0, "the {tab} tab read the skills listing");
         assert!(all <= FEW, "the {tab} tab ran {all} statements");
     }
     // The skills tab reads its own listing, once.
-    let (_, listing) = view("skills")?;
+    let (_, listing) = quietest(|| view("skills"))?;
     assert_eq!(listing, 1, "the skills tab");
     Ok(())
 }

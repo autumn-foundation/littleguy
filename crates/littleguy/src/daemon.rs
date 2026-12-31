@@ -2268,7 +2268,7 @@ impl Daemon {
     /// Heavy disk work waits there, so it does not hold up the start (ADR
     /// `a-start-leaves-the-disk-to-itself`). An error of `work` ends the
     /// daemon. A daemon that never listens drops `work`.
-    #[cfg(any(test, feature = "durability"))]
+    #[cfg(feature = "durability")]
     #[must_use]
     pub fn with_after_start(
         mut self,

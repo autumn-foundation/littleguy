@@ -434,6 +434,7 @@ async fn a_new_drive_reads_the_wake_since_it() {
 /// Heavy disk work waits until the daemon listens. A failure of it ends the
 /// daemon, so no `lg` runs on without its ship (ADR
 /// `a-start-leaves-the-disk-to-itself`).
+#[cfg(feature = "durability")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_after_start_ends_the_daemon() {
     let dir = tempfile::tempdir().unwrap();

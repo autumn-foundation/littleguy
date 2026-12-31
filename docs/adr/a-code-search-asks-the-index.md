@@ -40,7 +40,8 @@ beside the run. It adds the answer to the result, in the list under the key
   index add no text.
 - **It is short.** Three names in one call and 600 characters for each at most. A name
   gets one answer in a run. The answer names the place, the callers, the
-  tests and the count of failures, and says which tool has the rest.
+  tests, the count of failures and the commit that the index read. It says
+  which tool has the rest.
 - **It costs little time.** The question goes out with the call. The call
   waits for it until two seconds after its start at most. An index that
   sleeps can miss that, and a later search of the name asks again.

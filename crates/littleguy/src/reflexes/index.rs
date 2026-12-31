@@ -33,6 +33,9 @@ const MOST_ROWS: usize = 3;
 /// The most characters of one text of the index.
 const MOST_TEXT: usize = 100;
 
+/// The characters of a commit that name it.
+const SHA_CHARS: usize = 12;
+
 /// The names that the reflex remembers, of the newest runs.
 const MEMORY: usize = 512;
 
@@ -120,8 +123,8 @@ impl Index {
         fresh
     }
 
-    /// Lets `run` ask about `name` again: no answer came.
-    fn forget(&self, run: &str, repo: &str, name: &str) {
+    /// Lets `run` ask about `name` again: it got no answer.
+    pub fn forget(&self, run: &str, repo: &str, name: &str) {
         self.asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -183,20 +186,24 @@ impl Index {
 ///
 /// The index knows a symbol by its full name, and it answers a bare name
 /// with the full names that end in it. So a name with one owner takes two
-/// questions. A name with several owners gets the list of them.
+/// questions. A name with several owners gets the list of them. A path that
+/// is no full name asks for its last part, and only an owner that ends in
+/// the path counts.
 async fn about(tool: &dyn Tool, run: &str, repo: &str, name: &str) -> Option<Option<String>> {
+    let mut first = call(tool, run, repo, name).await?;
     let last = name.rsplit("::").next().unwrap_or(name);
-    let first = call(tool, run, repo, last).await?;
+    if last != name && !known(&first) {
+        answers(&first)?;
+        first = call(tool, run, repo, last).await?;
+        if known(&first) {
+            // The whole name of another symbol is the last part of the path.
+            return Some(None);
+        }
+    }
     if known(&first) {
         return Some(describe(&first));
     }
-    let code = first["error"]["code"].as_str()?;
-    if !matches!(
-        code,
-        "no_match" | "stale_handle" | "ambiguous_handle" | "unknown_repository_selector"
-    ) {
-        return None;
-    }
+    answers(&first)?;
     let owners: Vec<&Value> = rows(&first["error"]["suggestions"])
         .filter(|row| ends_with(row["name"].as_str().unwrap_or_default(), name))
         .collect();
@@ -205,7 +212,10 @@ async fn about(tool: &dyn Tool, run: &str, repo: &str, name: &str) -> Option<Opt
         [one] => {
             let handle = one["record_id"].as_str()?;
             let answer = call(tool, run, repo, handle).await?;
-            Some(known(&answer).then(|| describe(&answer)).flatten())
+            if known(&answer) {
+                return Some(describe(&answer));
+            }
+            answers(&answer).map(|()| None)
         }
         _ => {
             let total = first["error"]["suggestions_total"]
@@ -220,12 +230,25 @@ async fn about(tool: &dyn Tool, run: &str, repo: &str, name: &str) -> Option<Opt
                     short(&row["file_span_handle"])
                 )
             });
-            Some(Some(format!(
+            let text = format!(
                 "- {total} symbols are named `{name}`: {}.",
                 listed(places, total)
-            )))
+            );
+            Some(Some(text))
         }
     }
+}
+
+/// `Some` when an error of the index says that it does not know the name.
+/// Any other error, such as a busy store, is no answer, and the run can ask
+/// again.
+fn answers(error: &Value) -> Option<()> {
+    let code = error["error"]["code"].as_str()?;
+    matches!(
+        code,
+        "no_match" | "stale_handle" | "ambiguous_handle" | "unknown_repository_selector"
+    )
+    .then_some(())
 }
 
 /// Whether the full name `full` is `name` or ends in it.
@@ -326,6 +349,19 @@ fn describe(answer: &Value) -> Option<String> {
     let failures = count("agent_failures") + count("runtime_failures");
     if failures > 0 {
         let _ = write!(text, " Recorded failures near it: {failures}.");
+    }
+    // The agent can compare the commit with its own checkout. An older index
+    // does not name it.
+    if let Some(read) = rows(&answer["freshness"]["repositories"]).next()
+        && let Some(sha) = read["head"]["sha"].as_str()
+    {
+        let sha: String = sha.chars().take(SHA_CHARS).collect();
+        let _ = write!(
+            text,
+            " As of commit {}, read at {}.",
+            short(&json!(sha)),
+            short(&read["scanned_at"])
+        );
     }
     Some(text.chars().take(MOST_ABOUT).collect())
 }

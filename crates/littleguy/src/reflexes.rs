@@ -134,7 +134,7 @@ impl Reflexed {
         let asked = self.index.fresh(run, repo, &names);
         let count = asked.len();
         let call = std::pin::pin!(self.inner.execute(input, ctx));
-        let ask = std::pin::pin!(self.index.ask(run, repo, asked, PATIENCE));
+        let ask = std::pin::pin!(self.index.ask(run, repo, asked.clone(), PATIENCE));
         let (result, reply, waited) = together(call, ask).await;
         let end = end(
             result.is_ok(),
@@ -143,6 +143,12 @@ impl Reflexed {
             reply.answered,
             reply.known.len(),
         );
+        if result.is_err() {
+            // No answer reached the run, so its next try can ask again.
+            for name in &asked {
+                self.index.forget(run, repo, name);
+            }
+        }
         let result = result.map(|mut value| {
             if end == End::Added
                 && let Some(fields) = value.as_object_mut()

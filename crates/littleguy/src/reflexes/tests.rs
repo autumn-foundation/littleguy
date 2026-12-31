@@ -280,7 +280,7 @@ async fn a_path_picks_its_owner() {
     };
     let text = rig(&fake).added("r1", "rg gate::pick").await.unwrap();
     assert!(text.contains("`gate::pick` is at"), "{text}");
-    assert_eq!(fake.handles(), ["pick", "x"]);
+    assert_eq!(fake.handles(), ["gate::pick", "pick", "x"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -382,4 +382,82 @@ async fn the_tool_keeps_the_face_of_run_code() {
     assert_eq!(rig.tool.effect(), ToolEffect::External);
     assert_eq!(rig.tool.labels(), [UNTRUSTED_INPUT]);
     assert!(format!("{:?}", rig.tool).contains("Reflexed"));
+}
+
+/// Regression: a path took the answer of a symbol whose whole name is the
+/// last part of the path.
+#[tokio::test]
+async fn a_path_never_takes_the_answer_of_another_symbol() {
+    let fake = Fake {
+        answers: vec![("pick", radius("pick"))],
+        ..Fake::default()
+    };
+    assert!(rig(&fake).added("r1", "rg gate::pick").await.is_none());
+    let full = Fake {
+        answers: vec![
+            ("pick", radius("pick")),
+            ("gate::pick", radius("gate::pick")),
+        ],
+        ..Fake::default()
+    };
+    let text = rig(&full).added("r1", "rg gate::pick").await.unwrap();
+    assert!(text.contains("`gate::pick` is at"), "{text}");
+    assert_eq!(full.handles(), ["gate::pick"]);
+}
+
+/// Regression: a call that failed kept its names, so the next try of the
+/// run got no answer.
+#[tokio::test(start_paused = true)]
+async fn a_run_can_ask_again_after_a_call_that_failed() {
+    for slow in [0, 1] {
+        let fake = Fake {
+            delay: Duration::from_secs(1),
+            slow,
+            ..knows_pick()
+        };
+        let tries = Arc::new(Mutex::new(0));
+        let inner = FnTool::new("run_code", "Runs.", json!({}), move |_| {
+            let tries = Arc::clone(&tries);
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                *tries.lock().unwrap() += 1;
+                if *tries.lock().unwrap() == 1 {
+                    return Err(AgentError::new(ErrorKind::Tool, "broken"));
+                }
+                Ok(json!({"stdout": "src/gate.rs:295:fn"}))
+            }
+        })
+        .effect(ToolEffect::External)
+        .label(UNTRUSTED_INPUT)
+        .shared();
+        let rig = rig_with(&fake, inner);
+        rig.run("r1", "rg route_gate").await.unwrap_err();
+        assert!(rig.added("r1", "rg route_gate").await.is_some(), "{slow}");
+    }
+}
+
+/// Regression: a busy store at the second question counted as an answer.
+#[tokio::test]
+async fn an_error_at_the_second_question_is_no_answer() {
+    let mut fake = knows_pick();
+    fake.answers[1].1 = json!({"ok": false, "error": {"code": "store_contended"}});
+    let rig = rig(&fake);
+    assert!(rig.added("r1", "rg route_gate").await.is_none());
+    assert!(rig.added("r1", "rg route_gate").await.is_none());
+    assert_eq!(fake.handles().len(), 4, "the run can ask again");
+}
+
+#[tokio::test]
+async fn an_answer_names_the_commit_that_the_index_read() {
+    let mut fake = knows_pick();
+    fake.answers[1].1["freshness"] = json!({"repositories": [{
+        "name": "o/r",
+        "head": {"state": "commit", "sha": "0123456789abcdef0123"},
+        "scanned_at": "2026-12-31T17:00:00Z",
+    }]});
+    let text = rig(&fake).added("r1", "rg route_gate").await.unwrap();
+    assert!(
+        text.contains("As of commit 0123456789ab, read at 2026-12-31T17:00:00Z."),
+        "{text}"
+    );
 }

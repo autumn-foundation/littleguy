@@ -1,0 +1,66 @@
+# What the merge trial holds for the owner. `cargo xtask merge-trial` of
+# autumn-foundation/egregore reads this file from `main`, so a pull
+# request cannot relax it. docs/roadmap/low-risk-prs-merge-themselves.md says
+# what the trial is. Nothing merges by itself.
+#
+# In shipped code, `names` holds a file when its path contains the text, and
+# `words` holds a changed line that contains it. `paths` holds a change of any
+# matching file, and `new_paths` only a new one. Tests never hold.
+
+max_production_lines = 200
+
+[[hold]]
+name = "Authentication and access"
+names = [
+  "auth", "permission", "sign_in", "pairing", "owner", "grant", "approv",
+  "hook", "tick", "/gate", "undo", "reversib",
+]
+words = [
+  "auth", "Auth", "bearer", "Bearer", "owner", "Owner", "pprov", "Permission",
+  "Capability", "ttended", "allowlist", "loopback", "csrf", "cookie", "Cookie",
+]
+
+[[hold]]
+name = "Security and secrets"
+names = [
+  "secret", "crypt", "key", "token", "seal", "sandbox", "egress", "redact",
+  "vet",
+]
+words = [
+  "unsafe ", "secret", "Secret", "password", "api_key", "_token", "hmac",
+  "Hmac", "constant_time", "verify_", "untrusted", "redact", "sanitize",
+  "Command::new",
+]
+
+[[hold]]
+name = "Data"
+names = [
+  "schema", "migrat", "backup", "replica", "erase", "retention",
+  "littleguy-stores/src/", "littleguy/src/durability",
+]
+paths = ["**/*.sql"]
+words = [
+  "CREATE TABLE", "ALTER TABLE", "DROP TABLE", "DELETE FROM", "UPDATE ",
+  "remove_dir_all", "remove_file",
+]
+
+[[hold]]
+name = "Build and release"
+paths = [
+  ".github/**", ".cargo/**", "xtask/**", "**/Cargo.toml", "Cargo.lock",
+  "rust-toolchain.toml", "clippy.toml", "rustfmt.toml", "**/build.rs",
+  "Dockerfile", ".dockerignore", "compose.yaml",
+  "egregore.toml",
+]
+
+[[hold]]
+name = "Agent instructions"
+names = ["prompt"]
+paths = [
+  "**/CLAUDE.md", "**/AGENTS.md", "**/SKILL.md", "**/METASKILL.md",
+  ".claude/**",
+]
+
+[[hold]]
+name = "New design"
+new_paths = ["docs/adr/**", "docs/design/**"]

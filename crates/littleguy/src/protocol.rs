@@ -161,6 +161,20 @@ pub enum Request {
         /// The id of the editor message or decision whose op stops.
         message_id: String,
     },
+    /// The op of the assistant that runs now, whatever started it: a
+    /// message, a heartbeat, a wake, or work that goes on after a decision
+    /// (ADR `the-owner-stops-any-op`). It answers at once, beside the loop.
+    /// Only the owner may.
+    Running,
+    /// The owner stops the op that `running` named, so each later tool call
+    /// of it fails without running, and a call of it that waits for a
+    /// decision ends. The tool call that runs now still ends. It answers
+    /// `stopped` at once, beside the loop. Another op that runs by now goes
+    /// on. Only the owner may.
+    StopRun {
+        /// The `run` of the op.
+        run: String,
+    },
     /// A command that the owner typed in an editor, such as `/ahead 12`.
     /// The daemon runs the owner request that it names, and answers with a
     /// reply of the text that `lg` prints. Only the owner may.
@@ -2539,6 +2553,27 @@ pub enum SubthreadOpener {
     Assistant,
 }
 
+/// The op of the assistant that runs now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningOp {
+    /// Its run id, for [`Request::StopRun`].
+    pub run: String,
+    /// When it started, or went on after a decision, in epoch milliseconds.
+    pub since_ms: i64,
+    /// The tool call that it runs, as one short line such as `Running cargo
+    /// test`. `None` while the model thinks, and from a build without
+    /// `thread-steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// The id of the message that it answers. A heartbeat has none, and so
+    /// has work that goes on after a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Whether the owner stopped it already.
+    #[serde(default)]
+    pub stopping: bool,
+}
+
 /// One side thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubthreadEntry {
@@ -3387,7 +3422,14 @@ pub enum Response {
         /// How many turns come before them.
         older: usize,
     },
-    /// The answer to an [`Request::EditorStop`].
+    /// The answer to [`Request::Running`].
+    Running {
+        /// The op that runs, or `None` while the assistant rests or waits
+        /// for a decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op: Option<RunningOp>,
+    },
+    /// The answer to an [`Request::EditorStop`] and a [`Request::StopRun`].
     Stopped {
         /// Whether the op of the message ran and now stops.
         stopped: bool,
@@ -4802,6 +4844,42 @@ mod tests {
                 threads: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn the_running_op_has_a_stable_wire_form() {
+        let wire = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let asks = [
+            (Request::Running, r#"{"kind":"running"}"#),
+            (
+                Request::StopRun {
+                    run: String::from("a:s1"),
+                },
+                r#"{"kind":"stop_run","run":"a:s1"}"#,
+            ),
+        ];
+        for (request, text) in asks {
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire(text));
+            assert_eq!(serde_json::from_str::<Request>(text).unwrap(), request);
+        }
+        let op = RunningOp {
+            run: String::from("a:s1"),
+            since_ms: 30,
+            about: None,
+            message_id: None,
+            stopping: false,
+        };
+        let answers = [
+            (Response::Running { op: None }, r#"{"kind":"running"}"#),
+            (
+                Response::Running { op: Some(op) },
+                r#"{"kind":"running","op":{"run":"a:s1","since_ms":30,"stopping":false}}"#,
+            ),
+        ];
+        for (answer, text) in answers {
+            assert_eq!(serde_json::to_value(&answer).unwrap(), wire(text));
+            assert_eq!(serde_json::from_str::<Response>(text).unwrap(), answer);
+        }
     }
 
     #[test]

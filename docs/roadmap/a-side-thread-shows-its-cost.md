@@ -1,5 +1,6 @@
 ---
 status: done
+pr: 840
 ---
 
 A side thread shows its cost: `lg spend` has one line for the main chat and

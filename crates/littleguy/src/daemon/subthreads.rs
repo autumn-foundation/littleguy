@@ -45,6 +45,7 @@ use crate::subthreads::{Files, Models, Seat, name_from, system_tail};
 #[cfg(feature = "thread-connects")]
 mod connects;
 mod files;
+pub(super) mod handoff;
 #[cfg(feature = "thread-notices")]
 mod notices;
 mod report;

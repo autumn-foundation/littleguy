@@ -2249,6 +2249,11 @@ A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).
 
+When a heartbeat finds more than one goal due, `lg` tells it to give the long
+ones to side threads, so that they run at the same time. The littleguy decides
+which ones, and the report of each thread wakes the main chat
+([ADR](docs/adr/a-heartbeat-hands-goals-to-threads.md)).
+
 With an `approver` in `[approvals]`, a thread that waits asks there too. The
 direct message names the thread and has the same buttons, and a press works
 at once, also while the main chat is busy

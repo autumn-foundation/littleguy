@@ -658,6 +658,36 @@ impl Kit {
         }
     }
 
+    /// `tools` and the tools of the main chat for its side threads, when this
+    /// daemon hosts them. A heartbeat reads its due goals with `list_plans`,
+    /// so the hint to share them out is there (ADR
+    /// `a-heartbeat-hands-goals-to-threads`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "subthreads")]
+    fn thread_tools(
+        &mut self,
+        config: &Config,
+        tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        use super::subthreads::{handoff::Handoff, tools as threads};
+        let Some(host) = self.thread_host.clone() else {
+            return Ok(tools);
+        };
+        let main = threads::Main {
+            stores: self.stores()?,
+            host,
+            mark: Arc::clone(&self.untrusted),
+            watched: Arc::clone(&self.presence.watched),
+            reports: cfg!(feature = "followups") && config.tools.plans,
+        };
+        Ok(tools
+            .mapped(|tool| Handoff::wrap(tool, config, main.reports, &main.watched))
+            .with(threads::tools(&main, config.tools.files)))
+    }
+
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
     /// wakes and skills, and its notes. Each lives in the memory store.
     ///
@@ -686,15 +716,8 @@ impl Kit {
             tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
         }
         #[cfg(feature = "subthreads")]
-        if let Some(host) = self.thread_host.clone() {
-            let main = super::subthreads::tools::Main {
-                stores: self.stores()?,
-                host,
-                mark: Arc::clone(&self.untrusted),
-                watched: Arc::clone(&self.presence.watched),
-                reports: cfg!(feature = "followups") && config.tools.plans,
-            };
-            tools = tools.with(super::subthreads::tools::tools(&main, config.tools.files));
+        {
+            tools = self.thread_tools(config, tools)?;
         }
         #[cfg(feature = "patches")]
         {

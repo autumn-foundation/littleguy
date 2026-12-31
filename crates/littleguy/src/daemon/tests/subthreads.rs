@@ -1076,6 +1076,159 @@ async fn the_main_chat_gives_a_thread_a_job_and_takes_its_files() {
     .await;
 }
 
+/// A daemon of the main chat whose heartbeat is due now, with `goals` due
+/// goals. Its model makes the calls of `script` on that heartbeat. The number
+/// is how far the clock of the daemon is ahead, in milliseconds.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    feature = "plans",
+    feature = "self-debug"
+))]
+async fn at_a_heartbeat(
+    dir: &Path,
+    goals: usize,
+    script: &[(&'static str, serde_json::Value)],
+) -> (Daemon, Arc<std::sync::atomic::AtomicI64>) {
+    const HOUR_MS: i64 = 3_600_000;
+    let mut config = open_tools();
+    config.heartbeat = heartbeat_config().heartbeat;
+    let model = Arc::new(Gated::default());
+    let start = Timestamp::now().as_millisecond();
+    let ahead = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let hand = Arc::clone(&ahead);
+    let mut daemon = open_main(dir, &config, &model).with_clock(move || {
+        let ahead = hand.load(std::sync::atomic::Ordering::SeqCst);
+        crate::stamp::from_millis(Timestamp::now().as_millisecond() + ahead).unwrap()
+    });
+    let stores = stores_of(dir);
+    for n in 0..goals {
+        let (key, title) = (format!("g-{n}"), format!("Goal {n}"));
+        let goal = stores
+            .propose_goal(&key, &title, "It matters.", Some(60), None, 1)
+            .unwrap();
+        assert!(stores.accept_goal(goal, start - HOUR_MS).unwrap());
+    }
+    daemon.tick().await.unwrap();
+    model.script.lock().unwrap().extend(script.iter().cloned());
+    ahead.store(HOUR_MS + 1_000, std::sync::atomic::Ordering::SeqCst);
+    (daemon, ahead)
+}
+
+/// Waits until `count` ticks of the main chat ran.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    feature = "plans",
+    feature = "self-debug"
+))]
+async fn after_ticks(stores: &SqliteStores, count: usize) {
+    let wait = async {
+        while stores.recent_ticks(8).unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LONG, wait)
+        .await
+        .unwrap_or_else(|_| panic!("no {count} ticks: {:?}", stores.recent_ticks(8)));
+}
+
+/// The messages of the main chat in `dir`, after its loop ended.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    feature = "plans",
+    feature = "self-debug"
+))]
+fn log_of_main(dir: &Path) -> String {
+    let id = AgentId::new("assistant", "mark").unwrap();
+    let reader = littleguy_stores::runtime_state::StateReader::default();
+    let db = dir.join("lg.db");
+    let reads::Committed::State(state) = reads::committed_state(&reader, &db, &id).unwrap() else {
+        panic!("the main chat has a state");
+    };
+    serde_json::to_string(&state.transcript).unwrap()
+}
+
+/// ADR `a-heartbeat-hands-goals-to-threads`: a heartbeat with two due goals
+/// reads the hint and opens a thread. The thread works with the rules of a
+/// heartbeat, and its report wakes the main chat.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    feature = "plans",
+    feature = "self-debug"
+))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_gives_a_goal_to_a_thread_and_its_report_wakes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let brief = json!({"action": "open", "name": "Goal 0", "message": "look at goal 1"});
+    let note = json!({"action": "goal_progress", "goal": 1, "note": "Side thread #1 has it."});
+    let script = [
+        ("list_plans", json!({})),
+        ("threads", brief),
+        ("plan", note),
+    ];
+    let (daemon, ahead) = Box::pin(at_a_heartbeat(dir.path(), 2, &script)).await;
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        after_ticks(&stores, 1).await;
+        reported(&stores, 1).await;
+        let thread = own_thread(&stores);
+        assert!(!stores.turn_of(thread.id).unwrap().unwrap().attended);
+        // The second tick is the wake of the report. The engine runs no wake
+        // sooner than a minute after its arm, so the clock goes on by steps.
+        for _ in 0..30 {
+            if stores.recent_ticks(8).unwrap().len() > 1 {
+                break;
+            }
+            ahead.fetch_add(61_000, std::sync::atomic::Ordering::SeqCst);
+            ask(&handle, Request::Workspace).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        after_ticks(&stores, 2).await;
+        // The goal of the thread waits for its next check.
+        let goals = stores.plans().unwrap().goals;
+        let given = goals.iter().find(|goal| goal.id == 1).unwrap();
+        assert!(given.next_check_ms.unwrap() > Timestamp::now().as_millisecond());
+    })
+    .await;
+    let log = log_of_main(dir.path());
+    assert!(log.contains("More than one goal is due."), "{log}");
+    assert!(log.contains(crate::wake::FOLLOWUP_MARK), "{log}");
+}
+
+/// One due goal has nothing to run beside it, and a person who asks for the
+/// plans gave no work.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    feature = "plans",
+    feature = "self-debug"
+))]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_due_goal_or_a_person_gets_no_hint() {
+    let read = [("list_plans", json!({}))];
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _) = Box::pin(at_a_heartbeat(dir.path(), 1, &read)).await;
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |_| async move {
+        after_ticks(&stores, 1).await;
+    })
+    .await;
+    let log = log_of_main(dir.path());
+    assert!(log.contains("Goal 0"), "{log}");
+    assert!(!log.contains("More than one goal"), "{log}");
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _) = Box::pin(at_a_heartbeat(dir.path(), 2, &[])).await;
+    serving(dir.path(), daemon, |handle| async move {
+        let plans = call(&handle, "c-1", "list_plans", &json!({})).await;
+        assert!(plans.contains("Goal 1"), "{plans}");
+        assert!(!plans.contains("More than one goal"), "{plans}");
+    })
+    .await;
+}
+
 /// The main chat writes a file and opens a thread in one turn. The engine
 /// did not commit that file yet, and the thread starts with it.
 #[cfg(feature = "followups")]

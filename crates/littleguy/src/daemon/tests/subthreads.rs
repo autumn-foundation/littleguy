@@ -868,6 +868,31 @@ async fn a_stop_waits_for_the_turn_of_a_thread() {
     .await;
 }
 
+/// The durable files close right after a daemon that fails, so no side
+/// thread runs a turn then.
+#[cfg(feature = "durability")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_after_start_closes_the_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open(crate::memory::path_for(&dir.path().join("lg.db"))).unwrap();
+    let thread = stores
+        .open_subthread("k-1", Some("Docs"), Opener::Owner, (None, None), 1)
+        .unwrap();
+    drop(stores);
+    let daemon = open_main(dir.path(), &config(), &Arc::default())
+        .with_after_start(|| anyhow::bail!("no ship"));
+    let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+    let (handle, jobs) = jobs(UID);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let stop = std::future::pending();
+    let ended = run(daemon, listener, Links::default(), None, jobs, stop);
+    let ended = tokio::time::timeout(LONG, ended).await.unwrap();
+    assert_eq!(ended.unwrap_err().to_string(), "no ship");
+    let late = handle.ask(beside(thread.id, request("c-1", "hello")));
+    let late = tokio::time::timeout(LONG, late).await.unwrap();
+    assert!(!matches!(late, Ok(Response::Reply { .. })), "{late:?}");
+}
+
 /// A crash leaves a thread marked as working. The next start drives it to
 /// rest with no message.
 #[tokio::test(flavor = "multi_thread")]

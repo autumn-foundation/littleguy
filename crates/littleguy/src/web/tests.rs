@@ -3492,6 +3492,25 @@ async fn a_hook_during_a_start_names_the_step() {
     answer.assert_body_contains("lg is starting\nthe open of the memory runs for 0 s");
 }
 
+#[tokio::test]
+async fn a_hook_during_a_start_lists_the_steps_that_ended() {
+    let starting = Starting::default();
+    let steps = starting.steps();
+    let client = starting_client(starting);
+    steps.enter("the open of the tenant database");
+    steps.enter("the read of the keys");
+    steps.enter("the open of the memory");
+    let answer = client.post("/hooks/owner").send().await;
+    answer.assert_status(503);
+    assert_eq!(
+        answer.text(),
+        "lg is starting\n\
+         the open of the memory runs for 0 s\n\
+         done: the open of the tenant database in 0 s\n\
+         done: the read of the keys in 0 s\n"
+    );
+}
+
 #[cfg(feature = "aletheia")]
 #[tokio::test]
 async fn a_hook_during_a_memory_move_reports_its_progress() {

@@ -184,7 +184,10 @@ async fn a_project_sprite_gives_jobs_and_a_wake_with_no_jobs_section() {
 /// The daemon gives `run_code` the index of the owner (ADR
 /// `a-code-search-asks-the-index`): the search runs on the project Sprite,
 /// its result stays, and the answer comes beside it.
-#[cfg(feature = "index-reflex")]
+///
+/// The fake Sprite runs the code in the shell of this machine, so it needs
+/// Unix. The tests in `reflexes` cover the reflex on each system.
+#[cfg(all(unix, feature = "index-reflex"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
     use autumn_harvest_agent::{FnTool, RunId, ToolContext, ToolEffect};

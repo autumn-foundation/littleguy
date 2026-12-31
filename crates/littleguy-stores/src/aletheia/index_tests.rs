@@ -6,9 +6,9 @@ use std::path::Path;
 
 use autumn_harvest_agent::episode::EpisodeStore;
 use autumn_harvest_agent::memory::EditKey;
-use autumn_plugin_aletheiadb::SemanticQuery;
 
 use super::graph::find_all;
+use super::health::Search;
 use super::index::{Index, drop_unordered};
 use super::tests::{embedder, episode, log_scope, recall};
 use super::*;
@@ -290,8 +290,13 @@ async fn a_save_that_did_not_end_leaves_no_old_vector() {
         let store = AletheiaStores::open(&path, embedder(), history)
             .await
             .unwrap();
-        let query = SemanticQuery::new(moved).with_k(1);
-        let hits = store.db.semantic_search(&query).await.unwrap();
+        let query = Search {
+            embedding: moved,
+            k: 1,
+            label: None,
+            as_of: None,
+        };
+        let hits = store.db.semantic_search(query).await.unwrap();
         assert_eq!(hits[0].node.id, first, "history {history}");
         assert!(hits[0].score > 0.99, "the index holds the new vector");
     }

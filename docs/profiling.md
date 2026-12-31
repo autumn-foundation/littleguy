@@ -369,3 +369,20 @@ of 200 KB in all, and four keys.
 | The key scan of one push | 41,344,698 | 795,503 (-98%) |
 | One push | 47,905,621 | 7,443,427 (-84%) |
 | The messages, per push | 111,878,085 | 71,254,542 (-36%) |
+
+### A search of the memory
+
+The run of 2026-12-31 read a search of the memory, which no pass before had
+measured. A search reads 48 nodes to show 8, and each node of the mirrored
+skills. Each came as JSON with its embedding, one number for each dimension,
+and no search reads it. The store now leaves it out (ADR
+`a-search-leaves-the-vectors-in-the-store`). The numbers are the mean of
+`--recalls 10`, with 30 skills.
+
+| Path | Before | After |
+|---|---|---|
+| One search, 45 messages | 3,595,679 | 2,351,309 (-34.6%) |
+| One search, 300 messages | 3,746,955 | 2,489,618 (-33.6%) |
+
+What is left is spread out: the strings of the nodes, and the read of the
+skills folder, which each search does.

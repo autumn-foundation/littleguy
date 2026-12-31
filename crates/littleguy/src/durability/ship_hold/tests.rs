@@ -2,8 +2,6 @@ use serde_json::json;
 
 use super::*;
 
-const RETRY: Duration = Duration::from_secs(5);
-
 #[tokio::test]
 async fn a_failed_ship_holds_at_once_until_a_ship_works() {
     let start = Instant::now();
@@ -40,6 +38,26 @@ async fn an_outage_lets_go_at_the_cap_and_each_wake_holds_again() {
     now += Duration::from_secs(600);
     hold.note(true, now);
     assert!(hold.holds(), "the next wake holds again");
+}
+
+/// The owner can set an interval of an hour. The hold must not last for it.
+#[tokio::test]
+async fn a_long_interval_retries_soon_under_the_hold_only() {
+    let hour = Duration::from_secs(3600);
+    let mut now = Instant::now();
+    let mut hold = ShipHold::default();
+    assert_eq!(hold.wait(hour), hour);
+    hold.note(true, now);
+    let mut waited = Duration::ZERO;
+    while hold.holds() {
+        let wait = hold.wait(hour);
+        waited += wait;
+        now += wait;
+        hold.note(true, now);
+    }
+    assert_eq!(waited, Duration::from_secs(120));
+    assert_eq!(hold.wait(hour), hour, "past the cap, the interval is back");
+    assert_eq!(hold.wait(LOOK), LOOK);
 }
 
 /// A request to a replica that does not answer runs into its timeout, so

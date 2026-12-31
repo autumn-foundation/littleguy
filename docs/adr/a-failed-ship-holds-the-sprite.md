@@ -27,6 +27,9 @@ A ship that failed holds the Sprite at once, until a ship works. The
 runtime shipper knows each result itself. autumn-web ships the tenant and
 the memory, so a watch reads its health indicator each second.
 
+Under the hold, the runtime shipper retries after five seconds at most,
+also when the interval of the replica is longer.
+
 The hold uses the cap of `lapse_holds`: two minutes of awake time. A
 replica that is down then lets the Sprite pause, and the next wake holds
 again. The Verus proof of that kernel covers the cap.

@@ -1137,7 +1137,8 @@ fn ship_runtime_loop(
             ));
             return;
         }
-        fold_until(&mut steps, stop, Instant::now() + interval, owner);
+        let wait = shipped.hold.wait(interval);
+        fold_until(&mut steps, stop, Instant::now() + wait, owner);
     }
     drop(steps);
     // The final ship: one segment a tick, until the WAL is caught up.

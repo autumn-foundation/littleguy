@@ -25,6 +25,10 @@ use crate::sprite_task::{Busy, busy};
 /// can be awake for a few seconds only, so the look comes soon.
 const LOOK: Duration = Duration::from_secs(1);
 
+/// The longest wait before the retry of a ship while the hold lasts. A
+/// longer interval of the replica would spend the whole hold on one wait.
+const RETRY: Duration = Duration::from_secs(5);
+
 /// The hold of the Sprite for the ships of one replica.
 #[derive(Debug, Default)]
 pub(super) struct ShipHold {
@@ -75,8 +79,18 @@ impl ShipHold {
         }
     }
 
+    /// How long to wait for the next ship of a replica that ships every
+    /// `interval`. The retry under a hold comes soon, so each look at the
+    /// cap does too.
+    pub(super) fn wait(&self, interval: Duration) -> Duration {
+        if self.holds() {
+            interval.min(RETRY)
+        } else {
+            interval
+        }
+    }
+
     /// Whether it holds the Sprite now.
-    #[cfg(test)]
     pub(super) fn holds(&self) -> bool {
         self.failing
             .as_ref()

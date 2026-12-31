@@ -897,6 +897,47 @@ async fn an_answer_needs_an_unknown_outcome() {
     );
 }
 
+/// The answer must survive the checkpoint even when the held call is the
+/// last call of the op (#710).
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciliation_survives_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let read = |id| call(id, "read_file", json!({"path": "todo.md"}));
+    let model = Scripted::new([
+        file("f1", "todo.md", "buy tea"),
+        call("r1", "read_file", json!({"path": "absent.md"})),
+        done(),
+        read("r2"),
+        done(),
+        read("r3"),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered("outcome_unknown"));
+    daemon.handle_request(UID, request("u-2", "read")).await;
+    assert!(waiting(&mut daemon).await.happened.contains(&Happened::Ran));
+    let answer = Request::Reconcile {
+        id: 1,
+        happened: Happened::Ran,
+    };
+    assert!(matches!(
+        daemon.handle_request(UID, answer).await,
+        Response::Noted { .. }
+    ));
+    let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(reply_text(&end), "Done.");
+    let next = daemon
+        .handle_request(UID, request("u-3", "read again"))
+        .await;
+    assert!(
+        reply_text(&next) == "Done.",
+        "expected completion after approval"
+    );
+    assert!(model.answered("buy tea"));
+}
+
 /// A call that failed after it went out holds the next call of its tool.
 /// The owner says what happened, then decides that call.
 #[tokio::test(flavor = "multi_thread")]

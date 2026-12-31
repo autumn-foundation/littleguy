@@ -526,6 +526,12 @@ impl Daemon {
                     stores.close_approval(record.id)?;
                     continue;
                 }
+                #[cfg(feature = "reversibility")]
+                if let Some(previous) = &record.execution
+                    && !of_run
+                {
+                    self.carry_answers(stores, previous, &run)?;
+                }
                 if let Some(Requester::Chat(service, channel)) =
                     Requester::decode(record.requester.as_deref())
                     && !self.may_answer(service, &channel)

@@ -2432,6 +2432,9 @@ impl Daemon {
     /// too (ADR `the-owner-stops-any-op`). A stop of the message that waits
     /// behind this drive keeps its mark for the op of that message.
     ///
+    /// A due tick runs in any drive of the assistant, so each one goes
+    /// through here or through [`Self::drive_op`].
+    ///
     /// # Errors
     ///
     /// Returns an error when the runtime fails.
@@ -3613,7 +3616,7 @@ impl Daemon {
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
-        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+        self.drive_unasked(&id).await?;
         // With no run, there is no transcript to clear.
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
             // The research of the old conversation outlives the clear.
@@ -3624,7 +3627,7 @@ impl Daemon {
             let key = format!("new-conversation:{}", state.segments);
             let op = AgentOp::Control(Control::ClearTranscript);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
-            busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            self.drive_unasked(&id).await?;
         }
         self.kit.untrusted.reset(&[]);
         self.kit.untrusted.colleague().reset(&[]);

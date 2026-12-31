@@ -197,6 +197,24 @@ async fn the_owner_stops_a_heartbeat() {
     );
 }
 
+/// A due heartbeat runs before a clear of the conversation too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_before_a_new_conversation_stops_and_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Busy::new(Then::Reads, true);
+    let backend = Arc::new(CountingBackend::default());
+    let config = sandbox_config(None, 3600);
+    let (mut daemon, clock) = Box::pin(noon(dir.path(), config, &backend, &model)).await;
+    // This tick books the heartbeat, and it runs no op.
+    daemon.tick().await.unwrap();
+    model.starts(&daemon);
+    clock.set("2026-11-14T13:00:01Z");
+    let answer = daemon.handle_request(UID, Request::NewConversation).await;
+    assert_eq!(answer, Response::Cleared);
+    assert_eq!(model.calls(), 3, "the heartbeat ran and stopped");
+    assert_eq!(daemon.live().running(), None, "nothing runs any more");
+}
+
 /// The stop reaches one op. The next message runs its tools again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_op_after_a_stop_runs_its_tools() {

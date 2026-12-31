@@ -2,7 +2,7 @@
 //! which kept skills the conversations of the owner read, and which ones
 //! only sit on the shelf.
 //!
-//! The gate log records each skill that a message op loaded, with or
+//! The gate log records each skill that a message op or a tick loaded, with or
 //! without a gate. The skills folder holds each kept skill. Nothing set
 //! the two side by side. This kernel does. Each skill gets a standing:
 //!

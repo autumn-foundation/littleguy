@@ -785,6 +785,12 @@ impl ToolPolicy for ReadOnlyRuns {
                     reason: String::from(TURN_STOPPED),
                 };
             }
+            // The engine says so here, before the turn of a side thread
+            // counts as unattended too.
+            #[cfg(feature = "gate")]
+            if info.unattended {
+                self.watched.note_tick(info.run_id.as_str());
+            }
             let as_tick;
             let info = if self.turn.unattended() && !info.unattended {
                 as_tick = RunInfo {

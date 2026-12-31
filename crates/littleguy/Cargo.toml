@@ -285,7 +285,8 @@ skill-catalog = ["skills"]
 # TypeSafe, or a word gate with no network) picks the skills and catalog
 # tools that fit the message, and one line at its head names them.
 # `gate_log` records which pieces the line named and which ones the run
-# loaded (ADR `a-gate-picks-the-context`).
+# loaded (ADR `a-gate-picks-the-context`). A tick gets the names beside each
+# piece of work that it reads from its plans (ADR `a-tick-asks-the-gate-too`).
 gate = ["skills", "littleguy-models/jev"]
 # One op as an ATIF trajectory, the `trajectory.json` of Harbor: the
 # system prompt, the message, each model reply with its tool calls and

@@ -143,7 +143,8 @@ pub use config::{
 pub use san_mateo::settings::IntegrationSettings;
 
 pub use ids::{
-    ChannelId, IdError, MessageId, OwnerName, SenderId, SessionCaseId, SubthreadId, call_key,
+    ChannelId, IdError, MessageId, OpRunId, OwnerName, SenderId, SessionCaseId, SubthreadId,
+    call_key,
 };
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};

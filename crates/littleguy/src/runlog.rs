@@ -182,8 +182,9 @@ fn run_log_description(views: &[&str]) -> String {
     if views.contains(&"loads") {
         text.push_str(
             "\n- loads (hours, limit): for each skill and catalog tool, how often the context \
-             gate named it at the head of a message, how often you loaded it, and both, in the \
-             last hours (default 168). Rows are grouped by routing fingerprint, newest first: \
+             gate named it at the head of a message or beside the work of a heartbeat, how often \
+             you loaded it, and both, in the last hours (default 168). Rows are grouped by \
+             routing fingerprint, newest first, and `tick/` starts the ones of heartbeats: \
              a new gate model, threshold or set of skills starts a new group. Use it when the \
              owner asks whether a skill gets used.",
         );

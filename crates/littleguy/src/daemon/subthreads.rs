@@ -34,7 +34,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::conversation::{Conversation, spine_of};
 use super::reads::View;
-use super::{Daemon, Extras, Handle, Job, Sent, busy, live};
+use super::{Daemon, Extras, Handle, Job, Sent, live};
 use crate::protocol::{
     ApprovalEntry, AskingSubthread, Request, Response, SubthreadEntry, SubthreadOpener,
     SubthreadPhase,
@@ -626,13 +626,17 @@ fn why_not(thread: &Subthread) -> Response {
     })
 }
 
-/// The text of a message in `request`, for the name of an untitled thread.
+/// The id and text of a message in `request`, for the name of an untitled thread.
 /// `None` when the request sends none.
-fn message_in(request: &Request) -> Option<&str> {
+fn message_in(request: &Request) -> Option<(&str, &str)> {
     match request {
-        Request::Chat { text, .. }
-        | Request::ChatStream { text, .. }
-        | Request::EditorChat { text, .. } => Some(text),
+        Request::Chat { message_id, text }
+        | Request::ChatStream {
+            message_id, text, ..
+        }
+        | Request::EditorChat {
+            message_id, text, ..
+        } => Some((message_id, text)),
         _ => None,
     }
 }
@@ -648,6 +652,8 @@ const fn takes(request: &Request) -> bool {
             | Request::EditorDecide { .. }
             | Request::EditorAnswer { .. }
             | Request::EditorStop { .. }
+            | Request::Running
+            | Request::StopRun { .. }
             | Request::Approve { .. }
             | Request::Deny { .. }
             | Request::Undo { .. }
@@ -1280,18 +1286,23 @@ impl Threads {
             }
         };
         let answer = if runs(&request) {
-            // The owner writes, so the owner watches the turn, and it owes
-            // the main chat nothing. A decision goes on with the old turn.
-            if message_in(&request).is_some() && daemon.waiting.is_none() {
-                if let Err(error) = stores.begin_turn(id, true, false) {
-                    let _ = reply.send(refused(error.to_string()));
-                    return;
-                }
-                daemon.kit.presence.turn.watch(true);
-            }
             match stores.move_subthread(id, Event::Start, now_ms()) {
                 Ok(Moved::Done(_)) => {
-                    if let Some(name) = message_in(&request).and_then(name_from)
+                    // The owner writes, so the owner watches the turn, and it owes
+                    // the main chat nothing. A decision goes on with the old turn.
+                    if let Some((key, _)) = message_in(&request)
+                        && daemon.waiting.is_none()
+                    {
+                        if let Err(error) =
+                            daemon.begin_thread_turn(stores, id, key, true, false).await
+                        {
+                            self.settle(daemon, stores, id).await;
+                            let _ = reply.send(refused(error.to_string()));
+                            return;
+                        }
+                        daemon.kit.presence.turn.watch(true);
+                    }
+                    if let Some(name) = message_in(&request).and_then(|(_, text)| name_from(text))
                         && let Err(error) = stores.name_subthread(id, &name, true)
                     {
                         tracing::warn!(%id, %error, "a side thread got no name");
@@ -1361,12 +1372,11 @@ impl Threads {
         ) {
             return Ok(false);
         }
-        // The main chat asks only its own threads. In a thread of the owner,
-        // the message is a wake of that thread, and the owner reads it there.
+        // In a thread of the owner, the message is a wake of that thread or
+        // one that the main chat passes on. The owner reads the answer there.
         let owes = stores
             .subthread(id)?
             .is_some_and(|thread| thread.opener == Opener::Assistant);
-        stores.begin_turn(id, ask.attended, owes)?;
         daemon.kit.presence.turn.watch(ask.attended);
         if let Some(name) = name_from(&ask.text) {
             stores.name_subthread(id, &name, true)?;
@@ -1377,6 +1387,10 @@ impl Threads {
         if turn.marks.outside {
             daemon.label_outside(ask.id).await?;
         }
+        // The peer op that sets the label can itself count as a failure.
+        daemon
+            .begin_thread_turn(stores, id, &ask.key, ask.attended, owes)
+            .await?;
         let request = Request::Chat {
             message_id: ask.key,
             text: ask.text,
@@ -1488,6 +1502,21 @@ impl Threads {
         Ok(stores.subthread_of_approval(id)?)
     }
 
+    /// What the daemon of the thread `id` does now. `None` while no daemon
+    /// of it runs.
+    fn live_of(&self, id: SubthreadId) -> Option<Arc<live::Live>> {
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get(&id).cloned()?
+        };
+        // The slot is locked only while a daemon opens or closes, and no
+        // tool runs then. So a list never waits for a thread.
+        let running = slot.try_lock().ok()?;
+        running
+            .as_ref()
+            .map(|running| Arc::clone(&running.parts.live))
+    }
+
     /// The tool call that `thread` runs now. `None` while it does not work,
     /// while the model thinks, and while its daemon opens or closes.
     #[cfg(feature = "thread-steps")]
@@ -1495,13 +1524,7 @@ impl Threads {
         if thread.phase != Phase::Working {
             return None;
         }
-        let slot = {
-            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            slots.get(&thread.id).cloned()?
-        };
-        // The slot is locked only while a daemon opens or closes, and no
-        // tool runs then. So a list never waits for a thread.
-        let step = slot.try_lock().ok()?.as_ref()?.parts.live.step_now()?;
+        let step = self.live_of(thread.id)?.step_now()?;
         Some(crate::protocol::SubthreadStep {
             number: step.number,
             about: step.about,
@@ -1640,19 +1663,17 @@ impl Threads {
         Ok((seed, thread, stores))
     }
 
-    /// The turns of the thread `id`, for the main chat.
+    /// The committed conversation of the thread `id`, for the main chat.
     ///
     /// # Errors
     ///
     /// Returns an error when the thread cannot be read.
-    async fn turns(&self, id: SubthreadId) -> Result<Vec<crate::protocol::Turn>> {
+    async fn conversation(&self, id: SubthreadId) -> Result<Option<Arc<Conversation>>> {
         let (seed, thread, stores) = self.known(id)?;
         let db = self.level(&seed, &thread).await?;
-        let state = seed
-            .view_of(&thread, db, &stores)
+        seed.view_of(&thread, db, &stores)
             .state()
-            .context("the thread cannot be read now. Try again later")??;
-        Ok(super::turns_at(state.as_deref().map(Conversation::state)))
+            .context("the thread cannot be read now. Try again later")?
     }
 
     /// The answer of the thread `id` to `request`: a read from its file,
@@ -1681,6 +1702,20 @@ impl Threads {
         let Some((thread, stores)) = found else {
             return Ok(Some(unknown(id)));
         };
+        // A thread with no daemon runs nothing, so neither one opens it.
+        match request {
+            Request::Running => {
+                return Ok(Some(Response::Running {
+                    op: self.live_of(id).and_then(|live| live.running()),
+                }));
+            }
+            Request::StopRun { run } => {
+                return Ok(Some(Response::Stopped {
+                    stopped: self.live_of(id).is_some_and(|live| live.stop_run(run)),
+                }));
+            }
+            _ => {}
+        }
         #[cfg(feature = "thread-spend")]
         if let Request::Spend { since_ms } = request {
             return self.spend_of(&seed, &thread, *since_ms).await.map(Some);
@@ -1825,6 +1860,34 @@ impl super::Reads {
 }
 
 impl Daemon {
+    /// Both the last answer and the last error survive later ops. Remember
+    /// the failure count so a report can tell which belongs to this turn.
+    async fn begin_thread_turn(
+        &mut self,
+        stores: &SqliteStores,
+        id: SubthreadId,
+        key: &str,
+        attended: bool,
+        owes: bool,
+    ) -> Result<()> {
+        let agent = self.assistant().clone();
+        // A retry (including an ask recovered before end_ask) runs no new
+        // op. Leave the original turn intact, including its report obligation.
+        if littleguy_stores::runtime_state::has_signal_key(
+            self.owner_reads.as_ref(),
+            AGENT_WORKFLOW_NAME,
+            agent.as_str(),
+            key,
+        )? {
+            return Ok(());
+        }
+        let before = self
+            .op_state(&agent)
+            .await?
+            .map_or(0, |state| state.failures);
+        Ok(stores.begin_turn(id, attended, owes, before)?)
+    }
+
     /// Hosts the side threads of this daemon, and goes on with each turn
     /// that a stop cut.
     pub(super) fn start_threads(&self) -> Arc<Threads> {
@@ -1915,7 +1978,7 @@ impl Daemon {
         let id = self.assistant().clone();
         loop {
             self.know_marks().await?;
-            let run = busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            let run = self.drive_unasked(&id).await?;
             if self.settle(run.as_ref(), None).await?.is_some() {
                 return Ok(());
             }

@@ -2015,6 +2015,8 @@ impl Daemon {
             gate_line: None,
             #[cfg(feature = "gate")]
             gate_waiting: None,
+            #[cfg(feature = "gate")]
+            work_gate: Arc::default(),
             untrusted: Arc::default(),
             #[cfg(all(feature = "subthreads", feature = "projects"))]
             holds: seat
@@ -2193,6 +2195,7 @@ impl Daemon {
             runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
+            live: Arc::clone(&self.live),
             pairs: self.pairs(),
             #[cfg(feature = "refine")]
             refine: self.refine.clone(),
@@ -2422,12 +2425,57 @@ impl Daemon {
     ///
     /// Returns an error when the runtime fails.
     pub(crate) async fn drive_op(&mut self, id: &AgentId) -> Result<Option<RunState>> {
-        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await?;
+        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await;
         #[cfg(feature = "acp")]
-        if self.live.take_stop() && self.interrupt(id)? {
-            return Ok(busy::drive(&mut self.rt, &self.kit.runtime, id).await?);
-        }
-        Ok(run)
+        let stopped = self.live.take_stop();
+        #[cfg(not(feature = "acp"))]
+        let stopped = false;
+        self.driven(id, run.map_err(Into::into), stopped).await
+    }
+
+    /// Drives the assistant run `id` with no message of its own: a
+    /// heartbeat, a wake, or an op that goes on. The owner can stop that op
+    /// too (ADR `the-owner-stops-any-op`). A stop of the message that waits
+    /// behind this drive keeps its mark for the op of that message.
+    ///
+    /// A due tick runs in any drive of the assistant, so each one goes
+    /// through here or through [`Self::drive_op`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    async fn drive_unasked(&mut self, id: &AgentId) -> Result<Option<RunState>> {
+        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await;
+        self.driven(id, run.map_err(Into::into), false).await
+    }
+
+    /// Ends a drive of the assistant run `id`, which gave `run`. When
+    /// the owner stopped its op, by its message (`stopped`) or by its run,
+    /// the run gets an interrupt and drives once more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    async fn driven(
+        &mut self,
+        id: &AgentId,
+        run: Result<Option<RunState>>,
+        stopped: bool,
+    ) -> Result<Option<RunState>> {
+        let halted = self.live.take_halt();
+        let run = match run {
+            Ok(_) if stopped || halted => match self.interrupt(id) {
+                Ok(true) => busy::drive(&mut self.rt, &self.kit.runtime, id)
+                    .await
+                    .map_err(Into::into),
+                Ok(false) => run,
+                Err(error) => Err(error),
+            },
+            run => run,
+        };
+        // No op runs from here on, also after a drive that failed.
+        self.live.rests();
+        run
     }
 
     /// Sends an interrupt to the assistant run `id`. A wait for a decision
@@ -2437,7 +2485,6 @@ impl Daemon {
     /// # Errors
     ///
     /// Returns an error when the runtime fails.
-    #[cfg(any(feature = "acp", feature = "subthreads"))]
     fn interrupt(&mut self, id: &AgentId) -> Result<bool> {
         let Some(exec) = sqlite::current_run(&self.rt, id)? else {
             return Ok(false);
@@ -2633,6 +2680,8 @@ impl Daemon {
             | Request::CoachTidy { .. }
             | Request::CoachRepeats { .. }
             | Request::Plans
+            | Request::Running
+            | Request::StopRun { .. }
             | Request::TabCounts
             | Request::Conversations
             | Request::Conversation { .. }
@@ -3069,7 +3118,7 @@ impl Daemon {
         self.sync_skills().await;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
-        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+        self.drive_unasked(&id).await?;
         let before = self.op_state(&id).await?;
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
@@ -3573,7 +3622,7 @@ impl Daemon {
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
-        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+        self.drive_unasked(&id).await?;
         // With no run, there is no transcript to clear.
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
             // The research of the old conversation outlives the clear.
@@ -3584,7 +3633,7 @@ impl Daemon {
             let key = format!("new-conversation:{}", state.segments);
             let op = AgentOp::Control(Control::ClearTranscript);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
-            busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            self.drive_unasked(&id).await?;
         }
         self.kit.untrusted.reset(&[]);
         self.kit.untrusted.colleague().reset(&[]);
@@ -3764,6 +3813,11 @@ impl Daemon {
             keep_news(&self.kit, &state.transcript);
         }
         let ticks = state.as_ref().map_or(0, |state| state.ticks);
+        // A tick ran, so its loads count (ADR `a-tick-asks-the-gate-too`).
+        #[cfg(feature = "gate")]
+        if let Some(state) = &state {
+            context_gate::record_tick_loads(&self.kit, state, now);
+        }
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.
         #[cfg(any(feature = "followups", feature = "self-debug"))]
@@ -4710,6 +4764,7 @@ impl Daemon {
         // A failed step stops the tick before its release. The kept answers
         // still go, so a broken run does not hold them.
         if ticked.is_err() {
+            self.live.rests();
             self.send_kept_answers().await;
         }
         ticked
@@ -4731,12 +4786,16 @@ impl Daemon {
         // anyway, so the tick polls only when the poll has more to do.
         // An idle tick knows the run of the assistant from its check. A
         // second lookup lists the runs again for the same run.
+        let id = self.routing.assistant().clone();
         let first = match self.poll_plan()? {
             Poll::Needed => {
                 self.rt.poll_once().await?;
-                busy::drive(&mut self.rt, &self.kit.runtime, self.routing.assistant()).await?
+                self.drive_unasked(&id).await?
             }
-            Poll::Idle(run) => self.idle_drive(run).await?,
+            Poll::Idle(run) => {
+                let run = self.idle_drive(run).await;
+                self.driven(&id, run, false).await?
+            }
         };
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]
@@ -4747,7 +4806,7 @@ impl Daemon {
         // The arm comes after the drive, so a due brief tick runs first. A
         // second drive books the armed tick at once.
         let run = if self.arm_wake().await?.is_some() {
-            busy::drive(&mut self.rt, &self.kit.runtime, self.routing.assistant()).await?
+            self.drive_unasked(&id).await?
         } else {
             first
         };
@@ -14777,6 +14836,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(all(feature = "heartbeat", feature = "clock", feature = "sandbox"))]
+    mod stops;
     #[cfg(feature = "slack")]
     mod stranger_replies;
     #[cfg(feature = "subthreads")]

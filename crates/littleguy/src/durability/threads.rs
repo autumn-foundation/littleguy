@@ -105,6 +105,7 @@ impl Files for ThreadFiles {
             super::Shipped {
                 replica: super::THREAD,
                 copied: None,
+                hold: super::ship_hold::ShipHold::default(),
             },
         )?;
         Ok(Box::new(Shipping(Some(shipper))))

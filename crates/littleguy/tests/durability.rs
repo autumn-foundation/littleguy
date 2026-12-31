@@ -394,6 +394,38 @@ fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
     Ok(())
 }
 
+/// A restart reads the notes of the tenant, not a `memory.db` that is not
+/// there. So `recall` keeps each note current.
+#[cfg(unix)]
+#[cfg(all(feature = "aletheia", feature = "notes"))]
+#[test]
+fn a_restart_keeps_the_notes_of_the_tenant_current() -> TestResult {
+    let host = host()?;
+    let config =
+        std::fs::read_to_string(&host.config)?.replace("[memory]\nbackend = \"sqlite\"\n", "");
+    std::fs::write(&host.config, &config)?;
+    stop(serve(&host)?)?;
+    littleguy_stores::SqliteStores::open_shared(host.path("fleet/mark.db"))?.write_note(
+        "garden",
+        "water the figs",
+        1,
+    )?;
+    for start in 1..=2 {
+        let running = serve(&host)?;
+        let recall = Command::new(LG)
+            .arg("--socket")
+            .arg(&host.socket)
+            .args(["recall", "water the figs", "--what", "notes"])
+            .output()?;
+        stop(running)?;
+        let found = String::from_utf8(recall.stdout)?;
+        assert!(found.contains("water the figs"), "start {start}: {found:?}");
+        assert!(!found.contains("(not current)"), "start {start}: {found}");
+        assert!(!exists(&host.path("memory.db")), "start {start}");
+    }
+    Ok(())
+}
+
 /// The workspace snapshots ship beside the runtime, and a new home brings
 /// them back (ADR `the-workspace-ships-to-the-replica`).
 #[test]

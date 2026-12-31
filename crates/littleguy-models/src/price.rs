@@ -81,7 +81,7 @@ pub fn bare(model: &str) -> &str {
 /// The rates of `model`, or `None` when the table does not know it.
 ///
 /// The table matches the bare name, so a model id with settings, such as
-/// `claude-opus-5-5+effort=high`, gets the rates of its model.
+/// `claude-opus-5-5+effort:high`, gets the rates of its model.
 #[must_use]
 pub fn rates(model: &str) -> Option<Rates> {
     let rates = match bare(model) {
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn an_id_with_settings_or_a_date_gets_the_rates_of_its_model() {
         let opus = rates("claude-opus-5-5");
-        assert_eq!(rates("claude-opus-5-5+effort=high+fallbacks=default"), opus);
+        assert_eq!(rates("claude-opus-5-5+effort:high+fallbacks:default"), opus);
         assert_eq!(rates("claude-opus-5-5-20261101"), opus);
         assert_eq!(bare("claude-opus-5"), "claude-opus-5");
         assert_eq!(bare("claude-opus-5-5"), "claude-opus-5-5");

@@ -48,6 +48,8 @@ mod files;
 #[cfg(feature = "thread-notices")]
 mod notices;
 mod report;
+#[cfg(feature = "self-debug")]
+mod spend;
 pub(super) mod tools;
 #[cfg(any(feature = "jobs", feature = "projects"))]
 mod wakes;
@@ -655,7 +657,7 @@ const fn takes(request: &Request) -> bool {
             | Request::Approvals
             | Request::Workspace
             | Request::WorkspaceFile { .. }
-    )
+    ) || cfg!(feature = "thread-spend") && matches!(request, Request::Spend { .. })
 }
 
 /// Whether only a daemon that hosts the threads answers `request`.
@@ -1673,6 +1675,10 @@ impl Threads {
         let Some((thread, stores)) = found else {
             return Ok(Some(unknown(id)));
         };
+        #[cfg(feature = "thread-spend")]
+        if let Request::Spend { since_ms } = request {
+            return self.spend_of(&seed, &thread, *since_ms).await.map(Some);
+        }
         if !matches!(
             request,
             Request::History
@@ -1745,97 +1751,6 @@ impl Threads {
         let mut threads = stores.subthreads()?;
         threads.retain(|thread| thread.phase == Phase::Waiting);
         Ok(threads)
-    }
-
-    /// What the main chat and the threads spent since `since_ms`. A row of
-    /// the threads says so after its model. `None` when no thread ran
-    /// since.
-    #[cfg(feature = "self-debug")]
-    async fn spend(&self, main: &View, since_ms: i64) -> Option<Response> {
-        let (rows, missed) = match self.thread_spend(since_ms).await {
-            Ok(spent) => spent,
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "the spend of the side threads was not read");
-                (Vec::new(), true)
-            }
-        };
-        if rows.is_empty() && !missed {
-            return None;
-        }
-        match main.answer(&Request::Spend { since_ms }).await? {
-            Ok(Response::Spend {
-                since_ms,
-                mut models,
-                partial,
-            }) => {
-                models.extend(rows);
-                Some(Response::Spend {
-                    since_ms,
-                    models,
-                    partial: partial || missed,
-                })
-            }
-            Ok(other) => Some(other),
-            Err(error) => Some(refused(format!("{error:#}"))),
-        }
-    }
-
-    /// One row a model of what the threads spent since `since_ms`, and
-    /// whether the file of a thread did not come back to a new host.
-    #[cfg(feature = "self-debug")]
-    async fn thread_spend(
-        &self,
-        since_ms: i64,
-    ) -> Result<(Vec<crate::protocol::ModelSpend>, bool)> {
-        let seed = self.seed()?;
-        let Some(stores) = seed.stores(false)? else {
-            return Ok((Vec::new(), false));
-        };
-        let mut threads = stores.subthreads()?;
-        threads.retain(|thread| thread.active_ms >= since_ms);
-        let (mut files, mut missed) = (Vec::new(), false);
-        for thread in &threads {
-            match self.level(&seed, thread).await {
-                // A thread with no message yet has no file.
-                Ok(file) if file.exists() => files.push(file),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(id = %thread.id, error = %format!("{error:#}"), "the spend of a side thread was not read");
-                    missed = true;
-                }
-            }
-        }
-        let rows = tokio::task::spawn_blocking(move || {
-            let mut rows = Vec::new();
-            for file in files {
-                let log =
-                    littleguy_stores::runlog::RunLog::over(Arc::new(RuntimeReads::new(&file)));
-                rows.extend(log.usage(since_ms)?);
-            }
-            Ok::<_, autumn_harvest_agent::AgentError>(rows)
-        })
-        .await??;
-        let count = |n: i64| u64::try_from(n).unwrap_or(0);
-        let mut models: BTreeMap<String, crate::protocol::ModelSpend> = BTreeMap::new();
-        for row in rows {
-            let model = format!("{} (threads)", row.model);
-            let sum = models
-                .entry(model.clone())
-                .or_insert(crate::protocol::ModelSpend {
-                    model,
-                    calls: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cost_usd_micros: 0,
-                    unpriced_calls: 0,
-                });
-            sum.calls += count(row.calls);
-            sum.input_tokens += count(row.input_tokens);
-            sum.output_tokens += count(row.output_tokens);
-            sum.cost_usd_micros += count(row.cost_usd_micros);
-            sum.unpriced_calls += count(row.unpriced);
-        }
-        Ok((models.into_values().collect(), missed))
     }
 }
 

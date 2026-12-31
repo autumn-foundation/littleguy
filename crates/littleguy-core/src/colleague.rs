@@ -182,6 +182,8 @@ mod tests {
     #[test]
     fn the_bound_is_the_proved_bound() {
         assert_eq!(MAX_COLLEAGUE_ID, 64);
+        assert!(is_colleague_id_bytes(&[b'a'; MAX_COLLEAGUE_ID]));
+        assert!(!is_colleague_id_bytes(&[b'a'; MAX_COLLEAGUE_ID + 1]));
         assert!(ColleagueId::new("a".repeat(MAX_COLLEAGUE_ID)).is_ok());
         assert_eq!(
             ColleagueId::new("a".repeat(MAX_COLLEAGUE_ID + 1)),

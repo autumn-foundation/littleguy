@@ -2241,6 +2241,10 @@ default. The thread keeps its model for as long as it lives. A model that
 cannot run, such as one with no key, opens no thread
 ([ADR](docs/adr/a-new-thread-names-its-model.md)).
 
+`lg spend` shows what each thread cost beside the main chat, and the page of a
+thread shows its cost so far
+([ADR](docs/adr/a-side-thread-shows-its-cost.md)).
+
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).

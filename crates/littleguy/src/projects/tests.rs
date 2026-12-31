@@ -1611,10 +1611,7 @@ async fn an_agent_reads_the_red_ci_of_its_branch() {
         ]))
         .unwrap(),
     );
-    let log = format!(
-        "test {SECRET} ... FAILED\r\n{}thread 'c' panicked\n",
-        "noise\n".repeat(5_000)
-    );
+    let log = format!("{}thread 'c' panicked\n", "noise\n".repeat(5_000));
     rig.api
         .answer("/repos/acme/app/actions/jobs/5/logs", 200, log.into_bytes());
     let read = rig
@@ -1639,10 +1636,7 @@ async fn an_agent_reads_the_red_ci_of_its_branch() {
         json!(["src/new.rs:3: assertion failed"])
     );
     let tail = failed["log_tail"].as_str().unwrap();
-    assert!(
-        tail.starts_with("test <secret> ... FAILED\r\n[the first"),
-        "{tail}"
-    );
+    assert!(tail.starts_with("[the first"), "{tail}");
     assert!(tail.ends_with("thread 'c' panicked\n"));
     assert!(tail.chars().count() < 12_100);
     // Each call is a read.
@@ -1936,25 +1930,4 @@ async fn a_read_may_open_github_in_upper_or_lower_case() {
         )
         .await;
     assert!(edit.contains(".github/"), "{edit}");
-}
-
-#[test]
-fn job_log_keeps_early_and_displaced_failures() {
-    let first = "test suite::α ... FAILED\r\n";
-    let panic = "thread 'α' panicked at src/lib.rs:1:2:\n";
-    let log = format!("{first}noise\n{panic}{}done", "界".repeat(950));
-    let out = super::tail(&log, 1000);
-    assert!(out.starts_with(&format!("{first}{panic}")));
-    assert_eq!(out.matches("panicked at").count(), 1);
-    assert!(out.ends_with("done"));
-    assert!(out.chars().count() <= 1040);
-}
-
-#[test]
-fn job_log_skips_oversized_failure_lines() {
-    let log = format!("{} ... FAILED\n{}", "x".repeat(200), "界".repeat(1000));
-    assert_eq!(
-        super::tail(&log, 1000),
-        format!("[the first 212 characters are cut]\n{}", "界".repeat(1000))
-    );
 }

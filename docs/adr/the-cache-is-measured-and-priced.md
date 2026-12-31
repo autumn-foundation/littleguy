@@ -30,7 +30,7 @@ measured yet. This ADR measures it, and it prices each Claude call.
 - **littleguy keeps its own rate table.** `littleguy_models::price` holds
   the rates of Opus 5.5, Opus 5, Sonnet 5.5 and Fable 5.2, with a
   five-minute and a one-hour write rate each. It matches the bare model
-  name: it cuts a `+effort=...` suffix of a model id and a `-YYYYMMDD`
+  name: it cuts a `+effort:...` suffix of a model id and a `-YYYYMMDD`
   date. A model it does not know has no price, so the ledger counts the
   call as unpriced, as before.
 - **Each call is priced with its exact split.** `claude::cache_writes`
@@ -86,9 +86,10 @@ measured yet. This ADR measures it, and it prices each Claude call.
 ## Consequences
 
 - A Claude reply carries a cost, and `lg spend` shows it. The ledger
-  takes no `=` in a model id, so it records the default model, whose id
-  is `claude-opus-5-5+effort=high+fallbacks=default`, as `unknown`. The
-  cost is right; the name is a separate fix.
+  takes no `=` in a model id, so it recorded the default model, whose id
+  was `claude-opus-5-5+effort=high+fallbacks=default`, as `unknown`. The
+  settings have a `:` now, so the ledger keeps the name (ADR
+  `a-side-thread-shows-its-cost`).
 - The rate table is ours. A price change or a new model needs an edit of
   `price.rs`. A model missing from the table is unpriced, never priced
   wrong.

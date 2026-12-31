@@ -3131,11 +3131,15 @@ async fn start_owner(
 /// file, which is gigabytes on a busy agent. On the disk of a Sprite, that
 /// work can hold up each later step of the start (ADR
 /// `a-start-leaves-the-disk-to-itself`). The daemon runs no job before it
-/// listens, so no turn waits longer for its ship.
+/// listens, so no turn waits longer for its ship. The daemon drops its
+/// `durable` when it ends, so [`close_files`] has the last one.
 #[cfg(feature = "durability")]
-fn ship_after_start(mut started: Started, durable: Arc<Option<HostDurability>>) -> Started {
+fn ship_after_start<F: Send + Sync + 'static>(
+    mut started: Started,
+    durable: Arc<OpenFiles<F>>,
+) -> Started {
     started.daemon = started.daemon.with_after_start(move || {
-        if let Some(host) = durable.as_ref() {
+        if let Some((Some(host), _)) = durable.get() {
             host.durability.ship_runtime()?;
         }
         Ok(())
@@ -3145,7 +3149,7 @@ fn ship_after_start(mut started: Started, durable: Arc<Option<HostDurability>>) 
 
 /// A build with no durability ships nothing.
 #[cfg(not(feature = "durability"))]
-fn ship_after_start(started: Started, durable: Arc<Option<HostDurability>>) -> Started {
+fn ship_after_start<F>(started: Started, durable: Arc<OpenFiles<F>>) -> Started {
     drop(durable);
     started
 }
@@ -3226,10 +3230,11 @@ fn set_slow_sql() -> Result<()> {
     Ok(())
 }
 
+/// The durable files that a start opens, and their fence.
+type OpenFiles<F> = std::sync::OnceLock<(Option<HostDurability>, Option<F>)>;
+
 /// Closes the durable files that the start opened, and returns their fence.
-async fn close_files<F: Clone + Send + Sync>(
-    durable: Arc<std::sync::OnceLock<(Option<HostDurability>, Option<F>)>>,
-) -> Option<F> {
+async fn close_files<F: Clone + Send + Sync>(durable: Arc<OpenFiles<F>>) -> Option<F> {
     match Arc::try_unwrap(durable).map(std::sync::OnceLock::into_inner) {
         Ok(Some((files, fence))) => {
             close_durability(files).await;

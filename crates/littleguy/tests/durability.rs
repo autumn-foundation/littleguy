@@ -464,6 +464,12 @@ fn the_runtime_ships_only_once_lg_listens() -> TestResult {
     let ships = text.find(shipped);
     let listens = text.find("littleguy is listening");
     assert!(listens.is_some() && listens < ships, "{text}");
+    // The daemon gives the files back, so the stop closes them.
+    let text = std::fs::read_to_string(&log)?;
+    assert!(
+        !text.contains("the durable files are still in use"),
+        "{text}"
+    );
     Ok(())
 }
 

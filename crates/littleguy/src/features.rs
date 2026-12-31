@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 84] = [
+pub const ALL: [Feature; 85] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -333,6 +333,10 @@ pub const ALL: [Feature; 84] = [
         on: cfg!(feature = "mutants"),
     },
     Feature {
+        name: "change-review",
+        on: cfg!(feature = "change-review"),
+    },
+    Feature {
         name: "project-sprite",
         on: cfg!(feature = "project-sprite"),
     },
@@ -364,7 +368,7 @@ pub const ALL: [Feature; 84] = [
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
 /// default feature can still turn one on, as `acp` does with `patches`.
-const OPT_IN: [&str; 9] = [
+const OPT_IN: [&str; 10] = [
     "camel",
     "camel-san-mateo",
     "google",
@@ -372,6 +376,7 @@ const OPT_IN: [&str; 9] = [
     "patches",
     "projects",
     "mutants",
+    "change-review",
     "project-sprite",
     "durability",
 ];
@@ -472,6 +477,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
                 .is_some_and(|section| section.mutants.set),
             "[projects.mutants]",
             "mutants",
+        ),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(|section| section.review.set),
+            "[projects.review]",
+            "change-review",
         ),
         (
             config
@@ -939,6 +952,28 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("[projects.mutants]"), "{error}");
             assert!(error.contains("`mutants`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_review_section_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n";
+        // `[projects]` alone needs no review.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!(
+            "{projects}[projects.review]\non = false\n"
+        )));
+        if has("change-review") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("[projects.review]"), "{error}");
+            assert!(error.contains("`change-review`"), "{error}");
         }
     }
 

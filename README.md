@@ -2068,6 +2068,10 @@ repo = "acme/app"
 # unattended = false   # true lets a heartbeat code here, builds included
 # ready_prs = false    # true opens each PR ready for review, not as a draft
 # sprite = false       # zerg writes true when the project has a project Sprite
+
+[projects.review]
+# on = true            # false opens a PR with no review
+# risk = true          # false runs no eg risk
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -2078,6 +2082,15 @@ one that is ready for review with `ready_prs = true`) and `project_drop`.
 A review bot that skips drafts, such as Codex, starts by itself on a PR that
 is ready. No tool merges, marks a draft ready or pushes another branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
+
+`review_change` comes between the push and the PR (ADR
+`fresh-eyes-before-a-pr`, feature `change-review`). Four reviewers that did
+not see the work read the pushed change, for correctness, tests, safety and
+fit with the repository, and `eg risk` ranks it against the past changes.
+`open_pr` refuses a head that no reviewer read, for three rounds at most.
+Then it writes the risk and the findings into the PR body itself. The risk
+needs `eg` ([egregore](https://github.com/autumn-foundation/egregore)) beside
+`lg` or on the PATH. Without it, the PR says "not measured".
 
 The review tools (ADR `an-agent-answers-reviews`): `project_reviews` reads
 the reviews and the comments on the open PR of a topic, thread by thread.

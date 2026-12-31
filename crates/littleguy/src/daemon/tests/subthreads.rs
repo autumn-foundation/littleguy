@@ -1183,6 +1183,7 @@ async fn the_end_of_a_job_wakes_the_thread_that_started_it() {
 fn app_project(sprite: bool) -> littleguy_core::ProjectsConfig {
     littleguy_core::ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("http://127.0.0.1:9/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),

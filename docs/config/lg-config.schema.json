@@ -1860,6 +1860,17 @@
           },
           "type": "array"
         },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The review of a branch before its PR (ADR `fresh-eyes-before-a-pr`)."
+        },
         "tools": {
           "anyOf": [
             {
@@ -2067,6 +2078,27 @@
         "mode": {
           "$ref": "#/$defs/RawMode",
           "description": "`off` (the default), `shadow` or `enforce`. Run `shadow` first: its\ncounts show how many calls `enforce` would stop. A change waits for\nthe next start."
+        }
+      },
+      "type": "object"
+    },
+    "RawReview": {
+      "additionalProperties": false,
+      "description": "The `[projects.review]` section as the file holds it.",
+      "properties": {
+        "on": {
+          "description": "Whether a pushed branch needs a review before `open_pr` opens it.\nFour reviewers that did not see the work read the change, each from\nits own angle. Off: no `review_change`, and `open_pr` works as\nbefore. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "risk": {
+          "description": "Whether the review also runs `eg risk` on the change, and the PR\nstates the result. It needs `eg` beside `lg` or on the PATH, and the\nPR says so when `eg` is missing. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"

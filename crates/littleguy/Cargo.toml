@@ -100,7 +100,7 @@ disk = ["dep:fs4"]
 # each request, and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "project-sprite", "durability"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "change-review", "project-sprite", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -478,6 +478,11 @@ projects = ["patches", "littleguy-stores/verdicts"]
 # Sprite, in the background (ADR `mutants-run-in-shards`). Needs `projects`,
 # `project-sprite` and `jobs`.
 mutants = ["projects", "project-sprite", "jobs", "littleguy-stores/mutants"]
+# `review_change` and `[projects.review]`: before a branch opens as a PR,
+# four reviewers with a fresh context read it, each from its own angle, and
+# `eg risk` ranks it. The PR states the risk and the open findings (ADR
+# `fresh-eyes-before-a-pr`). Needs `projects`.
+change-review = ["projects", "littleguy-stores/change-reviews"]
 # `sprite = true` in `[[projects.project]]`: the work tree of the project
 # lives on a project Sprite of its own, which zerg holds. `run_code` with
 # `project`, the file tools and the checkpoint tools go there through zerg.

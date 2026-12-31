@@ -20,7 +20,7 @@ use super::{
 use crate::house_keys::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
-const SECRET: &str = "sk-live-0123456789";
+pub const SECRET: &str = "sk-live-0123456789";
 
 /// A San Mateo remote that records each call. It answers a GET of a path
 /// from its script, and each other call with a draft PR.
@@ -172,6 +172,7 @@ pub fn rig_with(
     let dir = temp.path().join("projects");
     let config = configure(ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1247,6 +1248,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     let long = format!("{short}-tail-abcdef");
     let config = ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1269,6 +1271,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     let overlap = Projects::new(
         ProjectsConfig {
             mutants: littleguy_core::MutantsConfig::default(),
+            review: littleguy_core::ReviewConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
             git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1366,6 +1369,7 @@ async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
 fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     let config = ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1518,6 +1522,7 @@ fn an_edit_batch_writes_all_or_none() {
 fn the_shell_mode_hides_the_typed_file_tools() {
     let config = |tools| ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),

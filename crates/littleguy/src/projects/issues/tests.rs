@@ -77,6 +77,7 @@ pub struct Rig {
 pub fn rig() -> Rig {
     let config = ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.test/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),

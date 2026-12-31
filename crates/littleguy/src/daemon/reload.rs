@@ -935,6 +935,20 @@ impl Kit {
                 projects
             }
         });
+        // The reviews keep their rounds in the store too (ADR
+        // `fresh-eyes-before-a-pr`).
+        #[cfg(feature = "change-review")]
+        let projects = projects.map(|projects| match self.stores() {
+            Ok(stores) => projects.with_reviews(crate::projects::change_review::Reviews {
+                stores,
+                model: Arc::clone(&self.model),
+                find_eg: crate::projects::change_review::risk::find_eg,
+            }),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "review_change is off");
+                projects
+            }
+        });
         #[cfg(feature = "mutants")]
         return self.with_mutant_gate(config, projects);
         #[cfg(not(feature = "mutants"))]

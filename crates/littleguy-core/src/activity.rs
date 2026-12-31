@@ -73,6 +73,7 @@ fn words(tool: &str) -> Option<(&'static str, Subject)> {
         "project_reviews" => ("Reading the reviews of", Key("topic")),
         "answer_reviews" => ("Answering the reviews of", Key("topic")),
         "propose_branch" => ("Pushing the branch", Key("topic")),
+        "review_change" => ("Reviewing the change", Key("topic")),
         "open_pr" => ("Opening a pull request:", Key("title")),
         "propose_patch" => ("Proposing a patch:", Key("title")),
         "read_issues" => ("Reading issues of", Key("project")),

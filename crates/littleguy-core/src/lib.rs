@@ -19,6 +19,7 @@ pub mod byte_cut;
 pub mod call_answer;
 pub mod call_purpose;
 pub mod catalog;
+pub mod change_review;
 pub mod changes;
 pub mod clock;
 pub mod coach;
@@ -127,11 +128,11 @@ pub use config::{
     ModelProvider, ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig,
     PlanConfig, PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig,
     RefineDimension, RemoteSanMateo, RemoteToken, Replica, ResearchConfig, ReversibilityConfig,
-    ReversibilityMode, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
-    SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig,
-    SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig,
-    UserConfig, chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
-    san_mateo_integration, slack_sender, toml_as_json,
+    ReversibilityMode, ReviewConfig, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig,
+    SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits,
+    ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig,
+    UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal, is_rust_channel,
+    rust_channel, san_mateo_integration, slack_sender, toml_as_json,
 };
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;

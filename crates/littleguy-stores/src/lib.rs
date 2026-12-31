@@ -63,6 +63,8 @@ pub mod backup_facts;
 pub mod batches;
 #[cfg(feature = "camel")]
 pub mod camel_replies;
+#[cfg(feature = "change-reviews")]
+pub mod change_reviews;
 pub mod conflict;
 #[cfg(feature = "history")]
 pub mod conversations;
@@ -145,7 +147,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 54;
+pub const SCHEMA_VERSION: i64 = 55;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -612,6 +614,20 @@ CREATE TABLE IF NOT EXISTS kept_jobs (
     seat       INTEGER NOT NULL,
     started_ms INTEGER NOT NULL
 );
+-- Version 55 (ADR `fresh-eyes-before-a-pr`): the reviews of the pushed
+-- branches, with what `eg risk` measured.
+CREATE TABLE IF NOT EXISTS change_reviews (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    branch  TEXT NOT NULL,
+    head    TEXT NOT NULL,
+    fork    TEXT NOT NULL,
+    round   INTEGER NOT NULL,
+    risk    TEXT NOT NULL,
+    angles  TEXT NOT NULL,
+    at_ms   INTEGER NOT NULL,
+    pr_url  TEXT
+);
 -- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
 CREATE TABLE IF NOT EXISTS verdicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -835,6 +851,7 @@ CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
 CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
 CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
+CREATE INDEX IF NOT EXISTS change_reviews_branch ON change_reviews (project, branch, id);
 CREATE INDEX IF NOT EXISTS verdicts_run ON verdicts (run_id, project);
 CREATE INDEX IF NOT EXISTS verdicts_project ON verdicts (project, id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
@@ -940,6 +957,7 @@ const TABLES: &[&str] = &[
     "fact_checks",
     "fact_ends",
     "verdicts",
+    "change_reviews",
 ];
 
 /// Where the stores get a connection.

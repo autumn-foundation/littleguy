@@ -45,6 +45,9 @@ patches = []
 # The runs of the mutant gate of a branch that changes tests
 # (`mutant_runs`, ADR `a-test-proves-its-kills`).
 mutants = []
+# The reviews of the pushed branches of an agent (`change_reviews`, ADR
+# `fresh-eyes-before-a-pr`).
+change-reviews = []
 # The no-change verdicts of the agent in a project (`verdicts`, ADR
 # `no-change-is-a-pass`).
 verdicts = []

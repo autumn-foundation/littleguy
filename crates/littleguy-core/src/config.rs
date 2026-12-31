@@ -352,7 +352,7 @@ pub use jobs::{
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
     MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools, ProjectsConfig,
-    is_project_name,
+    ReviewConfig, is_project_name,
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{
@@ -7064,6 +7064,30 @@ mod tests {
             one("sprite = true\n")
         ));
         assert!(mixed.contains("`web`"), "{mixed}");
+    }
+
+    #[test]
+    fn the_review_is_on_by_default_and_each_part_turns_off() {
+        let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
+                      bearer_env = \"ZERG_MCP_TOKEN\" }\n\
+                      [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n";
+        let review = |rest: &str| {
+            Config::parse(&format!("owner = \"m\"\n{remote}[projects]\n{rest}"))
+                .map(|config| config.projects.unwrap().review)
+        };
+        let of = |set, on, risk| ReviewConfig { set, on, risk };
+        assert_eq!(review("").unwrap(), of(false, true, true));
+        let section = "[projects.review]\n";
+        assert_eq!(review(section).unwrap(), of(true, true, true));
+        assert_eq!(
+            review(&format!("{section}on = false\n")).unwrap(),
+            of(true, false, true)
+        );
+        assert_eq!(
+            review(&format!("{section}risk = false\n")).unwrap(),
+            of(true, true, false)
+        );
+        assert!(review(&format!("{section}rounds = 9\n")).is_err());
     }
 
     #[test]

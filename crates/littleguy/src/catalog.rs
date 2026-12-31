@@ -40,7 +40,7 @@ use std::sync::{Arc, OnceLock};
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ContentPart,
-    ErrorKind, TokenUsage, Tool, ToolContext, ToolDefinition, ToolEffect,
+    TokenUsage, Tool, ToolContext, ToolDefinition, ToolEffect,
 };
 use littleguy_core::catalog::{
     self as kernel, CORE_TOOLS, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, IN_TOOL_LIST, Wrapping,
@@ -283,9 +283,9 @@ fn noted_names<'a>(input: &'a Value, call_id: &str) -> BTreeSet<&'a str> {
         .collect()
 }
 
-/// A tool error with `message`.
+/// The error of a meta tool with `message`. A meta tool changes nothing.
 fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 /// The three meta tools on `catalog`.

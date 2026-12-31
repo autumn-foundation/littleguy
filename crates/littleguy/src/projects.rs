@@ -261,11 +261,17 @@ impl Projects {
 
     /// `text`, the description of a tool where work on a project starts,
     /// with what `lg` says about the rules of a repository.
+    #[cfg(feature = "house-rules")]
     fn told_rules(&self, text: String) -> String {
-        #[cfg(feature = "house-rules")]
-        if self.house_rules.is_some() {
-            return format!("{text} {}", house_rules::TOLD);
+        match self.house_rules {
+            Some(_) => format!("{text} {}", house_rules::TOLD),
+            None => text,
         }
+    }
+
+    /// `text` as it is: this build has no rules of a repository.
+    #[cfg(not(feature = "house-rules"))]
+    const fn told_rules(&self, text: String) -> String {
         let _ = self;
         text
     }

@@ -3032,11 +3032,9 @@ async fn start_owner(
         if let (Some(text), Some(file)) = (&text, &file) {
             paths::write_env_config(file, text)?;
         }
-        // The runtime is open now, so it can ship beside its tenant (ADR 0053).
-        #[cfg(feature = "durability")]
-        if let Some(host) = durable {
-            host.durability.ship_runtime()?;
-        }
+        // The config folder publishes the first view of the daemon, which
+        // reads the next wake from the runtime file.
+        steps.enter("the read of the next wake");
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).
         // They read a copy of the config that runs: each reload writes it
@@ -3123,6 +3121,32 @@ async fn start_owner(
         jobs,
     };
     Ok((started, pages, parts))
+}
+
+/// Ships the runtime of `durable` beside its tenant (ADR 0053) once the
+/// daemon listens.
+///
+/// The first ship folds the WAL into the runtime file and copies the whole
+/// file, which is gigabytes on a busy agent. On the disk of a Sprite, that
+/// work can hold up each later step of the start (ADR
+/// `a-start-leaves-the-disk-to-itself`). The daemon runs no job before it
+/// listens, so no turn waits longer for its ship.
+#[cfg(feature = "durability")]
+fn ship_after_start(mut started: Started, durable: Arc<Option<HostDurability>>) -> Started {
+    started.daemon = started.daemon.with_after_start(move || {
+        if let Some(host) = durable.as_ref() {
+            host.durability.ship_runtime()?;
+        }
+        Ok(())
+    });
+    started
+}
+
+/// A build with no durability ships nothing.
+#[cfg(not(feature = "durability"))]
+fn ship_after_start(started: Started, durable: Arc<Option<HostDurability>>) -> Started {
+    drop(durable);
+    started
 }
 
 /// Runs the daemon until `stop`, then waits for it to end.
@@ -3300,7 +3324,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
                 #[cfg(feature = "chat-relay")]
                 relay: host.relay,
             });
-            drop(task_durable);
+            let started = ship_after_start(started, task_durable);
             run_owner(started, stop).await
         })
     })

@@ -430,3 +430,31 @@ async fn a_new_drive_reads_the_wake_since_it() {
         "a drive drops the kept wake"
     );
 }
+
+/// Heavy disk work waits until the daemon listens. A failure of it ends the
+/// daemon, so no `lg` runs on without its ship (ADR
+/// `a-start-leaves-the-disk-to-itself`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_after_start_ends_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let daemon = chatted(dir.path(), &clock)
+        .await
+        .with_after_start(|| anyhow::bail!("no ship"));
+    let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+    let (_handle, jobs) = jobs(UID);
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run(
+            daemon,
+            listener,
+            Links::default(),
+            None,
+            jobs,
+            std::future::pending(),
+        ),
+    )
+    .await
+    .expect("the daemon ends by itself");
+    assert_eq!(ended.unwrap_err().to_string(), "no ship");
+}

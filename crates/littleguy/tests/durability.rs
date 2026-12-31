@@ -426,6 +426,38 @@ fn a_restart_keeps_the_notes_of_the_tenant_current() -> TestResult {
     Ok(())
 }
 
+/// The first ship copies the whole runtime file, which holds the disk. So it
+/// begins only once lg listens (ADR `a-start-leaves-the-disk-to-itself`).
+#[test]
+fn the_runtime_ships_only_once_lg_listens() -> TestResult {
+    let host = host()?;
+    let log = host.path("lg.log");
+    let child = serve_command(&host)
+        .env("LG_LOG", "info")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&log)?)
+        .stderr(std::fs::File::options().append(true).open(&log)?)
+        .spawn()?;
+    let running = Running(child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let shipped = "the runtime starts to ship";
+    let text = loop {
+        let text = std::fs::read_to_string(&log)?;
+        if text.contains(shipped) {
+            break text;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the runtime did not ship: {text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    stop(running)?;
+    let ships = text.find(shipped);
+    let listens = text.find("littleguy is listening");
+    assert!(listens.is_some() && listens < ships, "{text}");
+    Ok(())
+}
+
 /// The workspace snapshots ship beside the runtime, and a new home brings
 /// them back (ADR `the-workspace-ships-to-the-replica`).
 #[test]

@@ -514,8 +514,9 @@ impl Durability {
     }
 
     /// Starts to ship the runtime of the owner. Call it once the daemon
-    /// opened its runtime with `SqliteRuntime::open_replicated`. The
-    /// receiver turns true once the first copy of the file shipped.
+    /// opened its runtime with `SqliteRuntime::open_replicated`, and
+    /// listens. The receiver turns true once the first copy of the file
+    /// shipped.
     ///
     /// # Errors
     ///
@@ -550,6 +551,7 @@ impl Durability {
             },
         )?;
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
+        tracing::info!(owner = %tenant.owner, "the runtime starts to ship");
         Ok(copied)
     }
 

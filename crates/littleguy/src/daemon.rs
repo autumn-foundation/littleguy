@@ -2005,6 +2005,8 @@ impl Daemon {
             gate_line: None,
             #[cfg(feature = "gate")]
             gate_waiting: None,
+            #[cfg(feature = "gate")]
+            work_gate: Arc::default(),
             untrusted: Arc::default(),
             #[cfg(all(feature = "subthreads", feature = "projects"))]
             holds: seat
@@ -3733,6 +3735,11 @@ impl Daemon {
             keep_news(&self.kit, &state.transcript);
         }
         let ticks = state.as_ref().map_or(0, |state| state.ticks);
+        // A tick ran, so its loads count (ADR `a-tick-asks-the-gate-too`).
+        #[cfg(feature = "gate")]
+        if let Some(state) = &state {
+            context_gate::record_tick_loads(&self.kit, state, now);
+        }
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.
         #[cfg(any(feature = "followups", feature = "self-debug"))]

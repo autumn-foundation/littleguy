@@ -219,6 +219,9 @@ pub(super) struct Kit {
     /// measure of the load rate.
     #[cfg(feature = "gate")]
     pub(super) gate_print: Option<String>,
+    /// The gate of the work of a tick (ADR `a-tick-asks-the-gate-too`).
+    #[cfg(feature = "gate")]
+    pub(super) work_gate: Arc<crate::gate::work::WorkGate>,
     /// The gate line of the message that the daemon sends next. The send
     /// takes it.
     #[cfg(feature = "gate")]
@@ -672,14 +675,21 @@ impl Kit {
         #[cfg(feature = "skills")]
         self.share_skill_context(config);
         if config.tools.plans {
-            tools = tools.with(crate::plans::tools(
+            let plans = crate::plans::tools(
                 &self.stores()?,
                 #[cfg(feature = "followups")]
                 &self.wake_links,
                 // With no `[refine]`, the owner cannot accept a draft.
                 #[cfg(feature = "skills")]
                 config.refine.is_some().then_some(&self.skills_dir),
-            ));
+            );
+            // A tick reads its work with `list_plans`, so the gate answers
+            // there (ADR `a-tick-asks-the-gate-too`).
+            #[cfg(feature = "gate")]
+            let plans = plans.into_iter().map(|tool| {
+                crate::gate::work::Worked::wrap(tool, &self.work_gate, &self.presence.watched)
+            });
+            tools = tools.with(plans);
         }
         #[cfg(feature = "subthreads")]
         if let Some(seat) = &self.seat {
@@ -1590,7 +1600,13 @@ impl Kit {
         let assistant = assistant.precheck(Arc::new(precheck));
         #[cfg(feature = "gate")]
         {
-            (self.gate, self.gate_tools) = armed;
+            self.work_gate.arm(
+                config,
+                armed.gate.clone(),
+                armed.tick_tools,
+                &self.skills_dir,
+            );
+            (self.gate, self.gate_tools) = (armed.gate, armed.tools);
         }
         // The steps of a skill record name these tools (ADR
         // `skills-consolidate-before-accept`).
@@ -1629,12 +1645,16 @@ const fn gate_asks_procedure(_config: &Config, _keys: &crate::house_keys::HouseK
     false
 }
 
-/// A context gate and the name and summary of each catalog tool.
+/// A context gate and the catalog tools that it asks about.
 #[cfg(feature = "gate")]
-type Armed = (
-    Option<Arc<dyn littleguy_core::gate::Gate>>,
-    Vec<(String, String)>,
-);
+struct Armed {
+    /// The gate, or `None` when none runs.
+    gate: Option<Arc<dyn littleguy_core::gate::Gate>>,
+    /// The name and summary of each catalog tool.
+    tools: Vec<(String, String)>,
+    /// The tools of `tools` that a tick may call.
+    tick_tools: Vec<(String, String)>,
+}
 
 /// The context gate of `config`, and the name and summary of each catalog
 /// tool of `tools` that it asks about (ADR `a-gate-picks-the-context`).
@@ -1668,7 +1688,31 @@ fn arm_gate(
         let _ = tools;
         Vec::new()
     };
-    (gate, listed)
+    // A tick may not call each tool. A line that names a refused tool costs
+    // the tick a call.
+    #[cfg(feature = "catalog")]
+    let tick_tools = {
+        let projects = crate::ticks::ProjectTicks::of_config(config);
+        let acts = config.unattended_acts();
+        let may = |name: &str| {
+            tools.all().iter().any(|tool| {
+                tool.name() == name
+                    && crate::ticks::may_call(tool.as_ref(), &config.permissions, &projects, acts)
+            })
+        };
+        listed
+            .iter()
+            .filter(|(name, _): &&(String, String)| may(name))
+            .cloned()
+            .collect()
+    };
+    #[cfg(not(feature = "catalog"))]
+    let tick_tools = Vec::new();
+    Armed {
+        gate,
+        tools: listed,
+        tick_tools,
+    }
 }
 
 /// Whether a tool of `config` can ask for a connect: a local San Mateo, or

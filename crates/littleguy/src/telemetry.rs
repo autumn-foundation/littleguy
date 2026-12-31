@@ -299,7 +299,7 @@ fn skills_asked(answer: &ChatResponse) -> Vec<&str> {
         .collect()
 }
 
-/// What one message op did with one skill.
+/// What one message op or one tick did with one skill.
 #[cfg(feature = "gate")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Load {

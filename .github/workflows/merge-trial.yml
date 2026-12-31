@@ -1,0 +1,46 @@
+# Stamps each pull request with whether it would merge by itself on green.
+# It is a trial and merges nothing: docs/roadmap/low-risk-prs-merge-themselves.md.
+#
+# `pull_request_target` runs this file from `main` with a token that can write
+# a status. So no step checks out, builds or runs the pull request. The task
+# fetches it as Git objects and only reads them.
+name: Merge trial
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: merge-trial-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  stamp:
+    name: Stamp, merge nothing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # `main` of this repository, with the history that `eg risk` ranks by.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          fetch-depth: 0
+      # The task, at a commit that this file pins.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: autumn-foundation/egregore
+          ref: 16992dd7e828c277122aaf31f94dc5e2be764359
+          path: egregore
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: egregore
+      - name: Stamp the pull request
+        working-directory: egregore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo --locked xtask merge-trial --repo ../repo --event "$GITHUB_EVENT_PATH"

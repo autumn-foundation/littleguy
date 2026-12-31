@@ -927,9 +927,15 @@ fn a_tool_that_can_take_arguments_keeps_its_input() {
     assert!(closed(
         &json!({"properties": text, "additionalProperties": false})
     ));
+    let named = json!({"name": {"type": "string"}});
+    assert!(closed(
+        &json!({"properties": named, "additionalProperties": false})
+    ));
     for schema in [
         json!({}),
         json!({"type": "object"}),
+        // The tool knows `name`, and the schema lets `arguments` through.
+        json!({"properties": named}),
         json!({"properties": {"name": {}, "arguments": {}}}),
         json!({"properties": text, "additionalProperties": true}),
         json!({"properties": text, "additionalProperties": {"type": "string"}}),

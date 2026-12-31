@@ -130,8 +130,8 @@ pub const fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) ->
 /// - `wrapper`: the outer name is `execute_tool`. That call has no other
 ///   meaning, because `execute_tool` is not a catalog tool.
 /// - `same`: the two names are the same.
-/// - `closed`: the schema of the tool takes no `arguments`. So the form is
-///   not an input of the tool.
+/// - `closed`: the schema of the tool does not take the form
+///   `{name, arguments}`. So the form is not an input of the tool.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,

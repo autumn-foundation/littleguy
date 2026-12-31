@@ -97,7 +97,10 @@ taints the run.
   - Both layers have the exact form.
   - The outer name is `execute_tool`, which is not a catalog tool. Or the
     two names are the same, and the schema of `X` takes no `arguments`. A
-    schema that can take one more property keeps its input.
+    schema that can take one more property keeps its input. Few MCP
+    servers set `additionalProperties: false`. Without it, the schema must
+    not list `name` either, because an input with a known `name` can be
+    real.
 
   The rule of the inner tool stays: the run offers it and the lens hides
   it. The engine then checks its effect, its approval and its caps. Each

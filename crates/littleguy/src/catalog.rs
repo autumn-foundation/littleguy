@@ -602,15 +602,23 @@ const OPEN_KEYWORDS: [&str; 6] = [
     "additionalProperties",
 ];
 
-/// Whether `schema` takes no property `arguments`: it lists its properties,
-/// `arguments` is not one of them, and no keyword can add one. JSON Schema
-/// lets an input hold a property that a plain list does not name. Such a
-/// tool does not know the property, so it cannot read it.
+/// Whether `{name, arguments}` is no input of a tool with `schema`: the
+/// schema lists its properties, `arguments` is not one of them, and no
+/// keyword can add one.
+///
+/// JSON Schema lets an input hold a property that the list does not name,
+/// unless `additionalProperties` is false. Few MCP servers set it. So with
+/// no such rule, `name` must be missing from the list too. An input of two
+/// keys that the tool does not know is a wrapper. An input with a known
+/// `name` can be real, so the lens keeps it.
 fn closed(schema: &Value) -> bool {
+    let strict = schema.get("additionalProperties") == Some(&Value::Bool(false));
     schema
         .get("properties")
         .and_then(Value::as_object)
-        .is_some_and(|properties| !properties.contains_key("arguments"))
+        .is_some_and(|properties| {
+            !properties.contains_key("arguments") && (strict || !properties.contains_key("name"))
+        })
         && OPEN_KEYWORDS.iter().all(|key| {
             schema
                 .get(*key)

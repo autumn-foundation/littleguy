@@ -1,7 +1,7 @@
 //! The Shelf page of the owner (ADR
 //! `the-owner-sees-which-skills-earn-their-place`).
 //!
-//! `/shelf` sets each kept skill beside the message ops that loaded it in
+//! `/shelf` sets each kept skill beside the message ops and ticks that loaded it in
 //! a window, from the gate log. The idle skills come first, with what they
 //! add to each system prompt. Each name links to its skill on the Skills
 //! tab, where the owner can retire it. The page asks the daemon with an

@@ -516,8 +516,9 @@ impl Durability {
     }
 
     /// Starts to ship the runtime of the owner. Call it once the daemon
-    /// opened its runtime with `SqliteRuntime::open_replicated`. The
-    /// receiver turns true once the first copy of the file shipped.
+    /// opened its runtime with `SqliteRuntime::open_replicated`, and
+    /// listens. The receiver turns true once the first copy of the file
+    /// shipped.
     ///
     /// # Errors
     ///
@@ -553,6 +554,7 @@ impl Durability {
             },
         )?;
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
+        tracing::info!(owner = %tenant.owner, "the runtime starts to ship");
         Ok(copied)
     }
 
@@ -1684,6 +1686,16 @@ fn replication_settings(config: &DurabilityConfig, root: &Path) -> ReplicationSe
 /// `the-runtime-ships-a-daily-snapshot`).
 const RUNTIME_SNAPSHOT_EVERY: Duration = Duration::from_hours(24);
 
+/// How large the WAL of a runtime file grows before the replicator empties it.
+///
+/// The replicator can lose its place in the WAL there: a write lands beside
+/// the checkpoint, or a reader blocks it. It then copies the whole file,
+/// which is gigabytes. With the 16 MiB of autumn-web, one busy agent made 13
+/// such copies in three days. Four times the room makes a quarter of the
+/// checkpoints. The steps of `WalSteps` still fold the WAL as it grows (ADR
+/// `the-runtime-empties-its-log-less-often`).
+const RUNTIME_WAL_BYTES: u64 = 64 << 20;
+
 /// The settings of the replication of a runtime file, from those of the
 /// tenant. The caller sets its path and its root.
 fn runtime_settings(tenant: &ReplicationSettings) -> ReplicationSettings {
@@ -1692,6 +1704,7 @@ fn runtime_settings(tenant: &ReplicationSettings) -> ReplicationSettings {
         // A verification restores the whole file. An operator starts it. No
         // timer starts it.
         verify_interval: None,
+        max_wal_bytes: tenant.max_wal_bytes.max(RUNTIME_WAL_BYTES),
         ..tenant.clone()
     }
 }

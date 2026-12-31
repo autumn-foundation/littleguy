@@ -931,7 +931,7 @@
     },
     "RawGate": {
       "additionalProperties": false,
-      "description": "The context gate. Before the agent answers a message, a fast decision\nmodel picks the few skills and tools that fit it, and a short note at\nthe top of the message suggests them to the agent.",
+      "description": "The context gate. Before the agent answers a message, a fast decision\nmodel picks the few skills and tools that fit it, and a short note at\nthe top of the message suggests them to the agent. On a heartbeat, it\ndoes the same for each goal, idea or wake that the agent works on.",
       "properties": {
         "at_least": {
           "default": 0,

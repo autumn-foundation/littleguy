@@ -2,8 +2,9 @@
 //!
 //! With the section, the daemon asks a gate before each message op which
 //! skills and catalog tools fit the message. It names the ones that pass
-//! in one line at the head of the message. Without the section, no gate
-//! runs.
+//! in one line at the head of the message. On a tick, it asks about the work
+//! that the tick reads from its plans (ADR `a-tick-asks-the-gate-too`).
+//! Without the section, no gate runs.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -133,7 +134,8 @@ pub(super) enum RawKind {
 
 /// The context gate. Before the agent answers a message, a fast decision
 /// model picks the few skills and tools that fit it, and a short note at
-/// the top of the message suggests them to the agent.
+/// the top of the message suggests them to the agent. On a heartbeat, it
+/// does the same for each goal, idea or wake that the agent works on.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawGate {

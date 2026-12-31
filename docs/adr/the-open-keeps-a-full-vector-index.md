@@ -107,3 +107,16 @@ the two agents were not read.
   there and then. The newest two copies stay, for a look at the cause.
 - **A locked directory stays as it is.** The error of another open handle
   removes nothing.
+
+## Update, 2026-12-31: AletheiaDB 0.7
+
+- **The engine skips an index that a cut save left** (AletheiaDB#4286). The
+  open then fills a new one, with no failed open first. The second try of lg
+  stays for other damage, such as other settings of the temporal index.
+- **Files of a background save stay when they hold the whole log.** That save
+  writes the vectors before the nodes. Before 0.7 each close saved all files
+  again in the other order. Now a close writes nothing when nothing changed.
+  So an idle agent closed on files that the first step took for a cut save,
+  and each start filled the index again. Now the first step also reads the
+  log after the LSN of the manifest. When it has no entry there, each file
+  holds the same last write, and the index stays.

@@ -287,7 +287,11 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config.vector_metric = VectorMetric::Cosine;
     config.timeout_ms = u64::from(CLOCK_LIMIT_MS);
     config.auto_vector_index = true;
-    config.database = log_settings();
+    config.database = if config.is_in_memory() {
+        log_settings()
+    } else {
+        disk_settings()
+    };
     if history > 0 {
         let mut temporal = TemporalVectorSettings::default();
         // A snapshot at each write that changes a vector, as the fill
@@ -324,7 +328,7 @@ const _: () = assert!(edges::EDGES_PER_WRITE + 2 < LOG_ENTRIES);
 /// daemon is the only writer of the memory, and it writes a few times a
 /// message. So a batch holds one write, and the flusher spends most of an
 /// idle second. In both modes a write returns once its frames are synced.
-pub(super) fn log_settings() -> toml::Table {
+fn log_settings() -> toml::Table {
     let mut wal = toml::Table::new();
     wal.insert("durability_mode".into(), "Synchronous".into());
     wal.insert("num_stripes".into(), 1.into());
@@ -335,6 +339,23 @@ pub(super) fn log_settings() -> toml::Table {
     let mut database = toml::Table::new();
     database.insert("wal".into(), wal.into());
     database.insert("query_limits".into(), limits.into());
+    database
+}
+
+/// The engine settings of a memory directory: those of the log, and cold
+/// storage (ADR `old-history-goes-to-disk`).
+///
+/// The engine then moves old versions to `cold.redb.sorted` in the directory
+/// on a thread of its own, once a minute. Only a version that is one hour old
+/// moves, and the current one of each node and edge never does. Those limits
+/// are the defaults of the engine. Each open of a directory needs these
+/// settings: an engine without them still opens, but does not see the
+/// versions on disk.
+pub(super) fn disk_settings() -> toml::Table {
+    let mut historical = toml::Table::new();
+    historical.insert("enable_cold_storage".into(), true.into());
+    let mut database = log_settings();
+    database.insert("historical".into(), historical.into());
     database
 }
 
@@ -2165,6 +2186,8 @@ impl AletheiaStores {
     }
 }
 
+#[cfg(test)]
+mod cold_tests;
 #[cfg(test)]
 mod edges_tests;
 #[cfg(test)]

@@ -111,11 +111,20 @@ pub struct Versions {
     pub node_versions: u64,
     /// The versions of edges.
     pub edge_versions: u64,
-    /// The versions stored whole.
+    /// The versions in memory that are stored whole.
     pub anchors: u64,
-    /// The versions stored as a change to the one before. More deltas
+    /// The versions in memory stored as a change to the one before. More deltas
     /// per anchor is better compression.
     pub deltas: u64,
+    /// The versions on disk, in the sorted files of the cold tier (ADR
+    /// `old-history-goes-to-disk`). `node_versions` and `edge_versions`
+    /// count them too. The whole versions and the deltas do not.
+    #[serde(default)]
+    pub on_disk: u64,
+    /// Why the last background flush of old versions failed. They stay in
+    /// memory then, and the next flush tries again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_error: Option<String>,
 }
 
 /// The temporal vector index.

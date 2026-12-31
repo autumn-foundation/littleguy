@@ -1962,6 +1962,89 @@ mod asking {
         .await;
     }
 
+    /// Each conversation says what it runs and stops it, beside its loop
+    /// (ADR `the-owner-stops-any-op`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_by_run_reaches_its_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Semaphore::new(0));
+        let backend = Arc::new(CountingBackend {
+            gate: Some(Arc::clone(&gate)),
+            ..CountingBackend::default()
+        });
+        let mut config = sandbox_config(None, 3600);
+        config.tools.catalog = Some(false);
+        config.sandbox.as_mut().unwrap().approve = littleguy_core::SandboxApprove::Dangerous;
+        let daemon = open_asking(dir.path(), &config, &backend);
+        serving(dir.path(), daemon, move |handle| async move {
+            let running = |answer| {
+                let Response::Running { op } = answer else {
+                    panic!("the op comes back: {answer:?}");
+                };
+                op
+            };
+            let one = new_thread(&handle, "k-1").await;
+            let nobody = SubthreadId::new(99).unwrap();
+            let unknown = ask(&handle, beside(nobody, Request::Running)).await;
+            assert!(matches!(unknown, Response::Error { .. }), "{unknown:?}");
+            let idle = ask(&handle, beside(one, Request::Running)).await;
+            assert_eq!(running(idle), None);
+            for thread in [Some(one), None] {
+                let within = |request| match thread {
+                    Some(thread) => beside(thread, request),
+                    None => request,
+                };
+                let other = |request| match thread {
+                    Some(_) => request,
+                    None => beside(one, request),
+                };
+                let turn = tokio::spawn({
+                    let handle = handle.clone();
+                    let message = within(request("c-1", "run echo hi"));
+                    async move { ask(&handle, message).await }
+                });
+                let look = async {
+                    loop {
+                        let op = running(ask(&handle, within(Request::Running)).await);
+                        // The model thinks first, and a build with
+                        // `thread-steps` then names the call.
+                        if let Some(op) = op
+                            && (op.about.is_some() || cfg!(not(feature = "thread-steps")))
+                        {
+                            return op;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                let op = tokio::time::timeout(LONG, look).await.unwrap();
+                assert_eq!(
+                    op.message_id,
+                    Some(littleguy_core::MessageId::new("c-1").unwrap())
+                );
+                assert_eq!(
+                    op.about.as_deref(),
+                    cfg!(feature = "thread-steps").then_some("Running echo hi")
+                );
+                assert_eq!(running(ask(&handle, other(Request::Running)).await), None);
+                let stop = Request::StopRun {
+                    run: op.run.clone(),
+                };
+                let elsewhere = ask(&handle, other(stop.clone())).await;
+                assert_eq!(elsewhere, Response::Stopped { stopped: false });
+                let stopped = ask(&handle, within(stop.clone())).await;
+                assert_eq!(stopped, Response::Stopped { stopped: true });
+                let now = running(ask(&handle, within(Request::Running)).await).unwrap();
+                assert!(now.stopping);
+                // The call that runs still ends.
+                gate.add_permits(1);
+                assert_eq!(reply(turn.await.unwrap()), "ran: hi");
+                let late = ask(&handle, within(stop)).await;
+                assert_eq!(late, Response::Stopped { stopped: false });
+            }
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wait_of_a_thread_outlives_a_restart() {
         let dir = tempfile::tempdir().unwrap();

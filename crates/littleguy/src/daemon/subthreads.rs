@@ -34,7 +34,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::conversation::{Conversation, spine_of};
 use super::reads::View;
-use super::{Daemon, Extras, Handle, Job, Sent, busy, live};
+use super::{Daemon, Extras, Handle, Job, Sent, live};
 use crate::protocol::{
     ApprovalEntry, AskingSubthread, Request, Response, SubthreadEntry, SubthreadOpener,
     SubthreadPhase,
@@ -652,6 +652,8 @@ const fn takes(request: &Request) -> bool {
             | Request::EditorDecide { .. }
             | Request::EditorAnswer { .. }
             | Request::EditorStop { .. }
+            | Request::Running
+            | Request::StopRun { .. }
             | Request::Approve { .. }
             | Request::Deny { .. }
             | Request::Undo { .. }
@@ -1500,6 +1502,21 @@ impl Threads {
         Ok(stores.subthread_of_approval(id)?)
     }
 
+    /// What the daemon of the thread `id` does now. `None` while no daemon
+    /// of it runs.
+    fn live_of(&self, id: SubthreadId) -> Option<Arc<live::Live>> {
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get(&id).cloned()?
+        };
+        // The slot is locked only while a daemon opens or closes, and no
+        // tool runs then. So a list never waits for a thread.
+        let running = slot.try_lock().ok()?;
+        running
+            .as_ref()
+            .map(|running| Arc::clone(&running.parts.live))
+    }
+
     /// The tool call that `thread` runs now. `None` while it does not work,
     /// while the model thinks, and while its daemon opens or closes.
     #[cfg(feature = "thread-steps")]
@@ -1507,13 +1524,7 @@ impl Threads {
         if thread.phase != Phase::Working {
             return None;
         }
-        let slot = {
-            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            slots.get(&thread.id).cloned()?
-        };
-        // The slot is locked only while a daemon opens or closes, and no
-        // tool runs then. So a list never waits for a thread.
-        let step = slot.try_lock().ok()?.as_ref()?.parts.live.step_now()?;
+        let step = self.live_of(thread.id)?.step_now()?;
         Some(crate::protocol::SubthreadStep {
             number: step.number,
             about: step.about,
@@ -1691,6 +1702,20 @@ impl Threads {
         let Some((thread, stores)) = found else {
             return Ok(Some(unknown(id)));
         };
+        // A thread with no daemon runs nothing, so neither one opens it.
+        match request {
+            Request::Running => {
+                return Ok(Some(Response::Running {
+                    op: self.live_of(id).and_then(|live| live.running()),
+                }));
+            }
+            Request::StopRun { run } => {
+                return Ok(Some(Response::Stopped {
+                    stopped: self.live_of(id).is_some_and(|live| live.stop_run(run)),
+                }));
+            }
+            _ => {}
+        }
         #[cfg(feature = "thread-spend")]
         if let Request::Spend { since_ms } = request {
             return self.spend_of(&seed, &thread, *since_ms).await.map(Some);
@@ -1953,7 +1978,7 @@ impl Daemon {
         let id = self.assistant().clone();
         loop {
             self.know_marks().await?;
-            let run = busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            let run = self.drive_unasked(&id).await?;
             if self.settle(run.as_ref(), None).await?.is_some() {
                 return Ok(());
             }

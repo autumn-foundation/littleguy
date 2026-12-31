@@ -794,6 +794,42 @@ fn skills_run(
     Ok(())
 }
 
+/// Runs the profile that `args` asks for alone, with no history of turns.
+/// `None` when it asks for the owner reads of a history.
+fn alone(
+    root: &Path,
+    lg_bin: &Path,
+    home: &Path,
+    log: &Path,
+    args: &SqlArgs,
+) -> Option<Result<()>> {
+    if let Some(skills) = args.skills {
+        return Some(skills_run(root, lg_bin, home, log, skills, args));
+    }
+    if let Some(scripts) = args.scripts {
+        return Some(scripts::run(root, lg_bin, home, log, scripts, args));
+    }
+    if let Some(size) = args.workspace {
+        return Some(workspace::run(root, lg_bin, home, log, size, args));
+    }
+    if let Some(days) = args.ticks {
+        return Some(ticks::run(root, lg_bin, home, log, days, args));
+    }
+    if let Some(threads) = args.threads {
+        return Some(threads::run(root, lg_bin, home, log, threads, args));
+    }
+    if let Some(days) = args.logs {
+        return Some(logs::run(root, lg_bin, home, log, days, args));
+    }
+    if let Some(days) = args.council {
+        return Some(council::run(root, lg_bin, home, log, days, args));
+    }
+    if let Some(days) = args.looks {
+        return Some(looks::run(root, lg_bin, home, log, days, args));
+    }
+    None
+}
+
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     // The harness counts SQLite statements, not heap calls, so it runs the
@@ -804,29 +840,8 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let socket = home.join("lg.sock");
     let log = out.join("sql.stderr");
     fresh(&home)?;
-    if let Some(skills) = args.skills {
-        return skills_run(root, &lg_bin, &home, &log, skills, args);
-    }
-    if let Some(scripts) = args.scripts {
-        return scripts::run(root, &lg_bin, &home, &log, scripts, args);
-    }
-    if let Some(size) = args.workspace {
-        return workspace::run(root, &lg_bin, &home, &log, size, args);
-    }
-    if let Some(days) = args.ticks {
-        return ticks::run(root, &lg_bin, &home, &log, days, args);
-    }
-    if let Some(threads) = args.threads {
-        return threads::run(root, &lg_bin, &home, &log, threads, args);
-    }
-    if let Some(days) = args.logs {
-        return logs::run(root, &lg_bin, &home, &log, days, args);
-    }
-    if let Some(days) = args.council {
-        return council::run(root, &lg_bin, &home, &log, days, args);
-    }
-    if let Some(days) = args.looks {
-        return looks::run(root, &lg_bin, &home, &log, days, args);
+    if let Some(ran) = alone(root, &lg_bin, &home, &log, args) {
+        return ran;
     }
     seed_plans(root, &home, args.turns)?;
     seed_news(root, &home, args.turns)?;

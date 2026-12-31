@@ -602,6 +602,23 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// Some agents read only `AGENTS.md`, so a rule that lands in `CLAUDE.md`
+    /// alone is lost to them.
+    #[test]
+    fn claude_md_only_imports_agents_md() {
+        let text = std::fs::read_to_string(repo_root().join("CLAUDE.md")).unwrap();
+        assert!(text.lines().any(|line| line == "@AGENTS.md"), "no import");
+        let rules: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                ["##", "- ", "* ", "|", "```"]
+                    .iter()
+                    .any(|start| line.trim_start().starts_with(start))
+            })
+            .collect();
+        assert!(rules.is_empty(), "move these to AGENTS.md: {rules:?}");
+    }
+
     #[test]
     fn the_root_holds_the_workspace_manifest() {
         assert!(repo_root().join("Cargo.toml").is_file());

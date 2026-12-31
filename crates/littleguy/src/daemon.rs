@@ -1643,8 +1643,14 @@ fn open_runtime(
     Ok((runtime, rt))
 }
 
+/// Work that waits until the daemon listens: see
+/// [`Daemon::with_after_start`].
+type AfterStart = Box<dyn FnOnce() -> Result<()> + Send + Sync>;
+
 /// The daemon state: the runtime, the routing table and the pairings.
 pub struct Daemon {
+    /// The work that waits until the daemon listens.
+    after_start: Option<AfterStart>,
     rt: SqliteRuntime,
     routing: Routing,
     owner_uid: u32,
@@ -2052,6 +2058,7 @@ impl Daemon {
             &kit.runtime,
         ));
         Ok(Self {
+            after_start: None,
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
             owner_uid,
@@ -2259,6 +2266,26 @@ impl Daemon {
         if let Some(threads) = self.reads.threads() {
             threads.refresh(self.seed());
         }
+    }
+
+    /// Runs `work` as soon as the daemon listens, and before its first job.
+    /// Heavy disk work waits there, so it does not hold up the start (ADR
+    /// `a-start-leaves-the-disk-to-itself`). An error of `work` ends the
+    /// daemon. A daemon that never listens drops `work`.
+    #[cfg(feature = "durability")]
+    #[must_use]
+    pub fn with_after_start(
+        mut self,
+        work: impl FnOnce() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.after_start = Some(Box::new(work));
+        self
+    }
+
+    /// Logs that the daemon listens, and runs the work that waited for it.
+    fn listens(&mut self) -> Result<()> {
+        tracing::info!(assistant = %self.assistant(), "littleguy is listening");
+        self.after_start.take().map_or(Ok(()), |work| work())
     }
 
     /// The readers of live answers. A [`Handle`] with them streams a chat.
@@ -6032,7 +6059,10 @@ async fn serve(
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(stop);
-    tracing::info!(assistant = %daemon.assistant(), "littleguy is listening");
+    if let Err(error) = daemon.listens() {
+        stop_tasks(tasks).await;
+        return Err(error);
+    }
     loop {
         tokio::select! {
             queued = rx.recv() => {

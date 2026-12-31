@@ -62,6 +62,8 @@ pub struct View {
     /// The reader of the state of the assistant, which the daemon keeps.
     pub(super) state_reader: Arc<StateReader<Conversation>>,
     pub(super) assistant: AgentId,
+    /// The op that runs now, and its stop.
+    pub(super) live: Arc<super::live::Live>,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
     #[cfg(feature = "refine")]
@@ -706,8 +708,26 @@ impl View {
             #[cfg(not(feature = "scripts"))]
             Request::Scripts => Ok(super::scripts::off(request)),
             Request::Pairs => Ok(self.pairs.clone()),
+            // The op holds the loop while it runs, so neither one can go
+            // through the loop.
+            Request::Running => Ok(self.running()),
+            Request::StopRun { run } => Ok(self.stop_run(run)),
             _ => return None,
         })
+    }
+
+    /// The op that runs now.
+    fn running(&self) -> Response {
+        Response::Running {
+            op: self.live.running(),
+        }
+    }
+
+    /// Stops the op of `run`, when it runs now.
+    fn stop_run(&self, run: &littleguy_core::OpRunId) -> Response {
+        Response::Stopped {
+            stopped: self.live.stop_run(run),
+        }
     }
 
     /// What waits on each tab of the workspace page: the counts of the

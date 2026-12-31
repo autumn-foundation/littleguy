@@ -36,7 +36,7 @@ mod claims;
 mod keys;
 
 /// The docs files at the root of the repository.
-const ROOT_DOCS: &[&str] = &["README.md", "CLAUDE.md", "lg.toml.example"];
+const ROOT_DOCS: &[&str] = &["README.md", "AGENTS.md", "lg.toml.example"];
 /// The directory of the docs pages, from the repository root.
 const DOCS: &str = "docs";
 /// The code files outside the Rust sources that read a variable.

@@ -299,7 +299,7 @@ fn skills_asked(answer: &ChatResponse) -> Vec<&str> {
         .collect()
 }
 
-/// What one message op did with one skill.
+/// What one message op or one tick did with one skill.
 #[cfg(feature = "gate")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Load {
@@ -510,6 +510,8 @@ impl SpannedTool {
             lg.run = ctx.run_id.as_str(),
             lg.session = Empty,
             lg.repository = Empty,
+            // The tool fills it in (`littleguy_core::fault`).
+            lg.tool.fault = Empty,
             error.type = Empty,
         ));
         let started = Instant::now();

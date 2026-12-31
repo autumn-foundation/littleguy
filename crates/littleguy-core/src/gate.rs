@@ -391,6 +391,19 @@ impl Gate for WordsGate {
 /// `picked`.
 #[must_use]
 pub fn line(picked: &[&Question]) -> Option<String> {
+    fits(picked, "this message").map(|names| format!("{GATE_MARK} {names}"))
+}
+
+/// What a tick reads beside a piece of its work, such as a due goal: the
+/// words of [`line`], with no mark (ADR `a-tick-asks-the-gate-too`). `None`
+/// when no piece passed.
+#[must_use]
+pub fn work_line(picked: &[&Question]) -> Option<String> {
+    fits(picked, "this work")
+}
+
+/// The names of the picked pieces that fit `what`, and how to read each.
+fn fits(picked: &[&Question], what: &str) -> Option<String> {
     let names = |kind: Kind| {
         picked
             .iter()
@@ -404,15 +417,15 @@ pub fn line(picked: &[&Question]) -> Option<String> {
     let mut parts = Vec::new();
     if !skills.is_empty() {
         parts.push(format!(
-            "Skills that fit this message: {skills}. Read each with `load_skill` before you start."
+            "Skills that fit {what}: {skills}. Read each with `load_skill` before you start."
         ));
     }
     if !tools.is_empty() {
         parts.push(format!(
-            "Tools that fit this message: {tools}. Read each with `describe_tool`, then call it with `execute_tool`."
+            "Tools that fit {what}: {tools}. Read each with `describe_tool`, then call it with `execute_tool`."
         ));
     }
-    (!parts.is_empty()).then(|| format!("{GATE_MARK} {}", parts.join(" ")))
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 #[cfg(test)]
@@ -486,6 +499,14 @@ mod tests {
         assert!(line.contains("load_skill") && line.contains("execute_tool"));
         assert!(!line.contains('\n'));
         assert_eq!(super::line(&[]), None);
+    }
+
+    #[test]
+    fn the_work_line_names_the_work_with_no_mark() {
+        let line = work_line(&[&question(Kind::Skill, "triage-inbox", "Sorts mail.")]).unwrap();
+        assert!(line.starts_with("Skills that fit this work: `triage-inbox`."));
+        assert!(line.contains("load_skill"));
+        assert_eq!(work_line(&[]), None);
     }
 
     #[test]

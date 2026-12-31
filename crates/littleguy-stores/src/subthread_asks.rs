@@ -206,7 +206,7 @@ impl SqliteStores {
             }
             let repeated: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM subthread_asks \
-                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3)",
+                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3 AND state != 'stopped')",
                 params![id.get(), asker.now_ms.saturating_sub(REPEAT_MS), text],
                 |row| row.get(0),
             )?;
@@ -646,6 +646,30 @@ mod tests {
             panic!("a marked chat opens a marked thread");
         };
         assert!(outside(second.id));
+    }
+
+    #[test]
+    fn a_stop_allows_a_new_send_of_only_the_dropped_message() {
+        let stores = stores();
+        let thread = opened(&stores, "c1", "one");
+        let id = thread.id;
+        let first = stores.next_ask(id).unwrap().unwrap();
+        stores.end_ask(first.id).unwrap();
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c2");
+        stores.stop_asked(id).unwrap();
+
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap(), None, "a replay stays dropped");
+        assert_eq!(
+            stores.ask_subthread(id, "one", &asker("c3", 3)).unwrap(),
+            Asked::Repeat(thread.clone())
+        );
+        assert_eq!(
+            stores.ask_subthread(id, "two", &asker("c4", 4)).unwrap(),
+            Asked::Waits(thread)
+        );
+        assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c4");
     }
 
     #[test]

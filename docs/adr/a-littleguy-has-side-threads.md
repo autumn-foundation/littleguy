@@ -98,7 +98,7 @@ conversation in the same file waits for the first one, whatever `lg` does.
   own turn, and the thread starts with those.
 - **A loop is refused, not a number.** The same brief while its first thread
   is not archived, and the same message to one thread within an hour, are
-  refused.
+  refused. A message dropped before its turn does not count.
 - **A stop ends the turn soon, not at once.** A turn that runs calls no more
   tools. A turn that waits for the owner ends, with its request. Messages that
   wait are dropped, and no report comes.

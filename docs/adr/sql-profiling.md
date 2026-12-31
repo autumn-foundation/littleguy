@@ -190,6 +190,15 @@ schema version. Four reads change:
   wait, and look up each mark by its key. `cargo xtask profile sql
   --council 365` measures the quiet ticks and the messages, and
   `docs/sql-profiles/council-marks/` keeps the counters.
+- **The nightly look for real cases.** After a reflection, the eval task
+  looks for test cases of each kept skill, and starts from the messages
+  whose op loaded the skill since its last look. It asked the load log once
+  for each skill. A skill that no op loads never gets a look, so each night
+  walked the whole log, up to 20,000 rows, once for each of those. Now one
+  statement walks the log once, from the oldest of the looks, and the store
+  gives each row to its skill. `cargo xtask profile sql --looks 90`
+  measures one night, and `docs/sql-profiles/skill-looks/` keeps the
+  counters.
 
 ## Consequences
 

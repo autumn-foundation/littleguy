@@ -169,6 +169,10 @@ name = "fetch_log_walks_once"
 required-features = ["self-debug"]
 
 [[test]]
+name = "skill_loads_walk_once"
+required-features = ["session-cases"]
+
+[[test]]
 name = "conversation_open"
 required-features = ["history"]
 

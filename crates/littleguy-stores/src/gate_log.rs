@@ -10,6 +10,8 @@
 //!
 //! A row holds no message text.
 
+use std::collections::{HashMap, HashSet};
+
 use autumn_harvest_agent::AgentError;
 use littleguy_core::MessageId;
 use rusqlite::params;
@@ -158,19 +160,63 @@ impl SqliteStores {
         name: &str,
         after_ms: i64,
     ) -> Result<Vec<MessageId>, AgentError> {
-        self.read(|conn| {
+        let mut messages = self.skill_loads_after(&[(name, after_ms)])?;
+        Ok(messages.pop().unwrap_or_default())
+    }
+
+    /// The messages of [`Self::skill_load_messages`] for each skill of
+    /// `skills`, each after its own time, in the order of `skills`.
+    ///
+    /// One statement walks the log once, from the oldest of the times. The
+    /// nightly look asks for each kept skill. A skill that no op loads never
+    /// gets a look, so a statement for each skill walked the whole log for
+    /// each of those (ADR `sql-profiling`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_loads_after(
+        &self,
+        skills: &[(&str, i64)],
+    ) -> Result<Vec<Vec<MessageId>>, AgentError> {
+        let Some(oldest) = skills.iter().map(|&(_, after_ms)| after_ms).min() else {
+            return Ok(Vec::new());
+        };
+        let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (place, &(name, _)) in skills.iter().enumerate() {
+            places.entry(name).or_default().push(place);
+        }
+        // Each load of a skill of `skills`, with the place of the skill.
+        let mut loads: Vec<(i64, usize, String)> = self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT message FROM gate_log WHERE at_ms > ?2 AND kind = 'skill' \
-                 AND name = ?1 AND loaded AND message IS NOT NULL \
-                 GROUP BY message ORDER BY max(id) DESC",
+                "SELECT id, name, at_ms, message FROM gate_log WHERE at_ms > ?1 \
+                 AND kind = 'skill' AND loaded AND message IS NOT NULL",
             )?;
-            let rows = statement.query_map(params![name, after_ms], |row| row.get(0))?;
-            let ids = rows.collect::<rusqlite::Result<Vec<String>>>()?;
-            Ok(ids
-                .into_iter()
-                .filter_map(|id| MessageId::new(id).ok())
-                .collect())
-        })
+            let mut rows = statement.query(params![oldest])?;
+            let mut loads = Vec::new();
+            while let Some(row) = rows.next()? {
+                let name = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                let at_ms: i64 = row.get(2)?;
+                for &place in places.get(name).into_iter().flatten() {
+                    if at_ms > skills[place].1 {
+                        loads.push((row.get(0)?, place, row.get(3)?));
+                    }
+                }
+            }
+            Ok(loads)
+        })?;
+        // The ids give the order: two ops can end in one millisecond.
+        loads.sort_unstable_by_key(|&(id, ..)| std::cmp::Reverse(id));
+        let mut messages = vec![Vec::new(); skills.len()];
+        let mut seen: HashSet<(usize, &str)> = HashSet::new();
+        for (_, place, message) in &loads {
+            if seen.insert((*place, message))
+                && let Ok(message) = MessageId::new(message.clone())
+            {
+                messages[*place].push(message);
+            }
+        }
+        Ok(messages)
     }
 
     /// How far back the log reaches: its rows and the time of its oldest
@@ -271,6 +317,57 @@ mod tests {
             stores.skill_load_messages("triage", 5).unwrap(),
             ["m9", "m7"].map(|id| MessageId::new(id).unwrap())
         );
+    }
+
+    /// The read before the one walk: a statement for the skill `name`.
+    fn one_skill(stores: &SqliteStores, name: &str, after_ms: i64) -> Vec<MessageId> {
+        let read = stores.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT message FROM gate_log WHERE at_ms > ?2 AND kind = 'skill' \
+                 AND name = ?1 AND loaded AND message IS NOT NULL \
+                 GROUP BY message ORDER BY max(id) DESC",
+            )?;
+            let rows = statement.query_map(params![name, after_ms], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        read.unwrap()
+            .into_iter()
+            .filter_map(|id| MessageId::new(id).ok())
+            .collect()
+    }
+
+    proptest::proptest! {
+        /// Each row is `(time, kind, name, loaded, message)`. The times rise
+        /// and fall, messages repeat, and some rows have none.
+        #[test]
+        fn one_walk_answers_as_a_statement_for_each_skill(
+            rows in proptest::collection::vec(
+                (0_i64..12, 0_u8..4, 0_u8..4, 0_u8..4, 0_u8..8), 0..60,
+            ),
+            after in proptest::collection::vec((0_u8..5, -1_i64..13), 0..6),
+        ) {
+            let stores = SqliteStores::open_in_memory().unwrap();
+            let loads: Vec<Load> = rows
+                .iter()
+                .map(|&(at_ms, kind, name, loaded, message)| Load {
+                    kind: String::from(if kind == 0 { "tool" } else { "skill" }),
+                    message: (message > 0).then(|| MessageId::new(format!("m{message}")).unwrap()),
+                    ..load(at_ms, "off", &format!("s{name}"), false, loaded > 0)
+                })
+                .collect();
+            stores.record_loads(&loads).unwrap();
+            let names: Vec<(String, i64)> = after
+                .iter()
+                .map(|&(name, after_ms)| (format!("s{name}"), after_ms))
+                .collect();
+            let skills: Vec<(&str, i64)> =
+                names.iter().map(|(name, after_ms)| (name.as_str(), *after_ms)).collect();
+            let each: Vec<Vec<MessageId>> = skills
+                .iter()
+                .map(|&(name, after_ms)| one_skill(&stores, name, after_ms))
+                .collect();
+            proptest::prop_assert_eq!(stores.skill_loads_after(&skills).unwrap(), each);
+        }
     }
 
     #[test]

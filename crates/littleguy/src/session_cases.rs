@@ -211,10 +211,19 @@ pub async fn look_at_kept(
     stores.set_skill_evals_meta(DUE_KEY, "")?;
     let skills = crate::skills::load(dir)?.skills;
     let records = crate::skill_consolidate::records(stores, &skills)?;
-    for skill in &skills {
+    // One read for every skill. An op that ends during the looks is newer
+    // than `now_ms`, so the next night reads it.
+    let looks = stores.skill_looks()?;
+    let since: Vec<(&str, i64)> = skills
+        .iter()
+        .map(|skill| {
+            let look = looks.get(&skill.name).copied();
+            (skill.name.as_str(), look.unwrap_or_default())
+        })
+        .collect();
+    let loads = stores.skill_loads_after(&since)?;
+    for (skill, loaded) in skills.iter().zip(loads) {
         let of = CaseOf::Skill(&skill.name);
-        let since = stores.session_look(of)?.unwrap_or_default();
-        let loaded = stores.skill_load_messages(&skill.name, since)?;
         if loaded.len() < MIN_LOADS {
             continue;
         }

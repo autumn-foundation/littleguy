@@ -861,21 +861,12 @@ async fn take_step(
 /// The most characters of a reason.
 pub const MAX_REASON_CHARS: usize = 2_000;
 
-/// Keep the diagnostic and the exit status on either side of a long command.
+/// `text`, cut to [`MAX_REASON_CHARS`] characters.
 fn short_reason(text: &str) -> String {
-    const CUT: &str = " [cut] ";
-    const HEAD: usize = MAX_REASON_CHARS / 2;
-    const TAIL: usize = MAX_REASON_CHARS - HEAD - CUT.len();
-    if text.chars().nth(MAX_REASON_CHARS).is_none() {
-        return text.to_owned();
+    match text.char_indices().nth(MAX_REASON_CHARS) {
+        Some((at, _)) => format!("{} [cut]", &text[..at]),
+        None => text.to_owned(),
     }
-    let mut reason = String::new();
-    reason.extend(text.chars().take(HEAD));
-    reason.push_str(CUT);
-    if let Some((start, _)) = text.char_indices().nth_back(TAIL - 1) {
-        reason.push_str(&text[start..]);
-    }
-    reason
 }
 
 #[cfg(test)]

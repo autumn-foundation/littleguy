@@ -37,7 +37,7 @@ taints the run.
   - It removes each catalog tool from the tool list of the request.
   - It writes each valid `execute_tool` call in the answer as a call of
     the inner tool, before the engine reads the answer. It adds a mark to
-    the call id (`UNWRAP_MARK`).
+    the call id (`Wrapping::mark`).
   - It writes each call with the mark in the history as the
     `execute_tool` call that the model sent, and it removes the mark. The
     provider never sees a mark.
@@ -89,6 +89,20 @@ taints the run.
   The lens wraps the model even with the catalog off. A reload can turn
   the catalog off after a run used it, and the lens still restores each
   marked call. A build without the feature has no lens.
+- **One extra wrapper comes off.** A model can wrap a call twice. The
+  fleet sent `{name: execute_tool, arguments: {name: X, arguments}}`. It
+  also sent a call of `X` with an input of the keys `name` and `arguments`,
+  which is `{name: X, arguments: {name: X, arguments}}`. The lens takes off
+  one extra wrapper when the call can mean one thing only (`peels`):
+  - Both layers have the exact form.
+  - The outer name is `execute_tool`, which is not a catalog tool. Or the
+    two names are the same, and the schema of `X` takes no `arguments`. A
+    schema that can take one more property keeps its input.
+
+  The rule of the inner tool stays: the run offers it and the lens hides
+  it. The engine then checks its effect, its approval and its caps. Each
+  shape has its own mark on the call id, so the history still shows the
+  call as the model sent it. Every other form gets a refusal, as before.
 - **Guidance stays visible.** A refine overlay can change the description
   of a tool. The lens hides a tool only when the request shows the same
   definition as the catalog. So the model reads the guidance.
@@ -104,11 +118,12 @@ taints the run.
   engine keeps the key. With no guided tool, no call changes.
 - **The rewrite is a pure function of the request.** Two requests with one
   history get one rewrite, so the provider cache stays valid.
-- **A proof.** `littleguy-core::catalog` holds the two verdicts.
+- **A proof.** `littleguy-core::catalog` holds the verdicts.
   `formal/verus/src/catalog.rs` proves that a hidden tool is always a
   catalog tool, never a core tool and never a meta tool. It also proves
   that an unwrap targets only an offered tool that the lens hides, in the
-  exact form.
+  exact form. It proves that a peel of an extra wrapper never changes the
+  tool that the call names.
 - **Config.** `[tools] catalog` turns the catalog on or off. It is on by
   default. `[tools] catalog_keep` names more tools for the core. A
   cargo feature, `catalog`, is on by default (ADR 0026). A build without
@@ -183,7 +198,8 @@ counter.
 | A hidden tool is not in the catalog. | Hide only catalog names. |
 | The history rewrite changes between requests. | A pure function. A test rewrites twice. |
 | Catalog text taints the run. | The meta tools carry no label. |
-| `execute_tool` names `execute_tool`. | Never unwrap to a meta tool. |
+| `execute_tool` names `execute_tool`. | Never unwrap to a meta tool. Take off one extra wrapper only. |
+| A peel eats a real input `{name, arguments}`. | Peel only when the schema takes no `arguments`. |
 | `arguments` is not an object. | No unwrap. The tool returns the reason. |
 | Masking sees `execute_tool` and not the real name. | The lens sits inside masking. |
 | A built-in prompt names a hidden tool. | The core holds each such tool. A test checks it. |

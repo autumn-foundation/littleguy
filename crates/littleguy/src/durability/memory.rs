@@ -147,6 +147,7 @@ impl MemoryFleet {
             .context("starting the replication of the memory")?;
         #[cfg(feature = "otel")]
         super::freshness::watch(super::MEMORY, &replication);
+        super::ship_hold::watch(&replication);
         Ok(Self {
             fleet,
             replication,

@@ -113,8 +113,8 @@ struct Taps {
 struct Op {
     /// Its run id.
     run: String,
-    /// When its first model call of this drive started, in epoch
-    /// milliseconds.
+    /// When its first model call or tool call of this drive started, in
+    /// epoch milliseconds.
     since_ms: i64,
 }
 
@@ -294,13 +294,15 @@ impl Live {
         }
     }
 
-    /// Notes that `run_id` calls the model. A child run is a part of the op
-    /// that started it.
-    fn calls_model(&self, run_id: &str) {
+    /// Notes that `run_id` calls the model or a tool. An approved tool call
+    /// runs before the next model call. A child run is a part of the op that
+    /// started it, and it can go on first after a decision.
+    pub(crate) fn works(&self, run_id: &str) {
+        let run = op_of(run_id);
         let mut taps = self.taps();
-        if taps.op.as_ref().is_none_or(|op| !starts(&op.run, run_id)) {
+        if taps.op.as_ref().is_none_or(|op| op.run != run) {
             taps.op = Some(Op {
-                run: run_id.to_owned(),
+                run: run.to_owned(),
                 since_ms: jiff::Timestamp::now().as_millisecond(),
             });
         }
@@ -480,6 +482,16 @@ impl Live {
     }
 }
 
+/// The run of the op that `run_id` is a part of. The engine names an op
+/// `<incarnation>:s<n>`, and each run below it adds a part. An incarnation
+/// is a UUID, so it holds no colon.
+fn op_of(run_id: &str) -> &str {
+    run_id
+        .match_indices(':')
+        .nth(1)
+        .map_or(run_id, |(end, _)| &run_id[..end])
+}
+
 /// Whether `taps` holds a stop of the op of `run_id`, or of the op that
 /// started that run.
 fn halts(taps: &Taps, run_id: &str) -> bool {
@@ -511,7 +523,7 @@ impl LiveSink for Live {
     fn send(&self, event: &LiveEvent) {
         let (LiveEvent::Start { run_id, .. } | LiveEvent::Delta { run_id, .. }) = event;
         if matches!(event, LiveEvent::Start { .. }) {
-            self.calls_model(run_id);
+            self.works(run_id);
         }
         // Every run leaves its text in the traces, watched or not.
         #[cfg(feature = "self-debug")]
@@ -665,6 +677,17 @@ mod tests {
         assert!(!live.take_halt(), "one stop interrupts once");
         live.rests();
         assert_eq!(live.running(), None);
+    }
+
+    #[test]
+    fn a_tool_call_names_the_op_before_a_model_call_does() {
+        let live = Live::default();
+        live.works("a:s1:d1");
+        assert_eq!(live.running().unwrap().run, "a:s1", "a child goes on first");
+        assert!(live.stop_run("a:s1"));
+        live.send(&start("a:s1"));
+        assert_eq!(live.refusal("a:s1"), Some(STOPPED), "the stop stays");
+        assert!(live.take_halt());
     }
 
     #[test]

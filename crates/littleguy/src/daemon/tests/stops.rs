@@ -267,3 +267,39 @@ async fn the_owner_stops_the_work_after_an_approval() {
     assert_eq!(model.calls(), 3);
     assert_eq!(model.saw.lock().unwrap()[0].message_id, None);
 }
+
+/// An approved call runs before the next model call, and it can take
+/// minutes. The owner sees that work and stops it while the call runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_stops_the_work_while_the_approved_call_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Busy::new(Then::ReadsLater, false);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let backend = Arc::new(CountingBackend {
+        gate: Some(Arc::clone(&gate)),
+        ..CountingBackend::default()
+    });
+    let config = sandbox_config(None, 3600);
+    let (mut daemon, _clock) = Box::pin(noon(dir.path(), config, &backend, &model)).await;
+    model.starts(&daemon);
+    let asked = daemon.handle_request(UID, request("p-2", "work")).await;
+    let Response::Waiting { approval, .. } = asked else {
+        panic!("the code waits: {asked:?}");
+    };
+    let live = daemon.live();
+    let owner = async {
+        while backend.runs.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let op = live.running();
+        let stopped = op.as_ref().is_some_and(|op| live.stop_run(&op.run));
+        gate.add_permits(1);
+        (op, stopped)
+    };
+    let approve = daemon.handle_request(UID, Request::Approve { id: approval });
+    let (_, (op, stopped)) = tokio::join!(approve, owner);
+    assert!(op.is_some(), "the approved call is work of the op");
+    assert!(stopped);
+    // The code, a turn whose call fails, and the turn that ends.
+    assert_eq!(model.calls(), 3);
+}

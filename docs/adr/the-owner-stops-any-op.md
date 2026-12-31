@@ -19,8 +19,9 @@ beside the loop, and the engine takes no signal during a drive
 ## Decision
 
 - **`running` says what runs now.** The live taps note the run id at the
-  start of each model call of the assistant. The note goes when the drive
-  ends. The answer has the run id, the tool call that runs, and the message
+  start of each model call and each tool call of the assistant. An approved
+  tool call runs before the next model call, and it can take minutes. The note
+  goes when the drive ends. The answer has the run id, the tool call that runs, and the message
   id when a message started the op. A child run is a part of its op.
 - **`stop_run` stops the run that it names, and no other.** An op can end
   between the look of the owner and the press. The next op then goes on,

@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use littleguy_core::thread_model::ThreadModel;
-use littleguy_core::{MessageId, SubthreadId};
+use littleguy_core::{MessageId, OpRunId, SubthreadId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
@@ -173,7 +173,7 @@ pub enum Request {
     /// on. Only the owner may.
     StopRun {
         /// The `run` of the op.
-        run: String,
+        run: OpRunId,
     },
     /// A command that the owner typed in an editor, such as `/ahead 12`.
     /// The daemon runs the owner request that it names, and answers with a
@@ -2557,7 +2557,7 @@ pub enum SubthreadOpener {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunningOp {
     /// Its run id, for [`Request::StopRun`].
-    pub run: String,
+    pub run: OpRunId,
     /// When it started, or went on after a decision, in epoch milliseconds.
     pub since_ms: i64,
     /// The tool call that it runs, as one short line such as `Running cargo
@@ -4853,7 +4853,7 @@ mod tests {
             (Request::Running, r#"{"kind":"running"}"#),
             (
                 Request::StopRun {
-                    run: String::from("a:s1"),
+                    run: OpRunId::new("a:s1").unwrap(),
                 },
                 r#"{"kind":"stop_run","run":"a:s1"}"#,
             ),
@@ -4863,7 +4863,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<Request>(text).unwrap(), request);
         }
         let op = RunningOp {
-            run: String::from("a:s1"),
+            run: OpRunId::new("a:s1").unwrap(),
             since_ms: 30,
             about: None,
             message_id: None,

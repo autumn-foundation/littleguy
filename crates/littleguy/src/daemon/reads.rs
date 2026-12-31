@@ -722,7 +722,7 @@ impl View {
     }
 
     /// Stops the op of `run`, when it runs now.
-    fn stop_run(&self, run: &str) -> Response {
+    fn stop_run(&self, run: &littleguy_core::OpRunId) -> Response {
         Response::Stopped {
             stopped: self.live.stop_run(run),
         }

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use autumn_harvest_agent::{LiveEvent, LiveSink};
+use littleguy_core::OpRunId;
 use tokio::sync::mpsc;
 
 use crate::protocol::Response;
@@ -104,7 +105,7 @@ struct Taps {
     /// The op of the assistant that runs now, whatever started it.
     op: Option<Op>,
     /// The run of the op that the owner stopped by its run id.
-    halted: Option<String>,
+    halted: Option<OpRunId>,
 }
 
 /// An op of the assistant that runs: a message, a heartbeat, a wake, or
@@ -112,7 +113,7 @@ struct Taps {
 #[derive(Debug)]
 struct Op {
     /// Its run id.
-    run: String,
+    run: OpRunId,
     /// When its first model call or tool call of this drive started, in
     /// epoch milliseconds.
     since_ms: i64,
@@ -298,11 +299,14 @@ impl Live {
     /// runs before the next model call. A child run is a part of the op that
     /// started it, and it can go on first after a decision.
     pub(crate) fn works(&self, run_id: &str) {
-        let run = op_of(run_id);
+        // The engine makes each run id, so a bad one does not occur.
+        let Ok(run) = OpRunId::of(run_id) else {
+            return;
+        };
         let mut taps = self.taps();
         if taps.op.as_ref().is_none_or(|op| op.run != run) {
             taps.op = Some(Op {
-                run: run.to_owned(),
+                run,
                 since_ms: jiff::Timestamp::now().as_millisecond(),
             });
         }
@@ -313,13 +317,13 @@ impl Live {
     pub fn running(&self) -> Option<crate::protocol::RunningOp> {
         let taps = self.taps();
         let op = taps.op.as_ref()?;
-        let ours = taps.run == Run::Id(op.run.clone());
+        let ours = matches!(&taps.run, Run::Id(id) if id == op.run.as_str());
         let running = crate::protocol::RunningOp {
             run: op.run.clone(),
             since_ms: op.since_ms,
             about: None,
             message_id: taps.current.clone().filter(|_| ours),
-            stopping: halts(&taps, &op.run),
+            stopping: halts(&taps, op.run.as_str()),
         };
         drop(taps);
         #[cfg(feature = "thread-steps")]
@@ -333,14 +337,14 @@ impl Live {
     /// Stops the op of `run`, when it runs now, whatever started it (ADR
     /// `the-owner-stops-any-op`). Returns whether it ran. Another op that
     /// runs by now goes on: the owner did not see that one.
-    pub fn stop_run(&self, run: &str) -> bool {
+    pub fn stop_run(&self, run: &OpRunId) -> bool {
         let mut taps = self.taps();
-        if taps.op.as_ref().is_none_or(|op| op.run != run) {
+        if taps.op.as_ref().is_none_or(|op| op.run != *run) {
             return false;
         }
-        taps.halted = Some(run.to_owned());
+        taps.halted = Some(run.clone());
         #[cfg(feature = "acp")]
-        if taps.run == Run::Id(run.to_owned()) {
+        if matches!(&taps.run, Run::Id(id) if id == run.as_str()) {
             self.end_calls(&mut taps);
         }
         drop(taps);
@@ -353,7 +357,7 @@ impl Live {
     pub(crate) fn take_halt(&self) -> bool {
         let mut taps = self.taps();
         let halted = taps.halted.take();
-        halted.is_some() && halted.as_deref() == taps.op.as_ref().map(|op| op.run.as_str())
+        halted.is_some() && halted.as_ref() == taps.op.as_ref().map(|op| &op.run)
     }
 
     /// The drive ended, so no op runs.
@@ -482,16 +486,6 @@ impl Live {
     }
 }
 
-/// The run of the op that `run_id` is a part of. The engine names an op
-/// `<incarnation>:s<n>`, and each run below it adds a part. An incarnation
-/// is a UUID, so it holds no colon.
-fn op_of(run_id: &str) -> &str {
-    run_id
-        .match_indices(':')
-        .nth(1)
-        .map_or(run_id, |(end, _)| &run_id[..end])
-}
-
 /// Whether `taps` holds a stop of the op of `run_id`, or of the op that
 /// started that run.
 fn halts(taps: &Taps, run_id: &str) -> bool {
@@ -500,8 +494,8 @@ fn halts(taps: &Taps, run_id: &str) -> bool {
         return true;
     }
     taps.halted
-        .as_deref()
-        .is_some_and(|run| starts(run, run_id))
+        .as_ref()
+        .is_some_and(|run| starts(run.as_str(), run_id))
 }
 
 /// A tool call that runs until this drops.
@@ -651,6 +645,10 @@ mod tests {
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 
+    fn op(run: &str) -> OpRunId {
+        OpRunId::new(run).unwrap()
+    }
+
     fn start(run: &str) -> LiveEvent {
         LiveEvent::Start {
             run_id: run.to_owned(),
@@ -662,13 +660,13 @@ mod tests {
     fn a_stop_by_run_takes_the_op_and_what_it_started() {
         let live = Live::default();
         assert_eq!(live.running(), None);
-        assert!(!live.stop_run("a:s1"), "nothing runs");
+        assert!(!live.stop_run(&op("a:s1")), "nothing runs");
         live.send(&start("a:s1"));
         live.send(&start("a:s1:scout"));
-        assert_eq!(live.running().unwrap().run, "a:s1", "a child is no op");
-        assert!(!live.stop_run("a:s2"));
+        assert_eq!(live.running().unwrap().run, op("a:s1"), "a child is no op");
+        assert!(!live.stop_run(&op("a:s2")));
         assert_eq!(live.refusal("a:s1"), None);
-        assert!(live.stop_run("a:s1"));
+        assert!(live.stop_run(&op("a:s1")));
         assert!(live.running().unwrap().stopping);
         assert_eq!(live.refusal("a:s1"), Some(STOPPED));
         assert_eq!(live.refusal("a:s1:scout"), Some(STOPPED));
@@ -683,8 +681,12 @@ mod tests {
     fn a_tool_call_names_the_op_before_a_model_call_does() {
         let live = Live::default();
         live.works("a:s1:d1");
-        assert_eq!(live.running().unwrap().run, "a:s1", "a child goes on first");
-        assert!(live.stop_run("a:s1"));
+        assert_eq!(
+            live.running().unwrap().run,
+            op("a:s1"),
+            "a child goes on first"
+        );
+        assert!(live.stop_run(&op("a:s1")));
         live.send(&start("a:s1"));
         assert_eq!(live.refusal("a:s1"), Some(STOPPED), "the stop stays");
         assert!(live.take_halt());
@@ -694,7 +696,7 @@ mod tests {
     fn a_stop_of_an_op_that_ended_interrupts_no_later_one() {
         let live = Live::default();
         live.send(&start("a:s1"));
-        assert!(live.stop_run("a:s1"));
+        assert!(live.stop_run(&op("a:s1")));
         live.send(&start("a:s2"));
         assert!(!live.running().unwrap().stopping);
         assert_eq!(live.refusal("a:s2"), None);
@@ -713,7 +715,7 @@ mod tests {
         );
         live.expect("a:s2");
         live.send(&start("a:s2"));
-        let op = live.running().unwrap();
-        assert_eq!(op.message_id.as_deref(), Some("m-1"));
+        let now = live.running().unwrap();
+        assert_eq!(now.message_id.as_deref(), Some("m-1"));
     }
 }

@@ -66,7 +66,10 @@ impl Busy {
     fn owner(&self) {
         let live = self.live.get().unwrap();
         let op = live.running().unwrap();
-        assert!(!live.stop_run("another:s1"), "another op is not this one");
+        assert!(
+            !live.stop_run(&littleguy_core::OpRunId::new("another:s1").unwrap()),
+            "another op is not this one"
+        );
         if self.stops {
             assert!(live.stop_run(&op.run));
             assert!(live.running().unwrap().stopping);

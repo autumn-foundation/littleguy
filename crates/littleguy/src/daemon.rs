@@ -6114,11 +6114,9 @@ async fn serve(
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(stop);
-    if let Err(error) = daemon.listens() {
-        stop_tasks(tasks).await;
-        return Err(error);
-    }
-    loop {
+    // A failure runs no job, and takes the same way out as a stop.
+    let begun = daemon.listens();
+    while begun.is_ok() {
         tokio::select! {
             queued = rx.recv() => {
                 let Some(queued) = queued else { break };
@@ -6181,7 +6179,7 @@ async fn serve(
     if let Some(connections) = daemon.connections.take() {
         connections.stop().await;
     }
-    Ok(())
+    begun
 }
 
 /// Asks the daemon for the cursors of `service`.

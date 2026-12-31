@@ -1178,3 +1178,37 @@ async fn an_undone_wake_that_was_due_asks_no_model() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_workspace_lost_during_approval_needs_only_one_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        file("f1", "lost.md", "tea"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let paused = daemon.handle_request(UID, request("u-1", "save")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    drop(daemon);
+    std::fs::remove_dir_all(crate::tools::workspace_for(&dir.path().join("lg.db"))).unwrap();
+
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.know_marks().await.unwrap();
+    daemon
+        .handle_request(
+            UID,
+            Request::Deny {
+                id: 1,
+                reason: None,
+            },
+        )
+        .await;
+    *model.replies.lock().unwrap() = [file("f2", "new.md", "coffee"), done()].into();
+    let saved = daemon
+        .handle_request(UID, request("u-2", "save again"))
+        .await;
+    assert_eq!(reply_text(&saved), "Done.");
+    assert_eq!(files(&mut daemon).await, held([("new.md", "coffee")]));
+}

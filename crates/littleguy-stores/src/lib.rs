@@ -949,6 +949,7 @@ impl From<rusqlite::Error> for StoreError {
 const TABLES: &[&str] = &[
     "memory_scopes",
     "memory_edits",
+    "mirror_changes",
     "episode_logs",
     "sent_reports",
     "episode_clears",

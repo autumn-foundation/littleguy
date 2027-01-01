@@ -24,7 +24,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
 use littleguy_core::call_key;
-use littleguy_core::refusal::as_refusal;
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::patches::{NewPatch, Patch, PatchFor, PatchStatus};
 use serde_json::{Value, json};
@@ -714,11 +714,11 @@ fn read_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
             let patches = Arc::clone(&shared);
             async move {
                 let id = littleguy_core::tool_args::whole(&input["id"])
-                    .ok_or_else(|| refuse("`id` must be a whole number"))?;
+                    .ok_or_else(|| refused("`id` must be a whole number"))?;
                 let patch = patches
                     .stores
                     .patch(id)?
-                    .ok_or_else(|| refuse(format!("there is no patch {id}")))?;
+                    .ok_or_else(|| refused(format!("there is no patch {id}")))?;
                 Ok(patches.entry(&patch, true))
             }
         },

@@ -281,6 +281,10 @@ pub fn summary(
             "at_least": gate.at_least,
             "timeout_ms": u64::try_from(gate.timeout.as_millis()).unwrap_or(u64::MAX),
         })),
+        // The Reflexes page shows each one with its numbers (ADR
+        // `a-reflex-answers-a-move`). The name is the one of the config
+        // table: `reflexes` marks a result as outside text.
+        "reflex": config.reflex.iter().map(|reflex| reflex.name.as_str()).collect::<Vec<_>>(),
         "model": {
             "provider": config.model.provider.map(|provider| format!("{provider:?}").to_lowercase()),
             "name": config.model.name,

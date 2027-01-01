@@ -43,11 +43,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The boundary check compares with the parent commit, which is the
+          # base of a pull request.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
       - name: Check the format
         run: cargo xtask fmt
+      - name: No new code of a control plane
+        run: cargo xtask boundary --base HEAD^1
       - name: Clippy, pedantic and nursery, warnings denied
         run: cargo xtask clippy
       - name: Shipped code uses each dependency
@@ -101,6 +107,20 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: cargo xtask windows
+
+  laptop:
+    name: Laptop (macOS)
+    runs-on: macos-26
+    # It builds every crate with all features, DuckDB included. There is no
+    # room for one more build cache, so each run is cold.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: Build lg with all features, and start it with no control plane
+        run: cargo xtask laptop
 
   features:
     name: Feature matrix (${{ matrix.shard }}/3)

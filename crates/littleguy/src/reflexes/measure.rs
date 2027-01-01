@@ -1,28 +1,73 @@
-//! Whether the index reflex speaks in an op, and what the log keeps of it
-//! (ADR `a-reflex-answers-a-move`).
+//! Whether a reflex speaks in an op, and what the log keeps of it (ADR
+//! `a-reflex-answers-a-move`).
 //!
-//! One op in four is held back: the reflex matches and stays silent. A
-//! good text makes the next search for a name in the same op needless. So
-//! the log counts the later searches of both groups, and
+//! One op in four is held back: the reflex matches and stays silent. Each
+//! reflex says what should come after its text, or what should no longer
+//! come. The log counts that thing in both groups, and
 //! [`littleguy_core::reflex_verdict`] compares them.
 
 use std::sync::Arc;
 
-use littleguy_core::reflex_verdict::{Act, HOLD_OUT, Switch, act, held_back, verdict};
+use littleguy_core::reflex_rules::Reflex;
+use littleguy_core::reflex_verdict::{Act, Arms, HOLD_OUT, Switch, act, held_back, verdict};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::reflex_log::Said;
+use littleguy_stores::reflex_log::{Said, Standing};
 
-/// The name of the index reflex.
-pub const NAME: &str = "index";
+/// A reflex as the log knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measured<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// The version of its rule. A new version gets its own measure.
+    pub version: u32,
+    /// Whether the thing that the log counts should come. Else it should
+    /// stay away.
+    pub wants_it: bool,
+}
 
-/// The version of its text. Raise it when the text changes, so the new
-/// text gets its own measure.
-pub const VERSION: u32 = 1;
+/// The index reflex that is built in. Raise its version when its text
+/// changes.
+#[cfg(feature = "index-reflex")]
+pub const INDEX: Measured<'static> = Measured {
+    name: "index",
+    version: 1,
+    wants_it: false,
+};
 
-/// The measure of the index reflex.
+/// The version of `reflex`: a hash of everything that it does.
+#[must_use]
+pub fn version(reflex: &Reflex) -> u32 {
+    let hash = crate::fnv::fnv1a(&reflex.words());
+    u32::try_from(hash >> 32).unwrap_or_default()
+}
+
+impl<'a> Measured<'a> {
+    /// `reflex` with its [`version`].
+    #[must_use]
+    pub const fn of(reflex: &'a Reflex, version: u32) -> Self {
+        Self {
+            name: reflex.name.as_str(),
+            version,
+            wants_it: reflex.expect.wants_it(),
+        }
+    }
+
+    /// The arms of `standing`, which count the ops that went as the reflex
+    /// expects. The log counts the ops where the thing never came.
+    #[must_use]
+    pub const fn arms(&self, standing: &Standing) -> Arms {
+        if self.wants_it {
+            standing.arms.turned()
+        } else {
+            standing.arms
+        }
+    }
+}
+
+/// The measure of the reflexes.
 #[derive(Clone)]
 pub struct Measure {
-    /// `None` in a daemon with no stores. The reflex then always speaks.
+    /// `None` in a daemon with no stores. A reflex then always speaks.
     stores: Option<Arc<SqliteStores>>,
 }
 
@@ -41,17 +86,34 @@ impl Measure {
         Self { stores }
     }
 
-    /// What the reflex does with a search for a name in `run`. The search
-    /// also counts as a later one of an earlier text in the run.
+    /// Counts the thing that `reflex` looks for, in `run`. Only a thing
+    /// after a text counts.
+    pub fn came(&self, reflex: &Measured<'_>, run: &str) {
+        let Some(stores) = &self.stores else { return };
+        let noted = stores
+            .reflex_in_run(reflex.name, reflex.version, run, now_ms())
+            .and_then(|(_, texts)| {
+                if texts.own == 0 {
+                    return Ok(());
+                }
+                stores.reflex_came_later(reflex.name, run)
+            });
+        if let Err(error) = noted {
+            tracing::warn!(%error, reflex = reflex.name, "the reflex log took no later call");
+        }
+    }
+
+    /// What `reflex` does with a match in `run`. `before` counts the texts
+    /// of this call that the log does not hold yet.
     ///
     /// The reflex rests when the log does not answer, because the owner can
     /// have turned it off.
     #[must_use]
-    pub fn search(&self, run: &str) -> Act {
+    pub fn act(&self, reflex: &Measured<'_>, run: &str, before: u32) -> Act {
         let Some(stores) = &self.stores else {
-            return Act::Speak;
+            return act(Switch::Kept, verdict(Arms::default()), false, false, before);
         };
-        let read = stores.reflex_in_run(NAME, VERSION, run, now_ms());
+        let read = stores.reflex_in_run(reflex.name, reflex.version, run, now_ms());
         let (standing, texts) = match read {
             Ok(read) => read,
             Err(error) => {
@@ -59,31 +121,26 @@ impl Measure {
                 return Act::Rest;
             }
         };
-        if texts > 0
-            && let Err(error) = stores.reflex_came_later(NAME, run)
-        {
-            tracing::warn!(%error, "the reflex log did not take a later search");
-        }
-        let held = standing.switch != Switch::Kept && held(run);
+        let held = standing.switch != Switch::Kept && held(reflex.name, run);
         act(
             standing.switch,
-            verdict(standing.arms),
+            verdict(reflex.arms(&standing)),
             held,
-            // The index keeps the names that a run asked about.
+            // Each reflex keeps the subjects of a run itself.
             false,
-            texts,
+            texts.all.saturating_add(before),
         )
     }
 
-    /// Records a text of `chars` characters that `run` got, or that `act`
-    /// held back.
-    pub fn said(&self, run: &str, act: Act, chars: usize) {
+    /// Records a text of `chars` characters that `run` got from `reflex`, or
+    /// that `act` held back.
+    pub fn said(&self, reflex: &Measured<'_>, run: &str, act: Act, chars: usize) {
         let Some(stores) = &self.stores else { return };
         let held = act == Act::Hold;
         let said = Said {
             at_ms: now_ms(),
-            reflex: NAME,
-            version: VERSION,
+            reflex: reflex.name,
+            version: reflex.version,
             run,
             held,
             chars: if held { 0 } else { chars },
@@ -99,10 +156,10 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-/// Whether `run` is one of the ops that are held back. A retry of the op
-/// gets the same answer.
-fn held(run: &str) -> bool {
-    let hash = crate::fnv::fnv1a(&format!("{NAME}\n{run}"));
+/// Whether `reflex` is held back in `run`. A retry of the op gets the same
+/// answer, and each reflex holds back other ops.
+fn held(reflex: &str, run: &str) -> bool {
+    let hash = crate::fnv::fnv1a(&format!("{reflex}\n{run}"));
     // The low bits of this hash depend on the low bits of the text only.
     held_back(hash ^ (hash >> 32), HOLD_OUT)
 }
@@ -111,12 +168,21 @@ fn held(run: &str) -> bool {
 pub mod tests {
     use super::*;
 
-    /// The first runs `r0`, `r1`, ... of each arm: shown, then held back.
-    pub fn runs(shown: usize, back: usize) -> (Vec<String>, Vec<String>) {
+    const fn reflex(wants_it: bool) -> Measured<'static> {
+        Measured {
+            name: "index",
+            version: 7,
+            wants_it,
+        }
+    }
+
+    /// The first runs `r0`, `r1`, ... of each arm of `reflex`: shown, then
+    /// held back.
+    pub fn runs(reflex: &str, shown: usize, back: usize) -> (Vec<String>, Vec<String>) {
         let of = |arm: bool, most: usize| {
             (0..)
                 .map(|n| format!("r{n}"))
-                .filter(|run| held(run) == arm)
+                .filter(|run| held(reflex, run) == arm)
                 .take(most)
                 .collect()
         };
@@ -125,62 +191,81 @@ pub mod tests {
 
     #[test]
     fn about_one_run_in_four_is_held_back() {
-        let back = (0..4_000).filter(|n| held(&format!("run-{n}"))).count();
-        assert!((900..1_100).contains(&back), "{back}");
+        let back = |reflex| {
+            (0..4_000)
+                .filter(|n| held(reflex, &format!("run-{n}")))
+                .count()
+        };
+        for reflex in ["index", "linker-fails"] {
+            assert!((900..1_100).contains(&back(reflex)), "{}", back(reflex));
+        }
     }
 
     #[test]
-    fn with_no_stores_the_reflex_always_speaks() {
+    fn with_no_stores_a_reflex_always_speaks() {
         let measure = Measure::new(None);
         for n in 0..20 {
-            assert_eq!(measure.search(&format!("r{n}")), Act::Speak);
+            assert_eq!(measure.act(&reflex(false), &format!("r{n}"), 0), Act::Speak);
         }
-        measure.said("r1", Act::Speak, 4);
+        assert_eq!(measure.act(&reflex(false), "r1", 3), Act::Rest);
+        measure.came(&reflex(false), "r1");
+        measure.said(&reflex(false), "r1", Act::Speak, 4);
     }
 
     #[test]
     fn an_op_gets_three_texts_at_most_and_the_switch_wins() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let measure = Measure::new(Some(Arc::clone(&stores)));
-        let (shown, back) = runs(1, 1);
-        for _ in 0..3 {
-            assert_eq!(measure.search(&shown[0]), Act::Speak);
-            measure.said(&shown[0], Act::Speak, 10);
+        let reflex = reflex(false);
+        let (shown, back) = runs("index", 1, 1);
+        let other = Measured {
+            name: "other",
+            ..reflex
+        };
+        // The texts of each reflex count.
+        for one in [&reflex, &other, &reflex] {
+            assert_eq!(measure.act(&reflex, &shown[0], 0), Act::Speak);
+            measure.said(one, &shown[0], Act::Speak, 10);
         }
-        assert_eq!(measure.search(&shown[0]), Act::Rest);
-        assert_eq!(measure.search(&back[0]), Act::Hold);
-        stores.set_reflex(NAME, Switch::Kept).unwrap();
-        assert_eq!(measure.search(&back[0]), Act::Speak);
-        stores.set_reflex(NAME, Switch::Off).unwrap();
-        assert_eq!(measure.search(&back[0]), Act::Rest);
+        assert_eq!(measure.act(&reflex, &shown[0], 0), Act::Rest);
+        assert_eq!(measure.act(&reflex, &back[0], 0), Act::Hold);
+        stores.set_reflex("index", Switch::Kept).unwrap();
+        assert_eq!(measure.act(&reflex, &back[0], 0), Act::Speak);
+        assert_eq!(measure.act(&reflex, &back[0], 3), Act::Rest);
+        stores.set_reflex("index", Switch::Off).unwrap();
+        assert_eq!(measure.act(&reflex, &back[0], 0), Act::Rest);
     }
 
     #[test]
     fn a_text_that_changes_nothing_goes_quiet() {
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let measure = Measure::new(Some(Arc::clone(&stores)));
-        let (shown, back) = runs(21, 20);
-        for (run, held) in shown[1..]
-            .iter()
-            .map(|run| (run, false))
-            .chain(back.iter().map(|run| (run, true)))
-        {
-            stores
-                .record_reflex(&Said {
-                    at_ms: 0,
-                    reflex: NAME,
-                    version: VERSION,
-                    run,
-                    held,
-                    chars: 1,
-                })
-                .unwrap();
+        for wants_it in [false, true] {
+            let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+            let measure = Measure::new(Some(Arc::clone(&stores)));
+            let reflex = reflex(wants_it);
+            let (shown, back) = runs("index", 21, 20);
+            for (run, held) in shown[1..]
+                .iter()
+                .map(|run| (run, false))
+                .chain(back.iter().map(|run| (run, true)))
+            {
+                stores
+                    .record_reflex(&Said {
+                        at_ms: 0,
+                        reflex: reflex.name,
+                        version: reflex.version,
+                        run,
+                        held,
+                        chars: 1,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(measure.act(&reflex, &shown[0], 0), Act::Rest);
+            // The thing comes in the group that the reflex wants it in, and
+            // in no other: it works.
+            for run in if wants_it { &shown[1..] } else { &back[..] } {
+                measure.came(&reflex, run);
+            }
+            assert_eq!(measure.act(&reflex, &shown[0], 0), Act::Speak);
         }
-        assert_eq!(measure.search(&shown[0]), Act::Rest);
-        // The held ops search again, and the others do not: it works.
-        for run in &back {
-            stores.reflex_came_later(NAME, run).unwrap();
-        }
-        assert_eq!(measure.search(&shown[0]), Act::Speak);
     }
 }

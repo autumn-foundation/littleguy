@@ -19,8 +19,8 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::model::BoxFuture;
-use autumn_harvest_agent::{AgentError, ErrorKind};
 use littleguy_core::catalog::{self as kernel, DEFAULT_LIMIT, MAX_LIMIT, MEANING_HITS};
 use serde_json::{Value, json};
 
@@ -122,9 +122,9 @@ impl ByMeaning {
     }
 }
 
-/// A tool error with `message`.
+/// The error of a discover call with `message`. Such a call changes nothing.
 fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 /// The text field `key` of `input`, when it is there.

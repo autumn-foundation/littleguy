@@ -566,7 +566,7 @@ fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
             );
         }
     }
-    let extra: Vec<&str> = ["args", "stdin", "files", "env"]
+    let extra: Vec<&str> = ["args", "stdin", "files", "env", "workspace"]
         .into_iter()
         .filter(|key| arguments.get(*key).is_some_and(|v| !v.is_null()))
         .collect();

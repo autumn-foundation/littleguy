@@ -61,6 +61,7 @@ unattended = ["workspace"]
 name = "build-fails"
 when = { move = "fails", command = "make *" }
 then = { say = "Read the first error, not the last one." }
+expect = { move = "edits" }
 
 [reversibility]
 mode = "shadow"

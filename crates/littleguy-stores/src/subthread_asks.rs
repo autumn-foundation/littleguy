@@ -364,7 +364,9 @@ impl SqliteStores {
                     |row| {
                         let before: Option<i64> = row.get(3)?;
                         let failures = before.and_then(|n| u64::try_from(n).ok());
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, failures, row.get(4)?))
+                        let segments: Option<i64> = row.get(4)?;
+                        let segments = segments.and_then(|n| u64::try_from(n).ok());
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, failures, segments))
                     },
                 )
                 .optional()?;

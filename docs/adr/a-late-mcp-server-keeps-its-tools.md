@@ -24,9 +24,13 @@ later that day, but those agents had no tool to call it with for more than
   the kept tools come from the config at each start. A list counts only for
   the same address, and the file holds a digest of the address, because a
   URL can hold a secret.
-- **A server with no last list gets three tries** of 30 seconds each when it
-  does not answer in time. The first start of an agent is the only one that
-  waits so long.
+- **With a saved list, allow two seconds in all** to connect and list
+  (#785). One full attempt could still block owner commands for 30 seconds
+  just waiting for a connection. A short refresh lets a responsive server
+  change its tools without making a slow one hold up the daemon. A server
+  that always takes longer needs a start without its saved list to refresh.
+- **A server with no saved list gets three tries** on timeout. Each try
+  allows 30 seconds to connect and another 30 seconds to list.
 - **The servers open at once.** Two servers that sleep cost the time of one.
 
 A server whose token variable is not set gives no tools, as before, because

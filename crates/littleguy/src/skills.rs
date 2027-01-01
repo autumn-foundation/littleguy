@@ -113,6 +113,15 @@ fn value(raw: &str) -> Value {
     }
 }
 
+/// The next line of `rest`, as [`str::lines`] gives it. `rest` keeps the
+/// text after it.
+fn next_line<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let end = rest.find('\n').map_or(rest.len(), |at| at + 1);
+    let (line, after) = rest.split_at(end);
+    *rest = after;
+    line.lines().next()
+}
+
 /// The skill in `text`, the content of the `SKILL.md` at `path`.
 ///
 /// # Errors
@@ -121,8 +130,9 @@ fn value(raw: &str) -> Value {
 /// description, or a name that the engine refuses.
 pub fn parse(text: &str, path: &Path) -> Result<Skill, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
+    // `rest` is the text after the lines that are read.
+    let mut rest = text;
+    if next_line(&mut rest).map(str::trim_end) != Some("---") {
         return Err(String::from(
             "the file does not start with a --- frontmatter line",
         ));
@@ -130,7 +140,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Skill, String> {
     let mut keys: BTreeMap<String, String> = BTreeMap::new();
     let mut block: Option<(String, bool, Vec<String>)> = None;
     let mut closed = false;
-    for line in lines.by_ref() {
+    while let Some(line) = next_line(&mut rest) {
         if line.trim_end() == "---" {
             closed = true;
             break;
@@ -183,7 +193,13 @@ pub fn parse(text: &str, path: &Path) -> Result<Skill, String> {
     if !closed {
         return Err(String::from("the frontmatter has no closing --- line"));
     }
-    let body = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+    // The body is long and rarely has a carriage return, so it copies whole.
+    let body = rest.trim();
+    let body = if body.contains('\r') {
+        body.replace("\r\n", "\n")
+    } else {
+        body.to_owned()
+    };
     let name = keys
         .remove("name")
         .filter(|name| !name.is_empty())
@@ -220,14 +236,35 @@ pub fn check(skill: &Skill) -> Result<(), String> {
     .map_err(|reason| format!("the engine refuses it: {reason}"))
 }
 
-/// The `SKILL.md` text of a skill.
+/// The `SKILL.md` text of a skill without a category.
+#[cfg(test)]
 #[must_use]
 pub fn render(name: &str, description: &str, body: &str, author: Option<&str>) -> String {
+    render_with_category(name, description, body, author, None)
+}
+
+fn render_with_category(
+    name: &str,
+    description: &str,
+    body: &str,
+    author: Option<&str>,
+    category: Option<&str>,
+) -> String {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\\\""));
     let mut text = format!("---\nname: {name}\ndescription: {}\n", quoted(description));
     if let Some(author) = author {
         // A write to a `String` cannot fail.
         let _ = writeln!(text, "author: {author}");
+    }
+    if let Some(category) = category {
+        if category.contains('\n') {
+            text.push_str("category: |\n");
+            for line in category.lines() {
+                let _ = writeln!(text, "  {line}");
+            }
+        } else {
+            let _ = writeln!(text, "category: '{}'", category.replace('\'', "''"));
+        }
     }
     text.push_str("---\n\n");
     text.push_str(body.trim());
@@ -260,7 +297,9 @@ pub fn load(dir: &Path) -> Result<Shelf> {
                     .is_some_and(|name| !name.starts_with('.'))
         })
         .collect();
-    folders.sort();
+    // The folders share a parent, so the order of the bytes is the order of
+    // the names. A compare of two paths walks each of their parts.
+    folders.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     for folder in folders {
         let path = folder.join(SKILL_FILE);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -317,7 +356,7 @@ pub fn write(
     }
     // The skill of the name can live in a folder of another name. Retire
     // it wherever it is, so the new file is the only one of the name.
-    retire(dir, name)?;
+    let category = retire_skill(dir, name)?.and_then(|old| old.category);
     // The folder of the name can hold a file that loads under another
     // name, or one that does not load. Shelve it too, so no file is lost.
     if path.exists() {
@@ -325,8 +364,11 @@ pub fn write(
     }
     std::fs::create_dir_all(dir.join(name))
         .with_context(|| format!("creating {}", dir.join(name).display()))?;
-    std::fs::write(&path, render(name, description, body, Some(author)))
-        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(
+        &path,
+        render_with_category(name, description, body, Some(author), category.as_deref()),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -337,15 +379,19 @@ pub fn write(
 ///
 /// Returns an error when the folder cannot be moved.
 pub fn retire(dir: &Path, name: &str) -> Result<bool> {
+    Ok(retire_skill(dir, name)?.is_some())
+}
+
+fn retire_skill(dir: &Path, name: &str) -> Result<Option<Skill>> {
     let shelf = load(dir)?;
-    let Some(skill) = shelf.skills.iter().find(|skill| skill.name == name) else {
-        return Ok(false);
+    let Some(skill) = shelf.skills.into_iter().find(|skill| skill.name == name) else {
+        return Ok(None);
     };
     let Some(folder) = skill.path.parent() else {
-        return Ok(false);
+        return Ok(None);
     };
     shelve(dir, folder, name)?;
-    Ok(true)
+    Ok(Some(skill))
 }
 
 /// The file in a retired folder that names the skill that absorbed it.
@@ -441,7 +487,10 @@ pub fn stamp(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, u64)> {
             Some((path, meta.modified().ok()?, meta.len()))
         })
         .collect();
-    stamp.sort();
+    // Each tick makes a stamp, and only asks whether it is the last one. So
+    // any fixed order does. A compare of two paths walks each of their parts,
+    // which costs more than the reads of the folder.
+    stamp.sort_unstable_by(|(a, ..), (b, ..)| a.as_os_str().cmp(b.as_os_str()));
     stamp
 }
 
@@ -573,10 +622,11 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("alpha")).unwrap();
         std::fs::write(
             dir.path().join("alpha").join(SKILL_FILE),
-            render("legacy", "Old.", "v0", None),
+            "---\nname: legacy\ndescription: Old.\ncategory: Ops\n---\nv0",
         )
         .unwrap();
         write(dir.path(), "alpha", "New.", "v1", "owner").unwrap();
+        assert_eq!(load(dir.path()).unwrap().skills[0].category, None);
         std::fs::write(dir.path().join("alpha").join(SKILL_FILE), "not a skill").unwrap();
         write(dir.path(), "alpha", "Newer.", "v2", "owner").unwrap();
         let names: Vec<String> = load(dir.path())
@@ -598,7 +648,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("aaa")).unwrap();
         std::fs::write(
             dir.path().join("aaa").join(SKILL_FILE),
-            render("deploy", "Old.", "v0", None),
+            "---\nname: deploy\ndescription: Old.\ncategory: '|Ops''''\\qa'\n---\nv0",
         )
         .unwrap();
         write(dir.path(), "deploy", "New.", "v1", "owner").unwrap();
@@ -606,6 +656,7 @@ mod tests {
         assert_eq!(shelf.invalid, []);
         assert_eq!(shelf.skills.len(), 1);
         assert_eq!(shelf.skills[0].body, "v1");
+        assert_eq!(shelf.skills[0].category.as_deref(), Some(r"|ops''\qa"));
         assert!(!dir.path().join("aaa").exists());
     }
 
@@ -621,6 +672,25 @@ mod tests {
     }
 
     #[test]
+    fn a_revision_keeps_a_block_category_inside_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "note", "Notes.", "v0", "owner").unwrap();
+        std::fs::write(
+            path,
+            "---\nname: note\ndescription: Notes.\ncategory: |\n  Notes\n  name: other\n---\nv0",
+        )
+        .unwrap();
+        write(dir.path(), "note", "Notes.", "v1", "littleguy").unwrap();
+        let shelf = load(dir.path()).unwrap();
+        assert_eq!(shelf.skills[0].name, "note");
+        assert_eq!(shelf.skills[0].body, "v1");
+        assert_eq!(
+            shelf.skills[0].category.as_deref(),
+            Some("notes\nname: other")
+        );
+    }
+
+    #[test]
     fn a_category_is_read_in_lower_case() {
         let text =
             "---\nname: surrogate\ndescription: Build a surrogate.\ncategory: Physics \n---\nBody";
@@ -632,6 +702,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(none.category, None);
+    }
+
+    proptest::proptest! {
+        /// The body is the lines after the frontmatter, as a join of them
+        /// gives it.
+        #[test]
+        fn a_body_is_its_lines(body in "([ -~é]|\r|\n|\r\n|---|\t){0,60}") {
+            let text = format!("---\r\nname: a\ndescription: b\n---\n{body}");
+            let joined = body.lines().collect::<Vec<_>>().join("\n");
+            let skill = parse(&text, &at()).unwrap();
+            proptest::prop_assert_eq!(skill.body, joined.trim());
+        }
+
+        #[test]
+        fn the_next_lines_are_the_lines(text in "([a-z ]|\r|\n|\r\n){0,40}") {
+            let mut rest = text.as_str();
+            let lines: Vec<&str> = std::iter::from_fn(|| next_line(&mut rest)).collect();
+            proptest::prop_assert_eq!(lines, text.lines().collect::<Vec<_>>());
+        }
+    }
+
+    /// The order of the folders decides which of two skills of one name
+    /// loads.
+    #[test]
+    fn the_folders_load_in_the_order_of_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["b", "a-b", "a", "a.b", "ab", "a0"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            let text = render("same", folder, "Step.", None);
+            std::fs::write(dir.path().join(folder).join(SKILL_FILE), text).unwrap();
+        }
+        let shelf = load(dir.path()).unwrap();
+        assert_eq!(shelf.skills[0].description, "a");
+        let mut sorted: Vec<PathBuf> = shelf.invalid.iter().map(|file| file.path.clone()).collect();
+        sorted.sort();
+        let found: Vec<PathBuf> = shelf.invalid.into_iter().map(|file| file.path).collect();
+        assert_eq!(found, sorted);
+    }
+
+    #[test]
+    fn a_folder_that_did_not_change_keeps_its_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["beta", "alpha", "alpha-two"] {
+            write(dir.path(), name, "One.", "v1", "mark").unwrap();
+        }
+        assert_eq!(stamp(dir.path()), stamp(dir.path()));
+        assert_eq!(stamp(dir.path()).len(), 3);
     }
 
     #[test]

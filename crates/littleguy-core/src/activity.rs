@@ -54,6 +54,9 @@ fn words(tool: &str) -> Option<(&'static str, Subject)> {
         "search_notes" => ("Searching notes for", Key("query")),
         "recall" => ("Searching memory for", Key("query")),
         "memory" => ("Updating memory", Nowhere),
+        "note" => ("Updating notes", Nowhere),
+        "read_main_chat" => ("Reading the main chat", Nowhere),
+        "list_plans" => ("Checking plans", Nowhere),
         "save_progress" => ("Saving progress notes", Nowhere),
         "update_plan" => ("Updating its plan", Nowhere),
         "now" => ("Checking the time", Nowhere),
@@ -184,6 +187,9 @@ mod tests {
     #[test]
     fn a_known_tool_says_what_it_does() {
         for (tool, input, line) in [
+            ("note", json!({"name": "private"}), "Updating notes"),
+            ("read_main_chat", json!({}), "Reading the main chat"),
+            ("list_plans", json!({"goal": 1}), "Checking plans"),
             (
                 "read_file",
                 json!({"path": "src/main.rs"}),

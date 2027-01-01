@@ -880,7 +880,9 @@ deliver = "web"                 # the default; or "discord:<id>" or "slack:<id>"
 A tick runs with no one present. Its own bookkeeping persists: it can
 file ideas, add notes to them, conclude them, propose goals and book wakes. By
 default the workspace is read-only on a tick: `write_file` and `delete_file` are
-refused there, and the refusal says which grant would allow them. One
+refused there. The refusal the model sees names the grant that would allow
+them. The same rule applies to `take_thread_files` when a side thread reports
+back: by default the files wait in the thread until you write again. One
 table decides what a run with no one present may do
 ([ADR](docs/adr/one-permission-model.md)). With
 `[permissions] unattended = ["workspace"]`, a tick may change the files of its
@@ -1722,8 +1724,24 @@ tools = ["search", "append"]            # keep only these
 timeout_secs = 60                       # the bound on one call
 ```
 
-A server that does not start costs only its own tools, and the log says
-why. You set the labels and the effect, not the server. Label a server
+`lg serve` asks all servers for their tools in parallel and saves the lists
+in `mcp-tools.json` beside the database. On restart it gives each server
+with a saved list at the same address two seconds to connect and list its
+tools. If that fails, the log says why and the assistant keeps the saved
+tools. After a timeout, the first call opens a new connection. A tool the
+server dropped can still appear until the next successful refresh.
+
+A server that always needs more than two seconds, including one that waits
+for the ten-second legacy handshake fallback, can keep an old list across
+restarts. To force a full refresh, stop the daemon, move `mcp-tools.json`
+aside and start again. This skips the saved lists for **all** servers.
+
+Without a saved list, a server gets up to three tries on timeout. Each try
+allows 30 seconds to connect and another 30 seconds to list tools. If all
+fail, that server gives no tools. An unset bearer token variable also
+leaves the server without tools, even with a saved list.
+
+You set the labels and the effect, not the server. Label a server
 `untrusted_input` when strangers can write what it returns, such as mail or
 issues. Label it `private_data` when it returns what only you should see.
 
@@ -2224,7 +2242,7 @@ thread off the list and keeps its turns.
 lg threads new "Sort the docs"   # opens a thread and prints its number
 lg chat --thread 1 "Start with the README"
 lg threads                       # each thread and what it does now
-lg threads show 1                # its turns
+lg threads show 1                # finished turns or first-turn status
 lg threads archive 1             # lg threads restore 1 brings it back
 ```
 
@@ -2245,9 +2263,19 @@ cannot run, such as one with no key, opens no thread
 thread shows its cost so far
 ([ADR](docs/adr/a-side-thread-shows-its-cost.md)).
 
+Ask the main chat to pass a message on, and it writes to the threads that you
+name: "tell each open thread of littleguy to pull main". It does so only when
+you ask, never on a heartbeat. Each thread answers in its own chat
+([ADR](docs/adr/the-main-chat-writes-to-the-threads-of-the-owner.md)).
+
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).
+
+When a heartbeat finds more than one goal due, `lg` tells it to give the long
+ones to side threads, so that they run at the same time. The littleguy decides
+which ones, and the report of each thread wakes the main chat
+([ADR](docs/adr/a-heartbeat-hands-goals-to-threads.md)).
 
 With an `approver` in `[approvals]`, a thread that waits asks there too. The
 direct message names the thread and has the same buttons, and a press works

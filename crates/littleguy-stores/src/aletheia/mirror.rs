@@ -309,11 +309,7 @@ impl AletheiaStores {
                 label: Some(kind.label()),
                 as_of: None,
             };
-            let hits = self
-                .db
-                .semantic_search(search)
-                .await
-                .map_err(|e| agent(&e))?;
+            let hits = self.db.recall_search(search).await.map_err(|e| agent(&e))?;
             // The index gives the closest first. A score of zero or less
             // shares no meaning, so it ends the search.
             let exhausted = hits.len() < want || hits.iter().any(|hit| hit.score <= 0.0);

@@ -316,6 +316,31 @@ async fn a_reload_in_the_middle_of_a_turn_moves_its_request() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_new_approver_gets_a_pending_main_chat_request_once() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, approver_file("42")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let daemon = open_asking(dir.path(), &config, &backend).with_config_file(file.clone(), None);
+    serving_with(dir.path(), daemon, links(&fake), |handle| async move {
+        online(&fake).await;
+        let id = approval_of(&ask(&handle, request("c-main", "run echo hi")).await);
+        assert_eq!(asked_in(&fake, 1), id);
+        for approver in ["44", "42"] {
+            std::fs::write(&file, approver_file(approver)).unwrap();
+            let answer = ask(&handle, Request::Reload).await;
+            assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+            handle.tick().await.unwrap();
+            assert_eq!(asked_in(&fake, 2), id);
+            assert_eq!(fake.sent()[1].channel_id, "dm44");
+        }
+    })
+    .await;
+}
+
 /// A caller can hold a thread open over a reload, and the thread keeps the
 /// config that it asked under. The approver is the one of now.
 #[tokio::test(flavor = "multi_thread")]
@@ -337,6 +362,10 @@ async fn a_person_who_is_no_longer_the_approver_decides_nothing() {
         std::fs::write(&file, approver_file("44")).unwrap();
         let answer = ask(&handle, Request::Reload).await;
         assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        assert!(fake.wait_for(SOON, |f| f.sent().len() == 2).await);
+        assert_eq!(fake.sent()[0].channel_id, "dm42");
+        assert_eq!(fake.sent()[1].channel_id, "dm44");
+        assert_eq!(asked_in(&fake, 2), id);
         fake.push_press("i-1", "42", &format!("lg:approve:{id}"));
         assert!(fake.wait_for(SOON, |f| f.callbacks().len() == 1).await);
         assert_eq!(fake.callbacks()[0].kind, 4);

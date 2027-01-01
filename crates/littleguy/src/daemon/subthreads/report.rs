@@ -30,8 +30,17 @@ fn listed(paths: &[String]) -> String {
     }
 }
 
+/// The engine keeps the error of the last failed op even after success.
+pub(super) fn failure_at(state: &AgentState, before: Option<u64>) -> Option<&str> {
+    let before = before?;
+    (state.failures > before).then(|| state.last_error.as_deref().unwrap_or("the op failed"))
+}
+
 /// The answer of the last op at `state`, or why there is none.
-fn answer_at(state: &AgentState) -> String {
+fn answer_at(state: &AgentState, error: Option<&str>) -> String {
+    if let Some(error) = error {
+        return format!("It failed: {error}");
+    }
     let stop = state
         .last_stop
         .filter(|stop| !matches!(stop, AgentStop::Completed));
@@ -40,10 +49,7 @@ fn answer_at(state: &AgentState) -> String {
     }
     let answer = state.last_answer.as_deref().unwrap_or_default().trim();
     if answer.is_empty() {
-        return state.last_error.as_ref().map_or_else(
-            || String::from("It gave no answer."),
-            |error| format!("It failed: {error}"),
-        );
+        return String::from("It gave no answer.");
     }
     let mut chars = answer.chars();
     let start: String = chars.by_ref().take(ANSWER_CHARS).collect();
@@ -60,9 +66,15 @@ fn note(
     id: SubthreadId,
     name: &str,
     state: &AgentState,
+    error: Option<&str>,
     changed: &[String],
     marked: bool,
 ) -> String {
+    if marked && error.is_some() {
+        return format!(
+            "Your side thread {id} ({name}) failed. It holds text from outside, so read the error with read_thread."
+        );
+    }
     if marked {
         return format!(
             "Your side thread {id} ({name}) ended its turn. It holds text from outside, so read \
@@ -74,14 +86,16 @@ fn note(
         String::new()
     } else {
         format!(
-            " It changed files: {}. take_thread_files brings them into your workspace.",
+            " It changed files: {}. The files stay in the thread. Use take_thread_files on \
+             this wake only if [permissions] unattended includes \"workspace\". Otherwise, wait \
+             until the owner writes again.",
             listed(changed)
         )
     };
     format!(
         "Your side thread {id} ({name}) ended its turn.{files} read_thread shows all of it. Go on \
          with the job that it was for, and tell the owner what matters. {}",
-        answer_at(state)
+        answer_at(state, error)
     )
 }
 
@@ -98,9 +112,9 @@ impl Threads {
         stores: &SqliteStores,
         id: SubthreadId,
     ) -> Result<()> {
-        if !stores.turn_of(id)?.is_some_and(|turn| turn.owes) {
+        let Some(turn) = stores.turn_of(id)?.filter(|turn| turn.owes) else {
             return Ok(());
-        }
+        };
         let agent = daemon.assistant().clone();
         let state = daemon.op_state(&agent).await?;
         if let (Some(thread), Some(state)) = (stores.subthread(id)?, state) {
@@ -115,7 +129,15 @@ impl Threads {
             };
             let marks = daemon.kit.untrusted.marks();
             let marked = marks.outside || marks.colleague;
-            let text = note(id, &entry_of(&thread).name(), &state, &changed, marked);
+            let error = failure_at(&state, turn.failures_before);
+            let text = note(
+                id,
+                &entry_of(&thread).name(),
+                &state,
+                error,
+                &changed,
+                marked,
+            );
             let key = format!("thread:{}:{}", thread.folder(), state.segments);
             daemon.tell_main(stores, &key, &text)?;
         }
@@ -167,25 +189,51 @@ mod tests {
         let id = SubthreadId::new(3).unwrap();
         let paths: Vec<String> = (0..25).map(|n| format!("f{n:02}")).collect();
         let done = state(&"é".repeat(ANSWER_CHARS + 1), AgentStop::Completed);
-        let text = note(id, "Docs", &done, &paths, false);
+        let text = note(id, "Docs", &done, None, &paths, false);
         assert!(text.contains("side thread #3 (Docs)"), "{text}");
         assert!(text.contains("f19 and 5 more"), "{text}");
+        assert!(text.contains("only if [permissions] unattended"), "{text}");
+        assert!(text.contains("until the owner writes again"), "{text}");
         assert!(text.ends_with("é…"), "{text}");
-        let plain = note(id, "Docs", &state("done", AgentStop::Completed), &[], false);
+        let plain = note(
+            id,
+            "Docs",
+            &state("done", AgentStop::Completed),
+            None,
+            &[],
+            false,
+        );
         assert!(plain.ends_with("Its answer: done"), "{plain}");
         assert!(!plain.contains("take_thread_files"), "{plain}");
-        let marked = note(id, "Docs", &done, &paths, true);
+        let marked = note(id, "Docs", &done, None, &paths, true);
         assert!(marked.contains("read_thread"), "{marked}");
         assert!(!marked.contains('é') && !marked.contains("f01"), "{marked}");
     }
 
     #[test]
     fn a_report_says_why_there_is_no_answer() {
-        let cut = answer_at(&state("half", AgentStop::StepsExhausted));
+        let cut = answer_at(&state("half", AgentStop::StepsExhausted), None);
         assert!(cut.starts_with("It stopped early"), "{cut}");
         let mut failed = AgentState::default();
-        assert_eq!(answer_at(&failed), "It gave no answer.");
+        failed.failures = 1;
         failed.last_error = Some(String::from("no model"));
-        assert_eq!(answer_at(&failed), "It failed: no model");
+        let error = failure_at(&failed, Some(0));
+        assert_eq!(answer_at(&failed, error), "It failed: no model");
+        assert_eq!(
+            answer_at(&failed, failure_at(&failed, Some(1))),
+            "It gave no answer."
+        );
+        let marked = note(
+            SubthreadId::new(1).unwrap(),
+            "Job",
+            &failed,
+            error,
+            &[],
+            true,
+        );
+        assert!(
+            marked.contains("failed") && !marked.contains("no model"),
+            "{marked}"
+        );
     }
 }

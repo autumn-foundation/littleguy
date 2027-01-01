@@ -106,8 +106,9 @@ async fn send_answer(
 }
 
 /// The sent-report key of the notice of `id`.
-fn notice_key(id: i64) -> String {
-    format!("approval-notice:{id}")
+fn notice_key(id: i64, approver: Option<&SenderId>) -> String {
+    let recipient = approver.map_or("", SenderId::as_str);
+    format!("approval-notice:{id}:{recipient}")
 }
 
 /// Keeps `answer` in `stores`, closes its approval, then sends it on
@@ -392,6 +393,10 @@ impl Daemon {
             let Some(record) = self.claim(&stores, wait.take(), requester).await? else {
                 // No op waits, so no op is in flight.
                 self.op_words = None;
+                if matches!(self.workspace_check, super::WorkspaceCheck::AfterApproval) {
+                    let state = Box::pin(sqlite::state(&self.rt, self.assistant())).await?;
+                    Box::pin(self.check_workspace(state.as_ref())).await;
+                }
                 return Ok(None);
             };
             let id = record.id;
@@ -412,7 +417,12 @@ impl Daemon {
             }
             // The reviewer may have noted why the owner decides.
             let record = stores.approval(id)?.unwrap_or(record);
-            if !stores.was_sent(&notice_key(id))? {
+            let key = notice_key(id, self.approver.now().as_ref());
+            #[cfg(feature = "thread-notices")]
+            {
+                self.checked_notice = Some(key.clone());
+            }
+            if !stores.was_sent(&key)? {
                 #[cfg(feature = "oauth")]
                 let link = if connect {
                     connect_link(self.connections.as_ref(), &record).await
@@ -426,11 +436,19 @@ impl Daemon {
                 #[cfg(not(feature = "thread-notices"))]
                 let asker: Option<String> = None;
                 let extras = self.extras(&stores, &record);
+                // A reload can change the recipient while we make the link.
                 let approver = self.approver.now();
+                let current = notice_key(id, approver.as_ref());
                 let chats = Arc::clone(&self.chats);
                 let (link, asker) = (link.as_deref(), asker.as_deref());
-                if notify(approver, &chats, &record, link, &extras, asker).await {
-                    stores.mark_sent(&notice_key(id))?;
+                #[cfg(feature = "thread-notices")]
+                {
+                    self.checked_notice = Some(current.clone());
+                }
+                if (current == key || !stores.was_sent(&current)?)
+                    && notify(approver, &chats, &record, link, &extras, asker).await
+                {
+                    stores.mark_sent(&current)?;
                 }
             }
             self.waiting = Some(id);
@@ -1126,17 +1144,18 @@ impl Daemon {
         }
     }
 
-    /// The request that waits and whose notice did not go out, if any.
+    /// The key of the pending notice that did not go out, if any.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     #[cfg(feature = "thread-notices")]
-    pub(super) fn unsent_notice(&self) -> Result<Option<i64>> {
+    pub(super) fn unsent_notice(&self) -> Result<Option<String>> {
         let (Some(id), Some(stores)) = (self.waiting, &self.approvals) else {
             return Ok(None);
         };
-        Ok((!stores.was_sent(&notice_key(id))?).then_some(id))
+        let key = notice_key(id, self.approver.now().as_ref());
+        Ok((!stores.was_sent(&key)?).then_some(key))
     }
 
     /// Sends each kept answer that is due. The daemon logs a failed send,

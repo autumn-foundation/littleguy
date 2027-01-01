@@ -14,7 +14,7 @@ use crate::telemetry::metrics;
 const WAL_HEADER: u64 = 32;
 
 /// `bytes` that wait, or zero when no write is in them.
-const fn waiting(bytes: u64) -> u64 {
+pub(super) const fn waiting(bytes: u64) -> u64 {
     if bytes <= WAL_HEADER { 0 } else { bytes }
 }
 
@@ -91,7 +91,7 @@ mod fleet {
             return None;
         }
         let pending = (files > 0).then(|| waiting(count(details.get("pending_bytes"))));
-        let failing = count(details.get("failing")) > 0 || count(of("failing")) > 0;
+        let failing = crate::durability::ship_hold::failing(details);
         let lag = count(details.get("worst_lag_seconds")).max(count(of("worst_lag_seconds")));
         let shipped = Duration::from_secs(lag);
         if failing || pending.is_some_and(|bytes| bytes > 0) {

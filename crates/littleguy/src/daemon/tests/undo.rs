@@ -897,23 +897,146 @@ async fn an_answer_needs_an_unknown_outcome() {
     );
 }
 
+/// A missing file explains the workspace and leaves the next read free (#711).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_file_holds_no_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        file("f1", "todo.md", "buy tea"),
+        call("r1", "read_file", json!({"path": "absent.md"})),
+        done(),
+        call("r2", "read_file", json!({"path": "todo.md"})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered("no file at `absent.md`"));
+    assert!(model.answered("The workspace is a store of its own"));
+    assert!(!model.answered("outcome_unknown"));
+    let next = daemon.handle_request(UID, request("u-2", "read")).await;
+    assert_eq!(reply_text(&next), "Done.");
+    assert!(model.answered("buy tea"));
+}
+
+/// A read with a bad argument, then a good read of the same tool in the next
+/// message, with the catalog on or off. No call waits, and the model reads
+/// `says`.
+async fn a_bad_read_holds_nothing(
+    catalog: bool,
+    extras: Extras,
+    (tool, bad, good, says): (&str, Value, Value, &str),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.catalog = Some(catalog);
+    let model = Scripted::new([
+        call("r1", tool, bad),
+        done(),
+        call("r2", tool, good),
+        done(),
+    ]);
+    let brain = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let db = dir.path().join("lg.db");
+    let mut daemon = Daemon::open_with(&db, &config, brain, UID, false, extras).unwrap();
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered(says), "{tool}");
+    assert!(!model.answered("outcome_unknown"), "{tool}");
+    let next = daemon.handle_request(UID, request("u-2", "again")).await;
+    assert_eq!(reply_text(&next), "Done.", "{tool}");
+}
+
+/// A search of the memory changes nothing, so a time or a view that it does
+/// not know leaves the next search free (ADR `a-refused-call-holds-nothing`).
+#[cfg(all(feature = "explore", feature = "semantic-reasoning"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_search_of_the_memory_holds_no_search() {
+    for read in [
+        (
+            "recall",
+            json!({"query": "tea", "as_of": "last week"}),
+            json!({"query": "tea"}),
+            "`as_of` must be a time",
+        ),
+        (
+            "connect",
+            json!({"topics": ["tea"]}),
+            json!({"topics": ["tea", "milk"]}),
+            "topics",
+        ),
+        (
+            "explore",
+            json!({"view": "nope"}),
+            json!({"view": "stale"}),
+            "`view` is one of",
+        ),
+    ] {
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::default());
+        let memory = littleguy_stores::aletheia::AletheiaStores::open_in_memory(embedder, 0)
+            .await
+            .unwrap();
+        let extras = Extras {
+            aletheia: Some(Arc::new(memory)),
+            ..Extras::default()
+        };
+        Box::pin(a_bad_read_holds_nothing(false, extras, read)).await;
+    }
+}
+
+/// The same for the search of the catalog. A hold on it would hide each tool
+/// of the catalog until the owner looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_search_of_the_catalog_holds_no_search() {
+    let read = (
+        "discover_tools",
+        json!({"query": "notes", "limit": 1000}),
+        json!({"query": "notes"}),
+        "`limit` must be from 1",
+    );
+    Box::pin(a_bad_read_holds_nothing(true, Extras::default(), read)).await;
+}
+
 /// The answer must survive the checkpoint even when the held call is the
 /// last call of the op (#710).
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciliation_survives_the_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let config = undo_config(ReversibilityMode::Enforce);
-    let read = |id| call(id, "read_file", json!({"path": "todo.md"}));
+    // A test tool returns an unknown outcome once. No other rule asks.
+    let probe = autumn_harvest_agent::FnTool::new(
+        "probe",
+        "Probe.",
+        json!({"type": "object"}),
+        |input| async move {
+            if input["fail"] == true {
+                return Err(AgentError::new(ErrorKind::Tool, "lost reply"));
+            }
+            Ok(json!("reached"))
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared();
     let model = Scripted::new([
-        file("f1", "todo.md", "buy tea"),
-        call("r1", "read_file", json!({"path": "absent.md"})),
+        call("p1", "probe", json!({"fail": true})),
         done(),
-        read("r2"),
+        call("p2", "probe", json!({})),
         done(),
-        read("r3"),
+        call("p3", "probe", json!({})),
         done(),
     ]);
-    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let extras = Extras {
+        mcp: vec![probe],
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
     daemon.handle_request(UID, request("u-1", "go")).await;
     assert!(model.answered("outcome_unknown"));
     daemon.handle_request(UID, request("u-2", "read")).await;
@@ -935,7 +1058,7 @@ async fn reconciliation_survives_the_checkpoint() {
         reply_text(&next) == "Done.",
         "expected completion after approval"
     );
-    assert!(model.answered("buy tea"));
+    assert!(model.answered("reached"));
 }
 
 /// A call that failed after it went out holds the next call of its tool.
@@ -1177,4 +1300,38 @@ async fn an_undone_wake_that_was_due_asks_no_model() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_workspace_lost_during_approval_needs_only_one_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        file("f1", "lost.md", "tea"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let paused = daemon.handle_request(UID, request("u-1", "save")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    drop(daemon);
+    std::fs::remove_dir_all(crate::tools::workspace_for(&dir.path().join("lg.db"))).unwrap();
+
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.know_marks().await.unwrap();
+    daemon
+        .handle_request(
+            UID,
+            Request::Deny {
+                id: 1,
+                reason: None,
+            },
+        )
+        .await;
+    *model.replies.lock().unwrap() = [file("f2", "new.md", "coffee"), done()].into();
+    let saved = daemon
+        .handle_request(UID, request("u-2", "save again"))
+        .await;
+    assert_eq!(reply_text(&saved), "Done.");
+    assert_eq!(files(&mut daemon).await, held([("new.md", "coffee")]));
 }

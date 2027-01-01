@@ -1735,6 +1735,41 @@ async fn the_rhythm_page_shows_a_week_of_hours() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
 }
 
+/// Only the owner reads the reflexes and turns a switch (ADR
+/// `a-reflex-answers-a-move`).
+#[cfg(feature = "reflexes")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reflexes_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/reflexes").send().await.assert_status(401);
+    let token = sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/reflexes\"]", 1);
+    let page = rig.client.get("/reflexes").send().await;
+    page.assert_status(200);
+    let built = usize::from(cfg!(feature = "index-reflex"));
+    page.assert_selector_count("main#reflexes section[data-reflex]", built);
+    page.assert_selector_count("main#reflexes p.empty", 1 - built);
+
+    let form = "name=index&switch=always";
+    let forged = rig.client.post("/reflexes").form(form).send().await;
+    forged.assert_status(403);
+    let set = |form: &'static str| {
+        rig.client
+            .post("/reflexes")
+            .header("X-CSRF-Token", &token)
+            .form(form)
+            .send()
+    };
+    let unknown = set("name=gone&switch=always").await;
+    unknown.assert_status(200);
+    unknown.assert_selector_count("p.error", 1);
+    let pressed = set(form).await;
+    pressed.assert_status(200);
+    pressed.assert_selector_count("section[data-switch=\"always\"]", built);
+    pressed.assert_selector_count("p.error", 1 - built);
+}
+
 #[cfg(feature = "reversibility")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reversibility_page_answers_the_owner() {
@@ -3444,6 +3479,27 @@ fn starting_client(starting: Starting) -> TestClient {
         .build()
 }
 
+/// Routes with no daemon behind them help no one, and the service starts
+/// lg again only when the process ends.
+#[tokio::test]
+async fn a_daemon_that_fails_after_it_serves_ends_the_app() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap();
+    let plan = Plan {
+        bind: port,
+        pages: true,
+        hooks: false,
+    };
+    let served = serve(Starting::default(), &plan, |_stop, _ready| {
+        tokio::spawn(async { anyhow::bail!("the ship did not start") })
+    });
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), served)
+        .await
+        .expect("the app must end when its daemon fails");
+    assert_eq!(ended.unwrap_err().to_string(), "the ship did not start");
+}
+
 #[tokio::test]
 async fn a_hook_before_the_daemons_serve_says_lg_starts() {
     let client = starting_client(Starting::default());
@@ -3469,6 +3525,25 @@ async fn a_hook_during_a_start_names_the_step() {
     let answer = client.post("/hooks/tick").send().await;
     answer.assert_status(503);
     answer.assert_body_contains("lg is starting\nthe open of the memory runs for 0 s");
+}
+
+#[tokio::test]
+async fn a_hook_during_a_start_lists_the_steps_that_ended() {
+    let starting = Starting::default();
+    let steps = starting.steps();
+    let client = starting_client(starting);
+    steps.enter("the open of the tenant database");
+    steps.enter("the read of the keys");
+    steps.enter("the open of the memory");
+    let answer = client.post("/hooks/owner").send().await;
+    answer.assert_status(503);
+    assert_eq!(
+        answer.text(),
+        "lg is starting\n\
+         the open of the memory runs for 0 s\n\
+         done: the open of the tenant database in 0 s\n\
+         done: the read of the keys in 0 s\n"
+    );
 }
 
 #[cfg(feature = "aletheia")]
@@ -3803,8 +3878,7 @@ const QUERY: &str = "open=1&page=1&asks=1&before=1&key=x&turns=1&tail=1&kept=1&h
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str =
-    "text=x&title=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
+const FORM: &str = "text=x&title=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x&switch=off";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

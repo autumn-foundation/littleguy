@@ -6,7 +6,8 @@
 //! the run loaded: when, the routing fingerprint, the kind, the name, the
 //! probability of the gate, and whether the gate named it and the run
 //! loaded it. The daemon writes the rows with or without a gate, so the
-//! load rate shows before a gate runs.
+//! load rate shows before a gate runs. A tick that read its plans writes
+//! its rows too, with no message (ADR `a-tick-asks-the-gate-too`).
 //!
 //! A row holds no message text.
 

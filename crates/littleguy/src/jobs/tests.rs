@@ -82,11 +82,16 @@ impl SandboxBackend for GateBackend {
 /// A waker that records what it booked and cancelled.
 #[derive(Debug, Default)]
 struct FakeWaker {
+    thread: Option<littleguy_core::SubthreadId>,
     booked: Mutex<Vec<(String, String)>>,
     cancelled: Mutex<Vec<i64>>,
 }
 
 impl Waker for FakeWaker {
+    fn thread(&self) -> Option<littleguy_core::SubthreadId> {
+        self.thread
+    }
+
     fn book(&self, key: &str, _: &JobId, about: &str) -> Option<i64> {
         let mut booked = self.booked.lock().unwrap();
         booked.push((key.to_owned(), about.to_owned()));
@@ -200,7 +205,7 @@ async fn a_retried_call_starts_no_second_job() {
     let first = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     let again = f.jobs.start("call-1", job("a"), &[], None).unwrap();
     assert_eq!(first, again);
-    assert_eq!(f.jobs.list()["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(f.jobs.list(None)["jobs"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -446,7 +451,7 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
     }
     assert!(f.jobs.status(last.as_str()).is_ok());
     // The list puts the newest job first, in the start order.
-    let shown = f.jobs.list();
+    let shown = f.jobs.list(None);
     let listed: Vec<&str> = shown["jobs"]
         .as_array()
         .unwrap()
@@ -484,7 +489,7 @@ fn a_wait_ends_before_the_tool_timeout() {
 }
 
 #[test]
-fn ids_carry_the_start_in_base_36() {
+fn ids_carry_the_prefix_in_base_36() {
     assert_eq!(base36(0), "0");
     assert_eq!(base36(35), "z");
     assert_eq!(base36(36), "10");
@@ -550,6 +555,7 @@ fn a_status_acknowledges_only_the_end_that_it_shows() {
     let waker = Arc::new(FakeWaker::default());
     let (sender, end) = watch::channel(None);
     let mut job = Job {
+        thread: None,
         seq: 0,
         runtime: "sh".to_owned(),
         project: None,
@@ -601,4 +607,86 @@ async fn with_an_alert_no_tool_tells_the_assistant_to_wait() {
     let view = f.jobs.status(id.as_str()).unwrap();
     assert_eq!(told(view.clone(), true)["note"], ALERT);
     assert_ne!(told(view, false)["note"], ALERT);
+}
+
+#[tokio::test]
+async fn listing_acknowledges_only_ends_of_this_conversation() {
+    let f = fixture(2);
+    let bell = Arc::new(FakeWaker {
+        thread: Some(littleguy_core::SubthreadId::new(1).unwrap()),
+        ..FakeWaker::default()
+    });
+    let places = Places {
+        waker: Some(bell.clone()),
+        ..in_sandbox()
+    };
+    let status = job_status(&f.jobs, &places);
+    let ctx = ToolContext::new(
+        autumn_harvest_agent::RunId::new("run-1"),
+        String::from("list"),
+    );
+    let id = f
+        .jobs
+        .start("call-1", job("a"), &[], places.waker.clone())
+        .unwrap();
+    let running = status.execute(json!({}), &ctx).await.unwrap();
+    assert_eq!(running["jobs"][0]["state"], "running");
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    assert_eq!(f.jobs.list(None)["jobs"][0]["state"], "ended");
+    let other = littleguy_core::SubthreadId::new(2).unwrap();
+    assert_eq!(f.jobs.list(Some(other))["jobs"][0]["state"], "ended");
+    let main = f.jobs.start("call-2", job("b"), &[], None).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &main).await;
+    let last = f.jobs.start("call-3", job("c"), &[], places.waker).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &last).await;
+    assert!(bell.cancelled.lock().unwrap().is_empty());
+    assert!(
+        status
+            .execute(json!({"id": id.as_str()}), &ctx)
+            .await
+            .is_err()
+    );
+    assert!(bell.cancelled.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        let listed = status.execute(json!({}), &ctx).await.unwrap();
+        assert_eq!(listed["jobs"][0]["state"], "ended");
+        assert!(f.waker.cancelled.lock().unwrap().is_empty());
+        let mut cancelled = bell.cancelled.lock().unwrap().clone();
+        cancelled.sort_unstable();
+        assert_eq!(cancelled, vec![1, 2]);
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_listing_an_end_before_tell_prevents_the_wake() {
+    for owner in [true, false] {
+        let f = fixture(1);
+        let id = f.jobs.start("call-1", job("a"), &[], None).unwrap();
+        tokio::task::yield_now().await;
+        // Keep the worker at the gate and publish an end before calling tell.
+        let end = Ended::without_output("ok".to_owned(), 1);
+        lock(&f.jobs.registry).jobs.get_mut(&id).unwrap().end = watch::channel(Some(end)).1;
+        let caller = (!owner).then(|| littleguy_core::SubthreadId::new(2).unwrap());
+        assert_eq!(f.jobs.list(caller)["jobs"][0]["state"], "ended");
+        f.jobs.tell(&id, "call-1", None, "done");
+        assert_eq!(f.waker.booked.lock().unwrap().is_empty(), owner);
+    }
+}
+
+#[cfg(feature = "project-sprite")]
+#[tokio::test]
+async fn sandbox_output_stays_out_of_the_sprite_result_cache() {
+    let f = fixture(1);
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    f.jobs.keep_in(Arc::clone(&stores));
+    let id = f.jobs.start("sandbox", job("a"), &[], None).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    assert_eq!(stores.job_result(&id).unwrap(), None);
+    let next = fixture(1);
+    next.jobs.keep_in(stores);
+    assert!(next.jobs.status(id.as_str()).is_err());
 }

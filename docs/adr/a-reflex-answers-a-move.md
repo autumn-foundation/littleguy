@@ -2,12 +2,21 @@
 
 ## Status
 
-Proposed, 2026-12-31. Mark asked whether littleguy has tool hooks, and
+Accepted, 2026-12-31. Steps 1 and 2 of the build order are
+built, and the littleguy part of step 3. Mark
+asked whether littleguy has tool hooks, and
 said "I don't just want to copy stuff". Then: "I love reflexes, we should
 put customizable reflexes into littleguy. That actually gets pretty cool
-with how skills work too?" Nothing here is built, except that the index
-thread builds the first built-in reflex now: a `grep` for a symbol also
-gets the answer of the shared index.
+with how skills work too?" The first built-in reflex is the index reflex
+(ADR `a-code-search-asks-the-index`): a `grep` for a symbol also gets the
+answer of the shared index.
+
+**Changed 2027-01-01.** Mark: "I think we need to rethink a couple of things
+we've built in littleguy directly", "We should just have reflexes in
+littleguy", "the index reflex should be in zerg". So littleguy holds the
+engine and no reflex of its own. The rules come from the config, as
+`[[reflex]]` tables. The index reflex that is built in goes away when zerg
+brings its own. Each text below says what holds now.
 
 ## Context
 
@@ -47,7 +56,6 @@ result of that call.** It has three parts: `when`, `then` and `expect`.
 **The skill holds the how. The reflex holds the when.**
 
 ```toml
-# skills/fix-linking/reflexes.toml
 [[reflex]]
 name = "linker-fails"
 when = { move = "fails", command = "cargo *", output = "linking with .* failed" }
@@ -57,7 +65,7 @@ then = { skill = "fix-linking" }
 The next model call then reads, inside the result of the failed build:
 
 ```json
-"reflexes": [{"from": "skill fix-linking", "text": "The skill fix-linking is for this: a Rust link step that fails on a Sprite. Read it with load_skill."}]
+"reflex_notes": [{"from": "linker-fails", "text": "The skill fix-linking is for this: a Rust link step that fails on a Sprite. Read it with load_skill."}]
 ```
 
 This turns the order of a skill hook around. There, a loaded skill starts
@@ -72,12 +80,16 @@ agent did:
 
 | Move | Fields |
 |---|---|
-| `searches` | `pattern`, `symbol` (it looks like a name in code), `path` |
+| `searches` | `pattern`, `symbol` (it looks for a name in code), `path` |
 | `reads` | `path` |
 | `edits` | `path` |
-| `runs` | `command` |
+| `runs` | `command`, `output` |
 | `fails` | `command`, `output` |
 | `calls` | `tool`: any call, for what the others miss |
+
+A `runs` takes an `output` too, because a script such as `cargo test | tail`
+ends with 0 when a test fails. A rule with an `output` and a `fails` rule
+answer after the script ran. Each other rule answers beside the call.
 
 One script can hold several moves. The reader is code, with no model. A
 script that it cannot read gives `calls` only, never a guess.
@@ -95,7 +107,14 @@ pattern and the text that it reads are bounded.
 |---|---|---|
 | `skill = "name"` | The name of the skill and its description | A skill, the owner |
 | `say = "..."` | A fixed text of at most 600 characters | A skill, the owner |
-| `ask = { tool, with }` | The answer of a read-only tool, cut to 600 characters, within 2 seconds | The owner, a built-in |
+| `ask = { tool, with }` | The answer of a read-only tool, cut to 2,000 characters, within 2 seconds | The config |
+
+The arguments of an `ask` can hold `{symbols}`, `{pattern}`, `{path}`,
+`{command}` and `{repo}`. `{symbols}` is the few names of the search that are
+new in the op, with a space between them. `{repo}` is the repository of the
+project that the call names, and a call with no project does not match such a
+rule. The tool decides what its answer says. So it returns a short text, and
+an empty one when it knows nothing.
 
 **A reflex only adds.** It never blocks, changes or repeats a call. The
 permission model stays the one place that says no (ADR
@@ -108,8 +127,13 @@ call goes on as it is.
 
 ### Where reflexes come from
 
-1. **Built in**: code in `crates/littleguy/src/reflexes/`. The index
-   reflex is the first. It runs only where its tool exists.
+1. **The config**: `[[reflex]]` tables in `lg.toml`. A control plane that
+   writes the config of its agents brings its reflexes there, beside the
+   `[[mcp.server]]` whose tool they ask. So littleguy knows nothing about the
+   index, and the same rule works for any server on a laptop. An `ask` whose
+   tool is not there stays silent, with a warning at start. The
+   question has the workspace of the call, so a tool such as `read_file`
+   answers only beside a call that has one.
 2. **A skill**: `reflexes.toml` beside its `SKILL.md`. `SKILL.md` stays
    the plain format that other tools read. `propose_skill` and `add_skill`
    take the reflexes, and a retire takes them away with the folder.
@@ -127,25 +151,31 @@ since the case may be new. The page says that it never matched.
 
 ### Does it change anything
 
-Each reflex has an `expect`: a move that should follow, or one that should
-stop. For `then.skill` it is a `load_skill` of that skill, and nobody has
-to write it. The index reflex can expect no second search for the same
-symbol.
+Each reflex has an `expect`, a move that should follow, or an `expect_none`,
+one that should stop. For `then.skill` it is a `load_skill` of that skill,
+and nobody has to write it. A `say` or an `ask` without one does not load,
+because nobody could see whether it helps. The index reflex expects no later
+search for a name.
 
 - **One op in four is held back.** The reflex matches, stays silent and
   writes its row. The hash of the op and the reflex picks the arm, so a
   retry gets the same one.
+- **A held op does the same work.** The index reflex asks the index in a
+  held op too, and then drops the answer. So both groups wait as long,
+  and both count only the ops that had a text to give.
 - **`reflex_log`** in `memory.db` has one row per reflex and op: the arm,
-  the characters added, and whether the expected thing came within the
-  next ten calls. The daemon reads that from the transcript when the op
-  ends, with the same `moves` code. A row holds no text of the call.
+  the characters added, and how often the needless thing came later. For
+  the index reflex that is any later code search for a name in the op. The
+  wrapper counts it as it happens, so no code reads the transcript again.
+  An op counts one hour after its first match, when it is most likely
+  over. A row holds no text of the call.
 - **`reflex_verdict`** is a kernel with a Verus proof. It compares the two
-  shares. Under 20 held ops it says `measuring`. After that, a difference
-  of 10 points or more is `works`, and less is `quiet`.
-- **A quiet reflex stops speaking** when it is built in or comes from a
-  skill. The page shows why, and the owner can turn it on again. A reflex
-  of the owner never stops by itself. The page only shows its numbers.
-  A change of the text starts a new measure.
+  shares. Under 20 ops in either group it says `measuring`. After that, a
+  difference of 10 points or more is `works`, and less is `quiet`.
+- **A quiet reflex stops speaking**, whatever its source. The page shows
+  why, and the owner can turn it on for good with `always`.
+  A change of the rule starts a new measure. The switch belongs to the name,
+  so it stays.
 
 This is a filter for the useless, not a proof. We computed how it errs at
 20 held and 60 shown ops:
@@ -188,18 +218,31 @@ A reflex text sits in a tool result, and the model did not ask for it. So:
   it must also look for the outside text of a reflex. The flow rules of the
   engine read fixed labels. So a tool that such a reflex can answer carries
   the label of the asked tool too.
+- **The text of a skill or of the config leaves no mark.** It goes under the
+  key `reflex_notes`, and an answer of a tool goes under `reflexes`. Only the
+  second key counts as outside text.
 
 ### Where it sits
 
 One wrapper, `Reflexed`, around each tool and around `run_code`, which the
-guard adds later. It runs the call and then adds one `reflexes` key to a
-JSON object. A result of another shape, or an error, gets nothing in the
+guard adds later. It runs the call and then adds its texts to a JSON
+object. A result of another shape, or an error, gets nothing in the
 first version. The engine stores the result, so a replay reads the same
 text and asks nothing again. The prompt prefix never changes, so the cache
 holds. The mask hides an old reflex with its result.
 
-The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
-`hold_out` (4, and 0 holds nothing back) and `off`, a list of names.
+The feature is `reflexes`, on by default. The config holds the rules. Each
+reflex has a switch in `memory.db`, on the Reflexes page and in
+`lg reflexes set`:
+
+| Switch | Effect |
+|---|---|
+| `measured` | The default, also for a rule of the config. One op in four is held back, and a useless text goes quiet. Turning the switch here starts the numbers again from zero |
+| `always` | It speaks in each op, whatever its numbers. Nothing is held back |
+| `off` | It stays silent and asks nothing |
+
+A switch in the config would need an edit of a file and a reload, and a
+press on a page would have to write that file.
 
 ## Options
 
@@ -216,7 +259,7 @@ The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
 - A skill works in the middle of a task, and on a heartbeat. The gate does
   neither.
 - One time in four, a good reflex stays silent. That is the price of
-  knowing. An owner can set `hold_out = 0`.
+  knowing. An owner can turn the switch to `always`.
 - A rare reflex may stay at `measuring` for months. It keeps speaking.
 - With `[sandbox] approve = "untrusted"`, an index answer makes the next
   attended `run_code` wait for the owner. That follows from the label, as
@@ -226,14 +269,17 @@ The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
 
 ## Build order
 
-1. The index reflex, in its own PR (in work). Its reader of shell scripts
-   becomes the first part of `moves`.
-2. `moves`, the wrapper, `reflex_log`, the hold-out and `reflex_verdict`
-   with its proof. The index reflex moves onto them.
-3. `reflexes.toml` in a skill, with the vet, the digests and
-   `propose_skill`. The try on the past.
-4. The owner form and the Reflexes page here, then in zerg.
-5. **Learned reflexes.** After the nightly reflection, code looks for a
+1. The index reflex, in its own PR (built). Its reader of shell scripts is
+   the first part of `moves`.
+2. `reflex_log`, the hold-out, `reflex_verdict` with its proof, the switch
+   and the Reflexes page (built). The index reflex is measured with them.
+3. `[[reflex]]` in the config, `ask`, `say` and `skill`, the other moves and
+   the wrapper around each tool (built). Then zerg brings the index reflex,
+   and the one that is built in goes away.
+4. The reflexes of a skill, with the vet, the digests and `propose_skill`,
+   and the try on the past.
+5. The owner form on the Reflexes page here, then the page in zerg.
+6. **Learned reflexes.** After the nightly reflection, code looks for a
    skill that runs loaded after the same kind of move, in three ops or
    more. It drafts the reflex for that skill. The draft goes through the
    gates above.

@@ -81,6 +81,8 @@ pub struct Subthread {
     pub opener: Opener,
     /// Where it stands.
     pub phase: Phase,
+    /// Whether the last completed turn failed.
+    pub last_turn_failed: bool,
     /// The project where it has a project Sprite of its own (ADR
     /// `a-thread-with-its-own-sprite`).
     pub project: Option<String>,
@@ -105,7 +107,8 @@ impl Subthread {
     }
 }
 
-pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms, project, model";
+pub(crate) const COLUMNS: &str =
+    "id, title, opener, phase, created_ms, active_ms, project, model, last_turn_failed";
 
 pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
     let id: u32 = row.get(0)?;
@@ -135,6 +138,7 @@ pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
         title: row.get(1)?,
         opener: Opener::parse(&opener),
         phase: phase_of(&phase),
+        last_turn_failed: row.get(8)?,
         created_ms: row.get(4)?,
         active_ms: row.get(5)?,
         project: row.get(6)?,
@@ -156,7 +160,7 @@ pub(crate) fn find(conn: &Connection, id: SubthreadId) -> rusqlite::Result<Optio
 pub enum Moved {
     /// The thread, after the move.
     Done(Subthread),
-    /// The thread as it stands: its phase allows no such move.
+    /// The thread as it stands: its phase or a queued message prevents the move.
     Refused(Subthread),
     /// No thread has the number.
     Unknown,
@@ -270,6 +274,7 @@ impl SqliteStores {
     }
 
     /// Moves the side thread `id` with `event`, when its phase allows it.
+    /// Archive also requires an empty queue.
     ///
     /// # Errors
     ///
@@ -280,6 +285,30 @@ impl SqliteStores {
         event: Event,
         now_ms: i64,
     ) -> Result<Moved, AgentError> {
+        self.move_with_result(id, event, now_ms, None)
+    }
+
+    /// Ends a turn and records its outcome in the same transaction as its phase.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn end_subthread(
+        &self,
+        id: SubthreadId,
+        now_ms: i64,
+        failed: bool,
+    ) -> Result<Moved, AgentError> {
+        self.move_with_result(id, Event::End, now_ms, Some(failed))
+    }
+
+    fn move_with_result(
+        &self,
+        id: SubthreadId,
+        event: Event,
+        now_ms: i64,
+        failed: Option<bool>,
+    ) -> Result<Moved, AgentError> {
         self.write(|tx| {
             let Some(mut thread) = find(tx, id)? else {
                 return Ok(Moved::Unknown);
@@ -287,9 +316,22 @@ impl SqliteStores {
             let Some(phase) = step(thread.phase, event) else {
                 return Ok(Moved::Refused(thread));
             };
+            // A message can arrive before the worker leaves Idle. Check in
+            // the same transaction so it cannot slip past the archive.
+            if event == Event::Archive
+                && tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM subthread_asks \
+                     WHERE thread = ?1 AND state = 'waits')",
+                    [id.get()],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Moved::Refused(thread));
+            }
+            thread.last_turn_failed = failed.unwrap_or(thread.last_turn_failed);
             tx.execute(
-                "UPDATE subthreads SET phase = ?1, active_ms = ?2 WHERE id = ?3",
-                params![phase_text(phase), now_ms, id.get()],
+                "UPDATE subthreads SET phase = ?1, active_ms = ?2, last_turn_failed = ?4 WHERE id = ?3",
+                params![phase_text(phase), now_ms, id.get(), thread.last_turn_failed],
             )?;
             thread.phase = phase;
             thread.active_ms = now_ms;
@@ -411,6 +453,29 @@ mod tests {
         assert_eq!(renamed.unwrap().title.as_deref(), Some("Build"));
         let unknown = SubthreadId::new(99).unwrap();
         assert_eq!(stores.name_subthread(unknown, "x", false).unwrap(), None);
+    }
+
+    #[test]
+    fn an_old_thread_gains_a_durable_turn_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let id = open(&SqliteStores::open(&path).unwrap(), "old").id;
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE subthreads DROP COLUMN last_turn_failed; ALTER TABLE subthreads DROP COLUMN segments_before; PRAGMA user_version = 57;",
+            )
+            .unwrap();
+        let stores = SqliteStores::open(&path).unwrap();
+        assert!(!stores.subthreads().unwrap()[0].last_turn_failed);
+        assert_eq!(stores.turn_of(id).unwrap().unwrap().segments_before, None);
+        stores.move_subthread(id, Event::Start, 2_000).unwrap();
+        stores.end_subthread(id, 3_000, true).unwrap();
+        drop(stores);
+        let stores = SqliteStores::open(&path).unwrap();
+        let thread = stores.subthread(id).unwrap().unwrap();
+        assert_eq!(thread.phase, Phase::Idle);
+        assert!(thread.last_turn_failed);
     }
 
     #[test]

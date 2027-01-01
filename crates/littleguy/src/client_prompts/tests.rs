@@ -131,11 +131,12 @@ fn an_improve_run_names_its_skill_its_draft_and_what_it_dropped() {
 
 #[test]
 fn the_skills_to_improve_say_their_cost_and_what_blocks_them() {
-    let skill = SkillImproveEntry {
+    let mut skill = SkillImproveEntry {
         name: String::from("note"),
         train: 4,
         held_out: 3,
         new_corrections: 2,
+        has_run: true,
         trials: 195,
         max_trials: Some(100),
         mean_trial_usd_micros: Some(10_000),
@@ -145,7 +146,7 @@ fn the_skills_to_improve_say_their_cost_and_what_blocks_them() {
             runs: 2,
         }],
     };
-    let text = render_improvements(&[skill], &[run("no_gain", None)]);
+    let text = render_improvements(std::slice::from_ref(&skill), &[run("no_gain", None)]);
     for wanted in [
         "note: 4 cases from your messages to learn from and 3 to judge it",
         "2 corrections since the last run",
@@ -156,5 +157,17 @@ fn the_skills_to_improve_say_their_cost_and_what_blocks_them() {
     ] {
         assert!(text.contains(wanted), "{wanted}: {text}");
     }
+    skill.uses[0].runs = 1;
+    let text = render_improvements(&[skill], &[]);
+    assert!(text.ends_with("case #3 judged 1 run"), "{text}");
     assert_eq!(render_improvements(&[], &[]), "no kept skill");
+}
+
+#[test]
+fn an_edit_waits_for_its_train_mean_before_it_can_fail() {
+    let report = r#"{"candidates":[{"arm":"c0","train_mean":null,"passed":false},
+        {"arm":"c1","train_mean":0,"passed":false}]}"#;
+    let text = render_run(&run("running", None), report, &[]);
+    assert!(text.contains("c0: not yet screened"), "{text}");
+    assert!(text.contains("c1: train mean 0, screened out"), "{text}");
 }

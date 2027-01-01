@@ -12,7 +12,7 @@
 
 use autumn_harvest_agent::AgentError;
 use littleguy_core::SubthreadId;
-use littleguy_core::subthread::{Marks, Phase, joined};
+use littleguy_core::subthread::{Marks, Phase, joined, may_write};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::SqliteStores;
@@ -20,6 +20,10 @@ use super::subthreads::{COLUMNS, Opener, Subthread, find, phase_text, subthread}
 
 /// How long the same message to one thread counts as a loop.
 pub const REPEAT_MS: i64 = 60 * 60 * 1_000;
+
+/// What a message of the main chat says first in a thread of the owner. The
+/// owner reads the chat of that thread, and did not write these words.
+pub const PASSED_ON: &str = "The main chat passes this on for the owner:\n\n";
 
 /// One message from the main chat that waits for its turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +58,7 @@ pub enum Asked {
     Waits(Subthread),
     /// This thread has the same message already.
     Repeat(Subthread),
-    /// The owner opened the thread, so only the owner writes in it.
+    /// The owner opened the thread, and this call may not touch it.
     OfOwner(Subthread),
     /// The thread is archived.
     Archived(Subthread),
@@ -69,6 +73,10 @@ pub struct Turn {
     pub attended: bool,
     /// Whether the main chat gets a report at its end.
     pub owes: bool,
+    /// Failed ops before this turn, unknown for turns before schema 56.
+    pub failures_before: Option<u64>,
+    /// Completed segments when the turn was prepared, unknown before schema 58.
+    pub segments_before: Option<u64>,
     /// Whether the main chat stopped it.
     pub stopping: bool,
     /// The marks that the thread started with.
@@ -178,9 +186,12 @@ impl SqliteStores {
         })
     }
 
-    /// Sends `text` from the main chat to the thread `id`, which the
-    /// assistant opened. The thread keeps the marks of the message. The same text again within [`REPEAT_MS`] is a
-    /// loop, and it is refused.
+    /// Sends `text` from the main chat to the thread `id`. The thread keeps
+    /// the marks of the message. The same text again within [`REPEAT_MS`] is
+    /// a loop, and it is refused.
+    ///
+    /// In a thread that the owner opened, [`may_write`] decides, and the
+    /// message starts with [`PASSED_ON`].
     ///
     /// # Errors
     ///
@@ -198,15 +209,18 @@ impl SqliteStores {
             let Some(thread) = find(tx, id)? else {
                 return Ok(Asked::Unknown);
             };
-            if thread.opener == Opener::Owner {
+            let of_owner = thread.opener == Opener::Owner;
+            if !may_write(of_owner, asker.attended, asker.marks.colleague) {
                 return Ok(Asked::OfOwner(thread));
             }
+            let passed_on = of_owner.then(|| format!("{PASSED_ON}{text}"));
+            let text = passed_on.as_deref().unwrap_or(text);
             if thread.phase == Phase::Archived {
                 return Ok(Asked::Archived(thread));
             }
             let repeated: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM subthread_asks \
-                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3)",
+                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3 AND state != 'stopped')",
                 params![id.get(), asker.now_ms.saturating_sub(REPEAT_MS), text],
                 |row| row.get(0),
             )?;
@@ -228,7 +242,8 @@ impl SqliteStores {
     /// the row, or `None` when no such thread takes a message.
     ///
     /// The owner opened most threads that work on their own. So this works
-    /// on a thread of either opener, where [`Self::ask_subthread`] does not.
+    /// on a thread of either opener, and no person has to watch, as
+    /// [`Self::ask_subthread`] needs there.
     ///
     /// # Errors
     ///
@@ -344,25 +359,34 @@ impl SqliteStores {
         self.read(|conn| {
             let turn = conn
                 .query_row(
-                    "SELECT attended, owes, stopping FROM subthreads WHERE id = ?1",
+                    "SELECT attended, owes, stopping, failures_before, segments_before FROM subthreads WHERE id = ?1",
                     params![id.get()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| {
+                        let before: Option<i64> = row.get(3)?;
+                        let failures = before.and_then(|n| u64::try_from(n).ok());
+                        let segments: Option<i64> = row.get(4)?;
+                        let segments = segments.and_then(|n| u64::try_from(n).ok());
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, failures, segments))
+                    },
                 )
                 .optional()?;
-            let Some((attended, owes, stopping)) = turn else {
+            let Some((attended, owes, stopping, failures_before, segments_before)) = turn else {
                 return Ok(None);
             };
             Ok(Some(Turn {
                 attended,
                 owes,
                 stopping,
+                failures_before,
+                segments_before,
                 marks: marks_in(conn, id)?,
             }))
         })
     }
 
     /// Starts a turn of the thread `id`: whether a person watches it, and
-    /// whether it owes the main chat a report.
+    /// whether it owes the main chat a report. Keep the failure count for
+    /// reads and reports, even across a restart.
     ///
     /// # Errors
     ///
@@ -372,11 +396,20 @@ impl SqliteStores {
         id: SubthreadId,
         attended: bool,
         owes: bool,
+        failures_before: u64,
+        segments_before: u64,
     ) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE subthreads SET attended = ?2, owes = ?3, stopping = 0 WHERE id = ?1",
-                params![id.get(), attended, owes],
+                "UPDATE subthreads SET attended = ?2, owes = ?3, stopping = 0, \
+                 failures_before = ?4, segments_before = ?5 WHERE id = ?1",
+                params![
+                    id.get(),
+                    attended,
+                    owes,
+                    i64::try_from(failures_before).unwrap_or(i64::MAX),
+                    i64::try_from(segments_before).unwrap_or(i64::MAX)
+                ],
             )?;
             Ok(())
         })
@@ -538,6 +571,28 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_thread_with_a_queued_message_refuses_archive() {
+        use crate::subthreads::Moved;
+
+        let stores = stores();
+        let id = opened(&stores, "c1", "fix the docs").id;
+        let first = stores.next_ask(id).unwrap().unwrap();
+        stores.end_ask(first.id).unwrap();
+        stores
+            .ask_subthread(id, "and the site", &asker("c2", 2))
+            .unwrap();
+
+        // The worker has not started the next turn yet.
+        let archive = || stores.move_subthread(id, Event::Archive, 3).unwrap();
+        assert!(matches!(archive(), Moved::Refused(t) if t.phase == Phase::Idle));
+        assert_eq!(stores.subthreads_with_work().unwrap(), [id]);
+        let next = stores.next_ask(id).unwrap().unwrap();
+        assert_eq!(next.text, "and the site");
+        stores.end_ask(next.id).unwrap();
+        assert!(matches!(archive(), Moved::Done(t) if t.phase == Phase::Archived));
+    }
+
+    #[test]
     fn a_wake_reaches_a_thread_of_the_owner_once_until_it_is_archived() {
         let stores = stores();
         let owned = stores
@@ -586,6 +641,8 @@ mod tests {
             Asked::Waits(two)
         );
         // An archived thread is out of the way.
+        let brief = stores.next_ask(one.id).unwrap().unwrap();
+        stores.end_ask(brief.id).unwrap();
         stores.move_subthread(one.id, Event::Archive, 12).unwrap();
         assert!(matches!(
             stores.ask_subthread(one.id, "x", &asker("c8", 13)).unwrap(),
@@ -595,17 +652,35 @@ mod tests {
     }
 
     #[test]
-    fn the_main_chat_writes_only_in_its_own_threads() {
+    fn the_main_chat_writes_to_the_owner_threads_only_while_the_owner_watches() {
         let stores = stores();
         let owned = stores
             .open_subthread("k", None, Opener::Owner, (None, None), 1)
             .unwrap();
-        assert!(matches!(
-            stores
-                .ask_subthread(owned.id, "x", &asker("c1", 2))
-                .unwrap(),
-            Asked::OfOwner(_)
-        ));
+        let heartbeat = Asker {
+            attended: false,
+            ..asker("c0", 2)
+        };
+        let colleague = Asker {
+            marks: Marks {
+                outside: false,
+                colleague: true,
+            },
+            ..asker("c0", 2)
+        };
+        for refused in [heartbeat, colleague] {
+            let answer = stores.ask_subthread(owned.id, "x", &refused).unwrap();
+            assert!(matches!(answer, Asked::OfOwner(_)), "{answer:?}");
+        }
+        assert_eq!(stores.next_ask(owned.id).unwrap(), None);
+        assert_eq!(stores.turn_of(owned.id).unwrap().unwrap().marks, CLEAN);
+        let sent = stores.ask_subthread(owned.id, "x", &asker("c1", 2));
+        assert_eq!(sent.unwrap(), Asked::Waits(owned.clone()));
+        let ask = stores.next_ask(owned.id).unwrap().unwrap();
+        assert_eq!(ask.text, format!("{PASSED_ON}x"));
+        let again = stores.ask_subthread(owned.id, "x", &asker("c3", 3));
+        assert_eq!(again.unwrap(), Asked::Repeat(owned.clone()), "a loop");
+        // The stop and the archive stay with the owner.
         assert!(matches!(
             stores.stop_asked(owned.id).unwrap(),
             Asked::OfOwner(_)
@@ -649,6 +724,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_allows_a_new_send_of_only_the_dropped_message() {
+        let stores = stores();
+        let thread = opened(&stores, "c1", "one");
+        let id = thread.id;
+        let first = stores.next_ask(id).unwrap().unwrap();
+        stores.end_ask(first.id).unwrap();
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c2");
+        stores.stop_asked(id).unwrap();
+
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap(), None, "a replay stays dropped");
+        assert_eq!(
+            stores.ask_subthread(id, "one", &asker("c3", 3)).unwrap(),
+            Asked::Repeat(thread.clone())
+        );
+        assert_eq!(
+            stores.ask_subthread(id, "two", &asker("c4", 4)).unwrap(),
+            Asked::Waits(thread)
+        );
+        assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c4");
+    }
+
+    #[test]
     fn a_stop_drops_the_messages_and_the_report() {
         let stores = stores();
         let id = opened(&stores, "c1", "one").id;
@@ -658,9 +757,11 @@ mod tests {
             !stores.turn_of(id).unwrap().unwrap().stopping,
             "nothing runs"
         );
-        stores.begin_turn(id, false, true).unwrap();
+        stores.begin_turn(id, false, true, 3, 7).unwrap();
         stores.move_subthread(id, Event::Start, 2).unwrap();
         let turn = stores.turn_of(id).unwrap().unwrap();
+        assert_eq!(turn.failures_before, Some(3));
+        assert_eq!(turn.segments_before, Some(7));
         assert!(!turn.attended && turn.owes && !turn.stopping);
         stores.stop_asked(id).unwrap();
         let turn = stores.turn_of(id).unwrap().unwrap();

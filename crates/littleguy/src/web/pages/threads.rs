@@ -517,6 +517,9 @@ pub(super) async fn ended(
     }
     let answer = ask(&web, within(id, Request::Thread)).await;
     html! {
+        // An out-of-band append alone leaves no replacement for #working
+        // to bubble htmx:afterSettle to the chat script.
+        div #joined-end hidden {}
         div hx-swap-oob="beforeend:#thread" {
             @match &answer {
                 Answer::Thread { turns, .. } => @for each in after(turns, query.before, &query.key) {
@@ -605,6 +608,7 @@ mod tests {
     #[test]
     fn the_list_says_what_a_thread_does_and_for_how_long() {
         let entry = SubthreadEntry {
+            last_turn_failed: false,
             id: SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: SubthreadPhase::Working,

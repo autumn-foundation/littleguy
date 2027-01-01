@@ -109,6 +109,9 @@ A retry with the same key gets the first run and starts no new run
    task, the checks that failed and the trajectory. It writes at most
    five hypotheses. A hypothesis has a label, a cause, the trials that
    show it and a kind: `rule`, `format`, `tool` or `knowledge`.
+   A retryable model error leaves the run open for the next pass. A
+   permanent refusal, such as a brief longer than the model window, ends
+   a prompt or skill run as `unmeasured` with a note. The next run can start.
 3. **Route knowledge away.** A `knowledge` hypothesis never becomes a
    prompt edit. The run report lists it with "teach this as a memory
    fact". The prompt is the wrong place for facts.

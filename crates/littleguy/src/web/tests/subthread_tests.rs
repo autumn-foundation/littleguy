@@ -243,6 +243,10 @@ async fn a_page_joins_a_turn_that_runs() {
     gate.notify_one();
     let turns = settled(&rig, &ended).await;
     turns.assert_status(200);
+    turns.assert_selector_count("#joined-end", 1);
+    let html = turns.text();
+    let (replacement, _) = html.split_once("hx-swap-oob").unwrap();
+    assert!(replacement.contains("joined-end"));
     turns.assert_body_contains("beforeend:#thread");
     turns.assert_selector_count(".msg.lg", 1);
 }
@@ -340,6 +344,9 @@ async fn a_page_says_what_a_thread_does_now() {
     assert_eq!(of(&fresh, "hx-get").as_deref(), Some(ended.as_str()));
     gate.add_permits(1);
     let turns = settled_turns(&rig, &ended).await;
+    let html = turns.text();
+    let (replacement, _) = html.split_once("hx-swap-oob").unwrap();
+    assert!(replacement.contains("joined-end"));
     turns.assert_body_contains("beforeend:#thread");
     let list = rig.client.get("/threads").send().await;
     list.assert_selector_count("#thread-1 .step", 0);

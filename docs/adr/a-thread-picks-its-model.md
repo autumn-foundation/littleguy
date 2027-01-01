@@ -71,3 +71,11 @@ that a model lacks, and the turn says so.
   start with a cold cache. Open another session for it.
 - A `[model] reasoning` on Claude or on a ChatGPT plan stopped the start
   before. It works now.
+
+## Clarification (issue #814)
+
+The `model` object of `subthread_open` accepts only `provider`, `name` and
+`reasoning`. A typo must not silently select the main model. An empty object
+still asks for the main model. A missing name or invalid effort points to the
+field of the request. `lg threads show` prints the same status and model as
+`lg threads`, even when the first turn failed and left no history.

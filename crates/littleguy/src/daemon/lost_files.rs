@@ -192,14 +192,34 @@ impl Daemon {
         }
     }
 
+    /// Look for the committed files before declaring them lost. At startup
+    /// the first write may still be inside an op waiting for approval. In
+    /// that case check once more when the last wait ends (#712).
+    pub(super) async fn check_workspace(
+        &mut self,
+        state: Option<&autumn_harvest_agent::AgentState>,
+    ) {
+        let head = state.and_then(|state| state.workspace.as_ref());
+        let generation = state.map_or(0, |state| state.workspace_generation);
+        let looked = self.settle_workspace(Known { head, generation }).await;
+        self.workspace_check =
+            if looked && head.is_none() && self.waiting.is_some() && self.kit.config.tools.files {
+                super::WorkspaceCheck::AfterApproval
+            } else {
+                super::WorkspaceCheck::Complete
+            };
+        if let Some(head) = head.filter(|_| looked) {
+            self.mend_workspace(head).await;
+        }
+    }
+
     /// Clears the workspace when its files are gone, so the file tools work
     /// again, and books a wake that tells the owner. `head` is the snapshot
     /// that the state names.
     ///
-    /// It runs once, before the first drive. A failure only logs: the
-    /// messages that use no file still work, and the next start looks
-    /// again.
-    pub(super) async fn mend_workspace(&mut self, head: &WorkspaceRef) {
+    /// A failure only logs: the messages that use no file still work, and
+    /// the next start looks again.
+    async fn mend_workspace(&mut self, head: &WorkspaceRef) {
         if !self.kit.config.tools.files {
             return;
         }

@@ -120,6 +120,10 @@ pub const ALL: &[Feature] = &[
         on: cfg!(feature = "reversibility"),
     },
     Feature {
+        name: "reflexes",
+        on: cfg!(feature = "reflexes"),
+    },
+    Feature {
         name: "sources",
         on: cfg!(feature = "sources"),
     },
@@ -340,8 +344,16 @@ pub const ALL: &[Feature] = &[
         on: cfg!(feature = "change-review"),
     },
     Feature {
+        name: "house-rules",
+        on: cfg!(feature = "house-rules"),
+    },
+    Feature {
         name: "project-sprite",
         on: cfg!(feature = "project-sprite"),
+    },
+    Feature {
+        name: "index-reflex",
+        on: cfg!(feature = "index-reflex"),
     },
     Feature {
         name: "durability",
@@ -375,7 +387,7 @@ pub const ALL: &[Feature] = &[
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
 /// default feature can still turn one on, as `acp` does with `patches`.
-const OPT_IN: [&str; 10] = [
+const OPT_IN: [&str; 12] = [
     "camel",
     "camel-san-mateo",
     "google",
@@ -384,7 +396,9 @@ const OPT_IN: [&str; 10] = [
     "projects",
     "mutants",
     "change-review",
+    "house-rules",
     "project-sprite",
+    "index-reflex",
     "durability",
 ];
 
@@ -623,6 +637,7 @@ fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "skill-catalog",
         ),
         (config.gate.is_some(), "[gate]", "gate"),
+        (!config.reflex.is_empty(), "[[reflex]]", "reflexes"),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -900,6 +915,11 @@ mod tests {
             "owner = \"mark\"\n[gate]\nbackend = \"words\"",
             "[gate]",
             "gate",
+        ),
+        (
+            "owner = \"mark\"\n[[reflex]]\nname = \"a\"\nwhen = { move = \"fails\" }\nthen = { skill = \"b\" }",
+            "[[reflex]]",
+            "reflexes",
         ),
         (
             "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",

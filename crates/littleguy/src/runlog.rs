@@ -26,8 +26,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_core::sources;
 use littleguy_stores::fetch_log::{Fetch, FetchStats};
 use littleguy_stores::runlog::{Failure, Run, Usage};
@@ -57,8 +58,7 @@ fn time(ms: Option<i64>) -> Value {
 
 /// The whole number `name` of `input`, from 1 to `max`, or `default`.
 fn bounded(input: &Value, name: &str, default: u32, max: u32) -> Result<u32, AgentError> {
-    littleguy_core::tool_args::count(input, name, default, max)
-        .map_err(|reason| AgentError::new(ErrorKind::Tool, reason))
+    littleguy_core::tool_args::count(input, name, default, max).map_err(refused)
 }
 
 /// The start of the window of `hours` hours that `input` asks for, or of
@@ -120,7 +120,8 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, AgentError> {
     tokio::task::spawn_blocking(read)
         .await
-        .map_err(|error| AgentError::new(ErrorKind::Tool, format!("the read stopped: {error}")))?
+        .map_err(|error| refused(format!("the read stopped: {error}")))?
+        .map_err(as_refusal)
 }
 
 /// The views of `run_log` that this daemon has: `runs` and `failures`
@@ -182,8 +183,9 @@ fn run_log_description(views: &[&str]) -> String {
     if views.contains(&"loads") {
         text.push_str(
             "\n- loads (hours, limit): for each skill and catalog tool, how often the context \
-             gate named it at the head of a message, how often you loaded it, and both, in the \
-             last hours (default 168). Rows are grouped by routing fingerprint, newest first: \
+             gate named it at the head of a message or beside the work of a heartbeat, how often \
+             you loaded it, and both, in the last hours (default 168). Rows are grouped by \
+             routing fingerprint, newest first, and `tick/` starts the ones of heartbeats: \
              a new gate model, threshold or set of skills starts a new group. Use it when the \
              owner asks whether a skill gets used.",
         );
@@ -257,10 +259,7 @@ fn run_log(
                 let known = views.clone();
                 async move {
                     let refuse = |reason: String| {
-                        AgentError::new(
-                            ErrorKind::Tool,
-                            format!("{reason}. Use one of: {}", known.join(", ")),
-                        )
+                        refused(format!("{reason}. Use one of: {}", known.join(", ")))
                     };
                     let view =
                         littleguy_core::tool_args::text(&input, "view").map_err(refuse)?;
@@ -686,6 +685,7 @@ mod tests {
             .execute(json!({"view": "fetches"}), &ctx)
             .await
             .unwrap_err();
+        assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
         assert!(error.message().contains("runs, failures, wakes"), "{error}");
         let bare = tools(Path::new("lg.db"), None, false, false).remove(0);
         assert!(bare.execute(json!({"view": "wakes"}), &ctx).await.is_err());
@@ -721,6 +721,7 @@ mod tests {
             (&both[1], json!({"hours": 0}), "`hours` is 0"),
         ] {
             let error = tool.execute(input, &ctx).await.unwrap_err();
+            assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
             assert!(error.message().contains(says), "{error}");
         }
     }

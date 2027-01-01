@@ -136,6 +136,8 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
+#[cfg(feature = "reflexes")]
+mod reflexes;
 mod request_parts;
 #[cfg(feature = "research")]
 mod research;
@@ -352,6 +354,14 @@ enum Command {
         /// Without a command, it shows the counters and changes nothing.
         #[command(subcommand)]
         command: Option<ReversibilityCommand>,
+    },
+    /// Show the reflexes: the short texts that `lg` adds to the result of a
+    /// tool call, and whether each one changes what the assistant does (ADR
+    /// `a-reflex-answers-a-move`). With `set`, turn the switch of one.
+    Reflexes {
+        /// Without a command, it shows the reflexes and changes nothing.
+        #[command(subcommand)]
+        command: Option<ReflexesCommand>,
     },
     /// Show the diary: what each local day cost, beside the ticks that ran
     /// on their own that day (ADR `the-owner-reads-the-diary`).
@@ -616,6 +626,27 @@ enum ReversibilityCommand {
     },
 }
 
+/// The `lg reflexes` commands.
+#[derive(Debug, Subcommand)]
+enum ReflexesCommand {
+    /// Turn the switch of a reflex: `off`, `measured` (one task in four is
+    /// held back, and a useless text goes quiet) or `always`.
+    Set {
+        /// The reflex, from `lg reflexes`.
+        name: String,
+        /// `off`, `measured` or `always`. `measured` starts its numbers
+        /// again from zero.
+        #[arg(value_parser = reflex_switch)]
+        switch: littleguy_core::reflex_verdict::Switch,
+    },
+}
+
+/// The switch position that `word` names.
+fn reflex_switch(word: &str) -> Result<littleguy_core::reflex_verdict::Switch, String> {
+    littleguy_core::reflex_verdict::Switch::of_word(word)
+        .ok_or_else(|| String::from("use off, measured or always"))
+}
+
 /// The `lg refine` commands. Each one needs a `[refine]` section.
 #[derive(Debug, Subcommand)]
 enum RefineCommand {
@@ -659,7 +690,7 @@ enum RefineCommand {
         /// The file with the whole new text of `system`.
         file: PathBuf,
     },
-    /// List the prompt runs, newest first, and the size of the next run.
+    /// List prompt and skill improvement runs, newest first, and size the next prompt run.
     Runs,
     /// Print one prompt run: its causes, edits, verdicts and trials.
     Run {
@@ -2527,6 +2558,7 @@ fn watch_fence(host: Option<&HostDurability>) -> Option<durability::Fence> {
 
 /// The fence of a build without `durability`: it never rises.
 #[cfg(not(feature = "durability"))]
+#[derive(Clone)]
 struct NoFence;
 
 #[cfg(not(feature = "durability"))]
@@ -3032,11 +3064,9 @@ async fn start_owner(
         if let (Some(text), Some(file)) = (&text, &file) {
             paths::write_env_config(file, text)?;
         }
-        // The runtime is open now, so it can ship beside its tenant (ADR 0053).
-        #[cfg(feature = "durability")]
-        if let Some(host) = durable {
-            host.durability.ship_runtime()?;
-        }
+        // The config folder publishes the first view of the daemon, which
+        // reads the next wake from the runtime file.
+        steps.enter("the read of the next wake");
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).
         // They read a copy of the config that runs: each reload writes it
@@ -3125,6 +3155,36 @@ async fn start_owner(
     Ok((started, pages, parts))
 }
 
+/// Ships the runtime of `durable` beside its tenant (ADR 0053) once the
+/// daemon listens.
+///
+/// The first ship folds the WAL into the runtime file and copies the whole
+/// file, which is gigabytes on a busy agent. On the disk of a Sprite, that
+/// work can hold up each later step of the start (ADR
+/// `a-start-leaves-the-disk-to-itself`). The daemon runs no job before it
+/// listens, so no turn waits longer for its ship. The daemon drops its
+/// `durable` when it ends, so [`close_files`] has the last one.
+#[cfg(feature = "durability")]
+fn ship_after_start<F: Send + Sync + 'static>(
+    mut started: Started,
+    durable: Arc<OpenFiles<F>>,
+) -> Started {
+    started.daemon = started.daemon.with_after_start(move || {
+        if let Some((Some(host), _)) = durable.get() {
+            host.durability.ship_runtime()?;
+        }
+        Ok(())
+    });
+    started
+}
+
+/// A build with no durability ships nothing.
+#[cfg(not(feature = "durability"))]
+fn ship_after_start<F>(started: Started, durable: Arc<OpenFiles<F>>) -> Started {
+    drop(durable);
+    started
+}
+
 /// Runs the daemon until `stop`, then waits for it to end.
 async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<()> {
     let stopped = async move { stop.notified().await };
@@ -3201,7 +3261,33 @@ fn set_slow_sql() -> Result<()> {
     Ok(())
 }
 
+/// The durable files that a start opens, and their fence.
+type OpenFiles<F> = std::sync::OnceLock<(Option<HostDurability>, Option<F>)>;
+
+/// Closes the durable files that the start opened, and returns their fence.
+async fn close_files<F: Clone + Send + Sync>(durable: Arc<OpenFiles<F>>) -> Option<F> {
+    match Arc::try_unwrap(durable).map(std::sync::OnceLock::into_inner) {
+        Ok(Some((files, fence))) => {
+            close_durability(files).await;
+            fence
+        }
+        // The start ended before it opened them.
+        Ok(None) => None,
+        Err(shared) => {
+            tracing::warn!("the durable files are still in use, so they do not close here");
+            shared.get().and_then(|(_, fence)| fence.clone())
+        }
+    }
+}
+
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(&socket).with_context(|| {
+        format!(
+            "invalid --socket path {}: choose a shorter Unix socket path",
+            socket.display()
+        )
+    })?;
     let folder = config_folder(args.config.as_deref(), env);
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
@@ -3228,13 +3314,9 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // (issue 130).
     let plan = web::Plan::of(&config);
     web::check_port(&plan)?;
-    // The tenant database opens before the daemon, which keeps its stores
-    // there.
     // Background work holds the Sprite from here on: each store call,
     // each ship of a replica and each pass of a loop (issue #289).
     sprite_task::install();
-    let durable = open_durability(&config, &db).await?;
-    let fence = watch_fence(durable.as_ref());
     let starting = web::Starting::new(memory_dirs(&config, &db));
     // The handoff serves only beside the owner hook, which the start makes.
     let claims_handoff = handoff_of(&config, &db, true);
@@ -3248,7 +3330,9 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         db,
         socket: socket.clone(),
     };
-    let durable = Arc::new(durable);
+    // The start opens the durable files as one of its steps, because that
+    // can take a minute on a slow disk. They close below, after the daemon.
+    let durable = Arc::new(std::sync::OnceLock::new());
     let task_durable = Arc::clone(&durable);
     // The socket is this daemon's only once its start binds it. A start
     // that fails on a socket that another daemon holds leaves it alone.
@@ -3259,13 +3343,15 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
             // A Sprite pauses when no request comes, and a long start
             // answers none. The task keeps it running until the start ends.
             let begun = begin(&ready).await;
-            let started = Box::pin(start_owner(
-                owner,
-                &args,
-                &plan,
-                task_durable.as_ref().as_ref(),
-                &begun.steps,
-            ))
+            let started = Box::pin(async {
+                // The tenant database opens before the daemon, which keeps
+                // its stores there.
+                begun.steps.enter("the open of the tenant database");
+                let files = open_durability(&owner.config, &owner.db).await?;
+                let fence = watch_fence(files.as_ref());
+                let (files, _) = task_durable.get_or_init(|| (files, fence));
+                start_owner(owner, &args, &plan, files.as_ref(), &begun.steps).await
+            })
             .await;
             drop(begun);
             let (started, page, host) = match started {
@@ -3300,7 +3386,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
                 #[cfg(feature = "chat-relay")]
                 relay: host.relay,
             });
-            drop(task_durable);
+            let started = ship_after_start(started, task_durable);
             run_owner(started, stop).await
         })
     })
@@ -3311,11 +3397,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
-    if let Ok(durable) = Arc::try_unwrap(durable) {
-        close_durability(durable).await;
-    } else {
-        tracing::warn!("the durable files are still in use, so they do not close here");
-    }
+    let fence = close_files(durable).await;
     // The socket file goes with the daemon. A crash leaves it, and the next
     // start replaces it. A start that failed may not own the socket, so
     // the file stays.
@@ -3333,7 +3415,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
 /// Sends one request and prints the answer.
 async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     let response = client::send(socket, request).await?;
-    let (text, ok) = client::render(&response);
+    let (text, ok) = client::render_for(socket, request, &response).await;
     out::line(&text)?;
     Ok(ok)
 }
@@ -3503,6 +3585,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
+        Command::Reflexes { command: None } => ask(&socket, &Request::Reflexes).await,
+        Command::Reflexes {
+            command: Some(ReflexesCommand::Set { name, switch }),
+        } => ask(&socket, &Request::SetReflex { name, switch }).await,
         Command::Reversibility { command: None } => ask(&socket, &Request::Reversibility).await,
         Command::Reversibility {
             command: Some(ReversibilityCommand::Clear { tool }),
@@ -3886,6 +3972,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(snapshot.folder, std::path::absolute(&data).unwrap());
+    }
+
+    #[test]
+    fn reflexes_shows_them_or_turns_one_switch() {
+        use littleguy_core::reflex_verdict::Switch;
+
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        assert!(matches!(
+            command(&["lg", "reflexes"]).unwrap(),
+            Command::Reflexes { command: None }
+        ));
+        assert!(matches!(
+            command(&["lg", "reflexes", "set", "index", "always"]).unwrap(),
+            Command::Reflexes {
+                command: Some(ReflexesCommand::Set { name, switch: Switch::Kept })
+            } if name == "index"
+        ));
+        assert!(command(&["lg", "reflexes", "set", "index", "on"]).is_err());
+        assert!(command(&["lg", "reflexes", "set", "index"]).is_err());
     }
 
     #[test]
@@ -4418,6 +4523,21 @@ mod tests {
         assert_eq!(
             tick_window_note(None, Some("vendor/small"), Some(&listed)),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_rejects_a_long_socket_before_loading_the_config() {
+        let args = serve_args(&["lg", "serve", "--config", "/missing/lg.toml"]);
+        let socket = PathBuf::from("x".repeat(256));
+        let error = serve(socket.clone(), args, &Env::default())
+            .await
+            .unwrap_err();
+        let note = error.to_string();
+        assert!(
+            note.contains("--socket") && note.contains(&socket.display().to_string()),
+            "{note}"
         );
     }
 

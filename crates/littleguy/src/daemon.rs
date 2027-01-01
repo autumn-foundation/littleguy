@@ -186,8 +186,12 @@ fn stacked(
     } else {
         provider
     };
+    // It reads the request that the provider gets, under each wrapper that
+    // hides an old result.
+    #[cfg(feature = "house-rules")]
+    let provider = crate::projects::house_rules::wrap(provider, tools.house_rules());
     let provider = planned(provider, config, plan_budget);
-    skilled(
+    let model = skilled(
         recapped(
             masked(
                 // The cap sits outside the steady head, so that wrapper reads
@@ -211,7 +215,12 @@ fn stacked(
             config,
         ),
         config,
-    )
+    );
+    if config.unattended_acts() {
+        model
+    } else {
+        crate::ticks::refusals::wrap(model, tools.all())
+    }
 }
 
 /// `provider` without the task skills of finished messages (ADR
@@ -621,11 +630,9 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
-    // The tools whose table cell the waivers lower.
-    #[cfg(feature = "reversibility")]
-    let waived = reversibility::waived_tools(config, tools.all());
-    #[cfg(not(feature = "reversibility"))]
-    let waived = std::collections::BTreeMap::new();
+    let waived = waived_tools(config, &tools);
+    #[cfg(feature = "reflexes")]
+    let book = tools.reflexes();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -642,15 +649,8 @@ pub fn harness(
         (harness, profile, policy) = guard.apply(harness, profile);
     } else {
         #[cfg(feature = "council")]
-        if config.council.is_some() {
-            // The council reads the taint of a run, and only flow rules
-            // record it. No tool here can complete a rule that asks, or the
-            // guard would be on, so the rules only keep the labels (ADR
-            // 0027).
-            let flow = config.flow.rules();
-            if !flow.is_empty() {
-                harness = harness.flow_rules(flow);
-            }
+        {
+            harness = council_labels(harness, config);
         }
     }
     // A tick runs with actions, and this rule takes them away again, save
@@ -671,7 +671,12 @@ pub fn harness(
     // or no gate. A memory write later in the op then waits.
     // A side thread takes the mark of the chat that opens it.
     let marks = held.is_some() || cfg!(feature = "subthreads");
-    harness = harness.policy(Arc::new(outer.marking_if(marks, &holds.mark)));
+    let policy: Arc<dyn autumn_harvest_agent::ToolPolicy> =
+        Arc::new(outer.marking_if(marks, &holds.mark));
+    // A reflex that names a skill learns whether the run loads it.
+    #[cfg(feature = "reflexes")]
+    let policy = crate::reflexes::Loads::wrap(policy, book);
+    harness = harness.policy(policy);
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
@@ -683,6 +688,39 @@ pub fn harness(
         harness = harness.delivery(Arc::new(delivery));
     }
     opted_in(harness, profile, config, runtime, waived)
+}
+
+/// The tools whose table cell the waivers of `config` lower.
+#[cfg(feature = "reversibility")]
+fn waived_tools(
+    config: &Config,
+    tools: &crate::tools::Tools,
+) -> std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect> {
+    reversibility::waived_tools(config, tools.all())
+}
+
+/// A build without reversibility waives nothing.
+#[cfg(not(feature = "reversibility"))]
+const fn waived_tools(
+    _config: &Config,
+    _tools: &crate::tools::Tools,
+) -> std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect> {
+    std::collections::BTreeMap::new()
+}
+
+/// `harness` with the flow rules that the council needs, in a build with no
+/// guard. The council reads the taint of a run, and only flow rules record
+/// it. No tool can complete a rule that asks, or the guard would be on, so
+/// the rules only keep the labels (ADR 0027).
+#[cfg(feature = "council")]
+fn council_labels(harness: AgentHarness, config: &Config) -> AgentHarness {
+    if config.council.is_some() {
+        let flow = config.flow.rules();
+        if !flow.is_empty() {
+            return harness.flow_rules(flow);
+        }
+    }
+    harness
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
@@ -777,6 +815,25 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     beat.allow_memory_writes = notes;
     beat.allow_actions = actions;
     profile.heartbeat(beat)
+}
+
+/// The reflexes of `config` and of the build, with the numbers of `stores`
+/// (ADR `a-reflex-answers-a-move`).
+#[cfg(feature = "reflexes")]
+fn reflex_list(config: &Config, stores: Option<&SqliteStores>) -> Result<Response> {
+    reflexes::list(&config.reflex, stores)
+}
+
+/// A build without reflexes has no list.
+#[cfg(not(feature = "reflexes"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with reflexes reads the stores, which can fail"
+)]
+fn reflex_list(_config: &Config, _stores: Option<&SqliteStores>) -> Result<Response> {
+    Ok(Response::Off {
+        message: crate::features::missing("the reflexes", "reflexes"),
+    })
 }
 
 /// The answer to a request that decides nothing yet: its text, or why it
@@ -1595,6 +1652,11 @@ pub fn moved_marker(db: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+enum WorkspaceCheck {
+    Complete,
+    AfterApproval,
+}
+
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
 /// folders of both first. A durable runtime ships, so it opens with its
 /// checkpoint off.
@@ -1639,8 +1701,14 @@ fn open_runtime(
     Ok((runtime, rt))
 }
 
+/// Work that waits until the daemon listens: see
+/// [`Daemon::with_after_start`].
+type AfterStart = Box<dyn FnOnce() -> Result<()> + Send + Sync>;
+
 /// The daemon state: the runtime, the routing table and the pairings.
 pub struct Daemon {
+    /// The work that waits until the daemon listens.
+    after_start: Option<AfterStart>,
     rt: SqliteRuntime,
     routing: Routing,
     owner_uid: u32,
@@ -1690,6 +1758,11 @@ pub struct Daemon {
     approver: Approver,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// The recipient-specific notice checked on the latest drive.
+    #[cfg(feature = "thread-notices")]
+    checked_notice: Option<String>,
+    /// At startup an approval hid the first workspace head until commit.
+    workspace_check: WorkspaceCheck,
     /// Where the assistant stood before the op of the last request that
     /// waited. It tells the answer of that op from the answer of a tick or
     /// of another person.
@@ -2005,6 +2078,8 @@ impl Daemon {
             gate_line: None,
             #[cfg(feature = "gate")]
             gate_waiting: None,
+            #[cfg(feature = "gate")]
+            work_gate: Arc::default(),
             untrusted: Arc::default(),
             #[cfg(all(feature = "subthreads", feature = "projects"))]
             holds: seat
@@ -2048,6 +2123,7 @@ impl Daemon {
             &kit.runtime,
         ));
         Ok(Self {
+            after_start: None,
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
             owner_uid,
@@ -2079,6 +2155,9 @@ impl Daemon {
             approvals: built.approvals,
             approver: shared.unwrap_or_else(|| Approver::new(built.approver)),
             waiting,
+            #[cfg(feature = "thread-notices")]
+            checked_notice: None,
+            workspace_check: WorkspaceCheck::Complete,
             op_words: None,
             op_stop: None,
             waited: None,
@@ -2182,6 +2261,7 @@ impl Daemon {
             runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
+            live: Arc::clone(&self.live),
             pairs: self.pairs(),
             #[cfg(feature = "refine")]
             refine: self.refine.clone(),
@@ -2255,6 +2335,26 @@ impl Daemon {
         if let Some(threads) = self.reads.threads() {
             threads.refresh(self.seed());
         }
+    }
+
+    /// Runs `work` as soon as the daemon listens, and before its first job.
+    /// Heavy disk work waits there, so it does not hold up the start (ADR
+    /// `a-start-leaves-the-disk-to-itself`). An error of `work` ends the
+    /// daemon. A daemon that never listens drops `work`.
+    #[cfg(feature = "durability")]
+    #[must_use]
+    pub fn with_after_start(
+        mut self,
+        work: impl FnOnce() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.after_start = Some(Box::new(work));
+        self
+    }
+
+    /// Logs that the daemon listens, and runs the work that waited for it.
+    fn listens(&mut self) -> Result<()> {
+        tracing::info!(assistant = %self.assistant(), "littleguy is listening");
+        self.after_start.take().map_or(Ok(()), |work| work())
     }
 
     /// The readers of live answers. A [`Handle`] with them streams a chat.
@@ -2391,12 +2491,57 @@ impl Daemon {
     ///
     /// Returns an error when the runtime fails.
     pub(crate) async fn drive_op(&mut self, id: &AgentId) -> Result<Option<RunState>> {
-        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await?;
+        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await;
         #[cfg(feature = "acp")]
-        if self.live.take_stop() && self.interrupt(id)? {
-            return Ok(busy::drive(&mut self.rt, &self.kit.runtime, id).await?);
-        }
-        Ok(run)
+        let stopped = self.live.take_stop();
+        #[cfg(not(feature = "acp"))]
+        let stopped = false;
+        self.driven(id, run.map_err(Into::into), stopped).await
+    }
+
+    /// Drives the assistant run `id` with no message of its own: a
+    /// heartbeat, a wake, or an op that goes on. The owner can stop that op
+    /// too (ADR `the-owner-stops-any-op`). A stop of the message that waits
+    /// behind this drive keeps its mark for the op of that message.
+    ///
+    /// A due tick runs in any drive of the assistant, so each one goes
+    /// through here or through [`Self::drive_op`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    async fn drive_unasked(&mut self, id: &AgentId) -> Result<Option<RunState>> {
+        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await;
+        self.driven(id, run.map_err(Into::into), false).await
+    }
+
+    /// Ends a drive of the assistant run `id`, which gave `run`. When
+    /// the owner stopped its op, by its message (`stopped`) or by its run,
+    /// the run gets an interrupt and drives once more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    async fn driven(
+        &mut self,
+        id: &AgentId,
+        run: Result<Option<RunState>>,
+        stopped: bool,
+    ) -> Result<Option<RunState>> {
+        let halted = self.live.take_halt();
+        let run = match run {
+            Ok(_) if stopped || halted => match self.interrupt(id) {
+                Ok(true) => busy::drive(&mut self.rt, &self.kit.runtime, id)
+                    .await
+                    .map_err(Into::into),
+                Ok(false) => run,
+                Err(error) => Err(error),
+            },
+            run => run,
+        };
+        // No op runs from here on, also after a drive that failed.
+        self.live.rests();
+        run
     }
 
     /// Sends an interrupt to the assistant run `id`. A wait for a decision
@@ -2406,7 +2551,6 @@ impl Daemon {
     /// # Errors
     ///
     /// Returns an error when the runtime fails.
-    #[cfg(any(feature = "acp", feature = "subthreads"))]
     fn interrupt(&mut self, id: &AgentId) -> Result<bool> {
         let Some(exec) = sqlite::current_run(&self.rt, id)? else {
             return Ok(false);
@@ -2559,6 +2703,7 @@ impl Daemon {
             Request::ReversibilityClear { .. } => Ok(Response::Off {
                 message: crate::features::missing("reversibility", "reversibility"),
             }),
+            Request::SetReflex { name, switch } => self.set_reflex(&name, switch),
             Request::Reload => self
                 .reload_file()
                 .map(|merge| reload::reloaded(&merge, self.held_sections())),
@@ -2590,6 +2735,7 @@ impl Daemon {
             | Request::Rhythm { .. }
             | Request::BriefWait { .. }
             | Request::Shelf { .. }
+            | Request::Reflexes
             | Request::Sources { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
@@ -2602,6 +2748,8 @@ impl Daemon {
             | Request::CoachTidy { .. }
             | Request::CoachRepeats { .. }
             | Request::Plans
+            | Request::Running
+            | Request::StopRun { .. }
             | Request::TabCounts
             | Request::Conversations
             | Request::Conversation { .. }
@@ -3038,7 +3186,7 @@ impl Daemon {
         self.sync_skills().await;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
-        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+        self.drive_unasked(&id).await?;
         let before = self.op_state(&id).await?;
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
@@ -3372,6 +3520,27 @@ impl Daemon {
         }
     }
 
+    /// Turns the switch of the reflex `name` to `switch`.
+    #[cfg(feature = "reflexes")]
+    fn set_reflex(
+        &mut self,
+        name: &str,
+        switch: littleguy_core::reflex_verdict::Switch,
+    ) -> Result<Response> {
+        let stores = self.kit.stores()?;
+        reflexes::set(&self.kit.config.reflex, &stores, name, switch)
+    }
+
+    /// No reflex has a switch in a build without them.
+    #[cfg(not(feature = "reflexes"))]
+    fn set_reflex(
+        &self,
+        _name: &str,
+        _switch: littleguy_core::reflex_verdict::Switch,
+    ) -> Result<Response> {
+        reflex_list(&self.kit.config, None)
+    }
+
     /// Reversibility is off in a build without it.
     #[cfg(not(feature = "reversibility"))]
     #[expect(
@@ -3516,14 +3685,7 @@ impl Daemon {
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
-                let head = state.as_ref().and_then(|state| state.workspace.as_ref());
-                let generation = state.as_ref().map_or(0, |state| state.workspace_generation);
-                let looked = self
-                    .settle_workspace(crate::workspace_blobs::Known { head, generation })
-                    .await;
-                if let Some(head) = head.filter(|_| looked) {
-                    self.mend_workspace(head).await;
-                }
+                self.check_workspace(state.as_ref()).await;
             }
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "no state to read the marks from");
@@ -3542,7 +3704,7 @@ impl Daemon {
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
-        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+        self.drive_unasked(&id).await?;
         // With no run, there is no transcript to clear.
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
             // The research of the old conversation outlives the clear.
@@ -3553,7 +3715,7 @@ impl Daemon {
             let key = format!("new-conversation:{}", state.segments);
             let op = AgentOp::Control(Control::ClearTranscript);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
-            busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            self.drive_unasked(&id).await?;
         }
         self.kit.untrusted.reset(&[]);
         self.kit.untrusted.colleague().reset(&[]);
@@ -3733,6 +3895,11 @@ impl Daemon {
             keep_news(&self.kit, &state.transcript);
         }
         let ticks = state.as_ref().map_or(0, |state| state.ticks);
+        // A tick ran, so its loads count (ADR `a-tick-asks-the-gate-too`).
+        #[cfg(feature = "gate")]
+        if let Some(state) = &state {
+            context_gate::record_tick_loads(&self.kit, state, now);
+        }
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.
         #[cfg(any(feature = "followups", feature = "self-debug"))]
@@ -4679,6 +4846,7 @@ impl Daemon {
         // A failed step stops the tick before its release. The kept answers
         // still go, so a broken run does not hold them.
         if ticked.is_err() {
+            self.live.rests();
             self.send_kept_answers().await;
         }
         ticked
@@ -4700,12 +4868,16 @@ impl Daemon {
         // anyway, so the tick polls only when the poll has more to do.
         // An idle tick knows the run of the assistant from its check. A
         // second lookup lists the runs again for the same run.
+        let id = self.routing.assistant().clone();
         let first = match self.poll_plan()? {
             Poll::Needed => {
                 self.rt.poll_once().await?;
-                busy::drive(&mut self.rt, &self.kit.runtime, self.routing.assistant()).await?
+                self.drive_unasked(&id).await?
             }
-            Poll::Idle(run) => self.idle_drive(run).await?,
+            Poll::Idle(run) => {
+                let run = self.idle_drive(run).await;
+                self.driven(&id, run, false).await?
+            }
         };
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]
@@ -4716,7 +4888,7 @@ impl Daemon {
         // The arm comes after the drive, so a due brief tick runs first. A
         // second drive books the armed tick at once.
         let run = if self.arm_wake().await?.is_some() {
-            busy::drive(&mut self.rt, &self.kit.runtime, self.routing.assistant()).await?
+            self.drive_unasked(&id).await?
         } else {
             first
         };
@@ -6028,8 +6200,9 @@ async fn serve(
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(stop);
-    tracing::info!(assistant = %daemon.assistant(), "littleguy is listening");
-    loop {
+    // A failure runs no job, and takes the same way out as a stop.
+    let begun = daemon.listens();
+    while begun.is_ok() {
         tokio::select! {
             queued = rx.recv() => {
                 let Some(queued) = queued else { break };
@@ -6092,7 +6265,7 @@ async fn serve(
     if let Some(connections) = daemon.connections.take() {
         connections.stop().await;
     }
-    Ok(())
+    begun
 }
 
 /// Asks the daemon for the cursors of `service`.
@@ -6676,6 +6849,8 @@ mod prompts;
 mod reads;
 #[cfg(feature = "refine")]
 mod refine;
+#[cfg(feature = "reflexes")]
+mod reflexes;
 mod reload;
 #[cfg(feature = "camel")]
 mod replies;
@@ -10226,6 +10401,8 @@ mod tests {
                 "thread",
                 "threads",
                 "merged",
+                // A sync of a project.
+                "moved_to",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -12305,7 +12482,10 @@ mod tests {
             outcome.starts_with("ran; was refused write_file; answered: "),
             "{outcome}"
         );
-        assert!(outcome.contains("may only read data"), "{outcome}");
+        assert!(
+            outcome.contains("workspace") && outcome.contains("[permissions] unattended"),
+            "{outcome}"
+        );
         assert!(!outcome.contains("noted"), "{outcome}");
         let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await
         else {
@@ -14706,6 +14886,8 @@ mod tests {
     mod idle;
     // The test backend lives with the scripts, and the wake with the
     // follow-ups.
+    #[cfg(feature = "house-rules")]
+    mod house_rules;
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
     mod lost_files;
@@ -14739,6 +14921,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(all(feature = "heartbeat", feature = "clock", feature = "sandbox"))]
+    mod stops;
     #[cfg(feature = "slack")]
     mod stranger_replies;
     #[cfg(feature = "subthreads")]

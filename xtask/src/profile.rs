@@ -94,6 +94,11 @@ pub struct DaemonArgs {
     /// summary prints the cost of one.
     #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "idle", "pages", "pushes", "reads", "restart", "thread"])]
     pub recalls: u32,
+    /// How many skills the agent keeps, each a `SKILL.md` of about 3 KB in
+    /// the skills folder. The idle tick looks at each one. With `--recalls`
+    /// the agent has 30 unless this says another number.
+    #[arg(long, default_value_t = 0)]
+    pub skills: u32,
     /// How many times a browser tab of the owner opens the chat and polls
     /// after the messages. An open tab polls once a minute, so these
     /// requests repeat all day. The summary prints the cost of one page
@@ -439,9 +444,7 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         text.push_str(&rig.section());
     }
     fs::write_string(&config, text)?;
-    if args.recalls > 0 {
-        recalls::add_skills(&home)?;
-    }
+    recalls::add_skills(&home, recalls::skills(args.skills, args.recalls))?;
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
@@ -696,12 +699,17 @@ const PER_OP: [(&str, &str); 4] = [
 ];
 
 /// The work of one tick, each with its label: the read of the next wake
-/// of the runtime. An idle tick reads it to learn whether a wake fell
-/// due. The summary divides its cost by the ticks.
-const PER_TICK: [(&str, &str); 1] = [(
-    "wake read",
-    "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
-)];
+/// of the runtime, and the look at the skills folder. An idle tick reads
+/// the wake to learn whether one fell due, and looks at the folder to
+/// learn whether a skill changed. The summary divides each cost by the
+/// ticks.
+const PER_TICK: [(&str, &str); 2] = [
+    (
+        "wake read",
+        "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
+    ),
+    ("skills look", "lg::skills::stamp "),
+];
 
 /// The commit count of the runtime database, which the idle tick reads
 /// to learn whether anything changed since its last drive. A quiet tick

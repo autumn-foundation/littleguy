@@ -840,7 +840,8 @@ pub mod tests {
         ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
             Box::pin(async move {
                 self.seen.lock().unwrap().push(request.clone());
-                if let Some(error) = self.failure.lock().unwrap().take() {
+                let failure = self.failure.lock().unwrap().take();
+                if let Some(error) = failure {
                     return Err(error);
                 }
                 let text = self.replies.lock().unwrap().pop().unwrap_or_default();

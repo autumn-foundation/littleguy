@@ -44,6 +44,7 @@ mod tests {
     use crate::Config;
 
     use super::*;
+    use crate::ids::is_reserved_device;
 
     #[test]
     fn a_config_without_owner_takes_the_default_owner() {
@@ -115,6 +116,8 @@ mod tests {
             named in "[a-z][a-z0-9_-]{0,15}",
             default in "[!-~]{1,128}",
         ) {
+            // No owner takes a name that Windows reserves, such as `prn`.
+            prop_assume!(!is_reserved_device(&named) && !is_reserved_device(&default));
             let text = format!("owner = \"{named}\"");
             let with = Config::parse_with_owner(&text, Some(&default)).unwrap();
             let named = OwnerName::new(named).unwrap();

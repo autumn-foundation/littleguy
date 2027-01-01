@@ -383,6 +383,10 @@ pub const ALL: &[Feature] = &[
         name: "thread-spend",
         on: cfg!(feature = "thread-spend"),
     },
+    Feature {
+        name: "thread-resend",
+        on: cfg!(feature = "thread-resend"),
+    },
 ];
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A

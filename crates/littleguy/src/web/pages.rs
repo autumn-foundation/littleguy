@@ -168,7 +168,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
 /// The routes of the side threads (ADR `a-littleguy-has-side-threads`).
 #[cfg(feature = "subthreads")]
 fn thread_routes() -> Vec<autumn_web::Route> {
-    routes![
+    let pages = routes![
         threads::list,
         threads::open,
         threads::show,
@@ -178,7 +178,16 @@ fn thread_routes() -> Vec<autumn_web::Route> {
         threads::rename,
         threads::archive,
         threads::restore,
-    ]
+    ];
+    #[cfg(feature = "thread-resend")]
+    let pages = pages
+        .into_iter()
+        .chain(routes![
+            threads::unanswered::resend,
+            threads::unanswered::dismiss,
+        ])
+        .collect();
+    pages
 }
 
 /// No side threads in a build without them.

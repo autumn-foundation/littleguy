@@ -71,7 +71,7 @@ const RESERVED_DEVICE_NAMES: [&str; 22] = [
 /// ignores a trailing space or dot, and a device name after a path separator,
 /// but every id shares one shape and `/` is graphic ASCII, so only the part
 /// before the first `.` is compared.
-fn is_reserved_device(text: &str) -> bool {
+pub(crate) fn is_reserved_device(text: &str) -> bool {
     let stem = text.split('.').next().unwrap_or(text);
     let lower = stem.to_ascii_lowercase();
     RESERVED_DEVICE_NAMES.contains(&lower.as_str())
@@ -252,6 +252,26 @@ impl std::str::FromStr for SubthreadId {
 impl fmt::Display for SubthreadId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#{}", self.0)
+    }
+}
+
+/// The number of a message that waits for a turn of a side thread, or that
+/// got no answer there (ADR `a-side-thread-keeps-an-unanswered-message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ThreadMessageId(i64);
+
+impl ThreadMessageId {
+    /// Wraps the number of a row.
+    #[must_use]
+    pub const fn new(number: i64) -> Self {
+        Self(number)
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
     }
 }
 

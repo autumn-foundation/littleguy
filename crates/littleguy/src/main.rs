@@ -3292,7 +3292,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
-    let _telemetry = start_telemetry(&config)?;
+    let _telemetry = start_telemetry(&config, false)?;
     set_slow_sql()?;
     let db = match args.db.clone() {
         Some(db) => db,
@@ -3418,6 +3418,34 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     let (text, ok) = client::render_for(socket, request, &response).await;
     out::line(&text)?;
     Ok(ok)
+}
+
+/// `lg threads`.
+async fn threads(socket: &Path, command: Option<threads_command::ThreadsCommand>) -> Result<bool> {
+    #[cfg(feature = "thread-resend")]
+    if let Some(threads_command::ThreadsCommand::Show { thread }) = command {
+        return show_thread(socket, thread).await;
+    }
+    ask(socket, &threads_command::ThreadsCommand::request(command)).await
+}
+
+/// Prints the turns of the side thread `thread`, then each message that got
+/// no answer there.
+#[cfg(feature = "thread-resend")]
+async fn show_thread(socket: &Path, thread: littleguy_core::SubthreadId) -> Result<bool> {
+    let show = Some(threads_command::ThreadsCommand::Show { thread });
+    let shown = ask(socket, &threads_command::ThreadsCommand::request(show)).await?;
+    let lost = client::send(socket, &Request::SubthreadUnanswered { thread }).await?;
+    if let Response::SubthreadUnanswered { entries } = &lost
+        && !entries.is_empty()
+    {
+        out::line(&client::render(&lost).0)?;
+        out::line(&format!(
+            "`lg threads resend {0}` sends it again, `lg threads dismiss {0}` lets it go",
+            thread.get()
+        ))?;
+    }
+    Ok(shown)
 }
 
 /// Prints the Ahead list of the next `hours` as an iCalendar file. A
@@ -3578,9 +3606,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
-        Command::Threads { command } => {
-            ask(&socket, &threads_command::ThreadsCommand::request(command)).await
-        }
+        Command::Threads { command } => threads(&socket, command).await,
         #[cfg(feature = "ahead-ics")]
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
@@ -3654,7 +3680,7 @@ static LATE: std::sync::OnceLock<std::sync::Arc<telemetry::Late>> = std::sync::O
 /// Returns an error when the token of the section is not set, or an
 /// exporter does not build.
 #[cfg(feature = "otel")]
-fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
+fn start_telemetry(config: &Config, trial: bool) -> Result<Option<telemetry::Guard>> {
     let Some(section) = &config.telemetry else {
         return Ok(None);
     };
@@ -3662,7 +3688,7 @@ fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
         tracing::warn!("no OpenTelemetry layer is installed, so [telemetry] sends nothing");
         return Ok(None);
     };
-    telemetry::start(late, section, config.owner.as_str(), |name| {
+    telemetry::start(late, section, config.owner.as_str(), trial, |name| {
         std::env::var(name).ok()
     })
     .map(Some)
@@ -3672,7 +3698,7 @@ fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
 /// it starts nothing.
 #[cfg(not(feature = "otel"))]
 #[expect(clippy::unnecessary_wraps, reason = "the build with otel can fail")]
-const fn start_telemetry(_: &Config) -> Result<Option<telemetry::Guard>> {
+const fn start_telemetry(_: &Config, _: bool) -> Result<Option<telemetry::Guard>> {
     Ok(None)
 }
 
@@ -4900,6 +4926,22 @@ mod tests {
             Request::SubthreadArchive { thread: third }
         );
         assert!(Cli::try_parse_from(["lg", "threads", "archive", "0"]).is_err());
+        #[cfg(feature = "thread-resend")]
+        for (words, thread) in [
+            (vec!["lg", "threads", "resend"], None),
+            (vec!["lg", "threads", "resend", "3"], Some(third)),
+        ] {
+            let Command::Threads { command } = Cli::try_parse_from(words).unwrap().command else {
+                panic!("not threads");
+            };
+            assert_eq!(
+                threads_command::ThreadsCommand::request(command),
+                Request::SubthreadResend {
+                    thread,
+                    message: None
+                }
+            );
+        }
         let cli = Cli::try_parse_from(["lg", "threads", "send", "3", "ship", "it"]).unwrap();
         let Command::Threads { command } = cli.command else {
             panic!("not threads");

@@ -140,7 +140,7 @@ impl Rig {
             git: serve(move |request, stream| proxy(&remote, request, stream))?,
             model: serve(move |request, stream| {
                 let calls = next_call(&request.body, &edited);
-                stream.write_all(&reply(calls)).map_err(Into::into)
+                stream.write_all(&reply(calls, 0)).map_err(Into::into)
             })?,
         })
     }
@@ -243,10 +243,11 @@ fn next_call(
 }
 
 /// The streamed answer of the model: a tool call, or the end of its work.
-fn reply(call: Option<(&'static str, serde_json::Value)>) -> Vec<u8> {
+/// `at` makes the id of the call unique in its op.
+pub fn reply(call: Option<(&'static str, serde_json::Value)>, at: usize) -> Vec<u8> {
     let (delta, finish) = match call {
         Some((name, arguments)) => (
-            serde_json::json!({"tool_calls": [{"index": 0, "id": format!("call_{name}"),
+            serde_json::json!({"tool_calls": [{"index": 0, "id": format!("call_{name}_{at}"),
                 "type": "function",
                 "function": {"name": name, "arguments": arguments.to_string()}}]}),
             "tool_calls",
@@ -264,7 +265,7 @@ fn reply(call: Option<(&'static str, serde_json::Value)>) -> Vec<u8> {
 
 /// One HTTP request.
 #[derive(Debug, Default)]
-struct Request {
+pub struct Request {
     /// The method.
     method: String,
     /// The path and the query.
@@ -272,7 +273,7 @@ struct Request {
     /// The headers, each name in lower case.
     headers: Vec<(String, String)>,
     /// The body.
-    body: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -314,7 +315,7 @@ impl Request {
 
 /// Starts a server on a free loopback port that gives each request to
 /// `answer`.
-fn serve(
+pub fn serve(
     answer: impl Fn(&Request, &mut TcpStream) -> Result<()> + Send + Sync + 'static,
 ) -> Result<SocketAddr> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("binding a server")?;

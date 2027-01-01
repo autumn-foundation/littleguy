@@ -11,8 +11,9 @@
 //! whether it owes the main chat a report, and whether it stops.
 
 use autumn_harvest_agent::AgentError;
-use littleguy_core::SubthreadId;
 use littleguy_core::subthread::{Marks, Phase, joined, may_write};
+use littleguy_core::thread_message::{Happens, Stand, repeats, step};
+use littleguy_core::{SubthreadId, ThreadMessageId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::SqliteStores;
@@ -36,6 +37,19 @@ pub struct Ask {
     pub text: String,
     /// Whether a person watched the run that sent it.
     pub attended: bool,
+}
+
+/// One message that got no answer, for the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unanswered {
+    /// Its number.
+    pub id: ThreadMessageId,
+    /// The message.
+    pub text: String,
+    /// Why there is no answer.
+    pub error: String,
+    /// When it was sent, in epoch milliseconds.
+    pub at_ms: i64,
 }
 
 /// Who asks, and how.
@@ -83,6 +97,91 @@ pub struct Turn {
     pub marks: Marks,
 }
 
+const fn stand_text(stand: Stand) -> &'static str {
+    match stand {
+        Stand::Waits => "waits",
+        Stand::Done => "done",
+        Stand::Failed => "failed",
+        Stand::Stopped => "stopped",
+        Stand::Resent => "resent",
+        Stand::Dismissed => "dismissed",
+    }
+}
+
+/// The stand of a stored text. A text that no version wrote reads as done,
+/// so it runs no turn and the same message again is a loop.
+fn stand_of(text: &str) -> Stand {
+    match text {
+        "waits" => Stand::Waits,
+        "failed" => Stand::Failed,
+        "stopped" => Stand::Stopped,
+        "resent" => Stand::Resent,
+        "dismissed" => Stand::Dismissed,
+        _ => Stand::Done,
+    }
+}
+
+/// Moves the message `ask` with `event`, when the kernel allows it. Returns
+/// whether it moved.
+fn move_ask(tx: &Transaction<'_>, ask: ThreadMessageId, event: Happens) -> rusqlite::Result<bool> {
+    let now: Option<String> = tx
+        .query_row(
+            "SELECT state FROM subthread_asks WHERE id = ?1",
+            params![ask.get()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(next) = now.and_then(|text| step(stand_of(&text), event)) else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE subthread_asks SET state = ?2 WHERE id = ?1",
+        params![ask.get(), stand_text(next)],
+    )?;
+    Ok(true)
+}
+
+/// Notes that the message `ask` got no answer, and `why`. Returns whether it
+/// is new.
+pub(crate) fn fail(
+    tx: &Transaction<'_>,
+    ask: ThreadMessageId,
+    why: &str,
+) -> rusqlite::Result<bool> {
+    let moved = move_ask(tx, ask, Happens::Fail)?;
+    if moved {
+        tx.execute(
+            "UPDATE subthread_asks SET error = ?2 WHERE id = ?1",
+            params![ask.get(), why],
+        )?;
+    }
+    Ok(moved)
+}
+
+/// The messages with no answer of the thread `id`, the first one first. With
+/// `only`, at most that one.
+fn failed_in(
+    conn: &Connection,
+    id: SubthreadId,
+    only: Option<ThreadMessageId>,
+) -> rusqlite::Result<Vec<Unanswered>> {
+    let mut statement = conn.prepare(
+        "SELECT id, text, error, at_ms FROM subthread_asks \
+         WHERE thread = ?1 AND state = 'failed' ORDER BY id",
+    )?;
+    let rows = statement.query_map(params![id.get()], |row| {
+        Ok(Unanswered {
+            id: ThreadMessageId::new(row.get(0)?),
+            text: row.get(1)?,
+            error: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            at_ms: row.get(3)?,
+        })
+    })?;
+    let mut all: Vec<Unanswered> = rows.collect::<rusqlite::Result<_>>()?;
+    all.retain(|message| only.is_none_or(|only| message.id == only));
+    Ok(all)
+}
+
 fn marks_in(conn: &Connection, id: SubthreadId) -> rusqlite::Result<Marks> {
     conn.query_row(
         "SELECT outside, colleague FROM subthreads WHERE id = ?1",
@@ -123,6 +222,11 @@ fn put(
         params![asker.key, id.get(), text, asker.attended, asker.now_ms],
     )?;
     Ok(())
+}
+
+/// `thread` again, with the message that it just got in its counts.
+fn counted(tx: &Transaction<'_>, thread: Subthread) -> rusqlite::Result<Subthread> {
+    Ok(find(tx, thread.id)?.unwrap_or(thread))
 }
 
 impl SqliteStores {
@@ -182,13 +286,14 @@ impl SqliteStores {
                 subthread,
             )?;
             put(tx, thread.id, brief, asker)?;
-            Ok(Asked::Waits(thread))
+            Ok(Asked::Waits(counted(tx, thread)?))
         })
     }
 
     /// Sends `text` from the main chat to the thread `id`. The thread keeps
     /// the marks of the message. The same text again within [`REPEAT_MS`] is
-    /// a loop, and it is refused.
+    /// a loop, and it is refused. A person may send a message again that got
+    /// no answer, and the new one takes its place ([`repeats`]).
     ///
     /// In a thread that the owner opened, [`may_write`] decides, and the
     /// message starts with [`PASSED_ON`].
@@ -218,13 +323,20 @@ impl SqliteStores {
             if thread.phase == Phase::Archived {
                 return Ok(Asked::Archived(thread));
             }
-            let repeated: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM subthread_asks \
-                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3 AND state != 'stopped')",
-                params![id.get(), asker.now_ms.saturating_sub(REPEAT_MS), text],
-                |row| row.get(0),
-            )?;
-            if repeated {
+            let before: Vec<(i64, String)> = tx
+                .prepare(
+                    "SELECT id, state FROM subthread_asks \
+                     WHERE thread = ?1 AND at_ms > ?2 AND text = ?3",
+                )?
+                .query_map(
+                    params![id.get(), asker.now_ms.saturating_sub(REPEAT_MS), text],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            if before
+                .iter()
+                .any(|(_, state)| repeats(stand_of(state), asker.attended))
+            {
                 return Ok(Asked::Repeat(thread));
             }
             let marks = joined(asker.marks, marks_in(tx, id)?);
@@ -232,8 +344,15 @@ impl SqliteStores {
                 "UPDATE subthreads SET outside = ?2, colleague = ?3 WHERE id = ?1",
                 params![id.get(), marks.outside, marks.colleague],
             )?;
+            // The new message takes the place of each one like it that got no
+            // answer, however old.
+            for message in failed_in(tx, id, None)? {
+                if message.text == text {
+                    move_ask(tx, message.id, Happens::Resend)?;
+                }
+            }
             put(tx, id, text, asker)?;
-            Ok(Asked::Waits(thread))
+            Ok(Asked::Waits(counted(tx, thread)?))
         })
     }
 
@@ -321,11 +440,89 @@ impl SqliteStores {
     /// Returns an error when the store cannot write.
     pub fn end_ask(&self, ask: i64) -> Result<(), AgentError> {
         self.write(|tx| {
-            tx.execute(
-                "UPDATE subthread_asks SET state = 'done' WHERE id = ?1",
-                params![ask],
-            )?;
+            move_ask(tx, ThreadMessageId::new(ask), Happens::Take)?;
             Ok(())
+        })
+    }
+
+    /// Keeps the message `ask` for the owner: no turn could take it, and
+    /// `why` says what happened.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn fail_ask(&self, ask: i64, why: &str) -> Result<(), AgentError> {
+        self.write(|tx| {
+            fail(tx, ThreadMessageId::new(ask), why)?;
+            Ok(())
+        })
+    }
+
+    /// The messages of the thread `id` that got no answer, the first one
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub fn unanswered(&self, id: SubthreadId) -> Result<Vec<Unanswered>, AgentError> {
+        self.read(|conn| Ok(failed_in(conn, id, None)?))
+    }
+
+    /// Sends each message of the thread `id` that got no answer again, or
+    /// only the message `only`. Each one waits for a turn as a new message,
+    /// in the same order. It keeps whether a person watched, so it gets no
+    /// more rights than the first time. An archived thread takes none.
+    /// Returns how many went out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn resend_unanswered(
+        &self,
+        id: SubthreadId,
+        only: Option<ThreadMessageId>,
+        now_ms: i64,
+    ) -> Result<usize, AgentError> {
+        self.write(|tx| {
+            if !find(tx, id)?.is_some_and(|thread| thread.phase != Phase::Archived) {
+                return Ok(0);
+            }
+            let mut sent = 0;
+            for message in failed_in(tx, id, only)? {
+                if move_ask(tx, message.id, Happens::Resend)? {
+                    tx.execute(
+                        "INSERT INTO subthread_asks (key, thread, text, attended, at_ms) \
+                         SELECT ?2, thread, text, attended, ?3 FROM subthread_asks WHERE id = ?1",
+                        params![
+                            message.id.get(),
+                            format!("again:{}", message.id.get()),
+                            now_ms
+                        ],
+                    )?;
+                    sent += 1;
+                }
+            }
+            Ok(sent)
+        })
+    }
+
+    /// Lets each message of the thread `id` go that got no answer, or only
+    /// the message `only`. Returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn dismiss_unanswered(
+        &self,
+        id: SubthreadId,
+        only: Option<ThreadMessageId>,
+    ) -> Result<usize, AgentError> {
+        self.write(|tx| {
+            let mut gone = 0;
+            for message in failed_in(tx, id, only)? {
+                gone += usize::from(move_ask(tx, message.id, Happens::Dismiss)?);
+            }
+            Ok(gone)
         })
     }
 
@@ -384,9 +581,9 @@ impl SqliteStores {
         })
     }
 
-    /// Starts a turn of the thread `id`: whether a person watches it, and
-    /// whether it owes the main chat a report. Keep the failure count for
-    /// reads and reports, even across a restart.
+    /// Starts the turn of the message `key` in the thread `id`: whether a
+    /// person watches it, and whether it owes the main chat a report. Keep the
+    /// failure count for reads and reports, even across a restart.
     ///
     /// # Errors
     ///
@@ -394,21 +591,22 @@ impl SqliteStores {
     pub fn begin_turn(
         &self,
         id: SubthreadId,
-        attended: bool,
-        owes: bool,
+        key: &str,
+        (attended, owes): (bool, bool),
         failures_before: u64,
         segments_before: u64,
     ) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
                 "UPDATE subthreads SET attended = ?2, owes = ?3, stopping = 0, \
-                 failures_before = ?4, segments_before = ?5 WHERE id = ?1",
+                 failures_before = ?4, segments_before = ?5, turn_key = ?6 WHERE id = ?1",
                 params![
                     id.get(),
                     attended,
                     owes,
                     i64::try_from(failures_before).unwrap_or(i64::MAX),
-                    i64::try_from(segments_before).unwrap_or(i64::MAX)
+                    i64::try_from(segments_before).unwrap_or(i64::MAX),
+                    key
                 ],
             )?;
             Ok(())
@@ -539,6 +737,16 @@ mod tests {
         }
     }
 
+    /// What `asked` did, and in which thread. The counts of a thread change
+    /// with each message.
+    fn did(asked: Asked) -> (&'static str, SubthreadId) {
+        match asked {
+            Asked::Waits(thread) => ("waits", thread.id),
+            Asked::Repeat(thread) => ("repeat", thread.id),
+            other => panic!("the message reaches a thread: {other:?}"),
+        }
+    }
+
     #[test]
     fn the_messages_of_a_thread_run_in_order_and_once() {
         let stores = stores();
@@ -546,12 +754,8 @@ mod tests {
         assert_eq!(thread.opener, Opener::Assistant);
         assert_eq!(opened(&stores, "c1", "fix the docs"), thread, "a retry");
         for _ in 0..2 {
-            assert_eq!(
-                stores
-                    .ask_subthread(thread.id, "and the site", &asker("c2", 2))
-                    .unwrap(),
-                Asked::Waits(thread.clone())
-            );
+            let sent = stores.ask_subthread(thread.id, "and the site", &asker("c2", 2));
+            assert_eq!(did(sent.unwrap()), ("waits", thread.id));
         }
         assert_eq!(stores.subthreads_with_work().unwrap(), [thread.id]);
         let first = stores.next_ask(thread.id).unwrap().unwrap();
@@ -621,25 +825,17 @@ mod tests {
         let again = stores
             .open_asked(None, "fix the docs", &asker("c2", 9))
             .unwrap();
-        assert_eq!(again, Asked::Repeat(one.clone()));
+        assert_eq!(did(again), ("repeat", one.id));
         // A later message with that text is not the brief of its thread.
         let two = opened(&stores, "c3", "fix the site");
         stores
             .ask_subthread(two.id, "once more", &asker("c4", 10))
             .unwrap();
         opened(&stores, "c5", "once more");
-        assert_eq!(
-            stores
-                .ask_subthread(two.id, "once more", &asker("c6", 11))
-                .unwrap(),
-            Asked::Repeat(two.clone())
-        );
-        assert_eq!(
-            stores
-                .ask_subthread(two.id, "once more", &asker("c7", 11 + REPEAT_MS))
-                .unwrap(),
-            Asked::Waits(two)
-        );
+        let soon = stores.ask_subthread(two.id, "once more", &asker("c6", 11));
+        assert_eq!(did(soon.unwrap()), ("repeat", two.id));
+        let late = stores.ask_subthread(two.id, "once more", &asker("c7", 11 + REPEAT_MS));
+        assert_eq!(did(late.unwrap()), ("waits", two.id));
         // An archived thread is out of the way.
         let brief = stores.next_ask(one.id).unwrap().unwrap();
         stores.end_ask(brief.id).unwrap();
@@ -675,11 +871,11 @@ mod tests {
         assert_eq!(stores.next_ask(owned.id).unwrap(), None);
         assert_eq!(stores.turn_of(owned.id).unwrap().unwrap().marks, CLEAN);
         let sent = stores.ask_subthread(owned.id, "x", &asker("c1", 2));
-        assert_eq!(sent.unwrap(), Asked::Waits(owned.clone()));
+        assert_eq!(did(sent.unwrap()), ("waits", owned.id));
         let ask = stores.next_ask(owned.id).unwrap().unwrap();
         assert_eq!(ask.text, format!("{PASSED_ON}x"));
         let again = stores.ask_subthread(owned.id, "x", &asker("c3", 3));
-        assert_eq!(again.unwrap(), Asked::Repeat(owned.clone()), "a loop");
+        assert_eq!(did(again.unwrap()), ("repeat", owned.id), "a loop");
         // The stop and the archive stay with the owner.
         assert!(matches!(
             stores.stop_asked(owned.id).unwrap(),
@@ -726,8 +922,7 @@ mod tests {
     #[test]
     fn a_stop_allows_a_new_send_of_only_the_dropped_message() {
         let stores = stores();
-        let thread = opened(&stores, "c1", "one");
-        let id = thread.id;
+        let id = opened(&stores, "c1", "one").id;
         let first = stores.next_ask(id).unwrap().unwrap();
         stores.end_ask(first.id).unwrap();
         stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
@@ -736,15 +931,122 @@ mod tests {
 
         stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
         assert_eq!(stores.next_ask(id).unwrap(), None, "a replay stays dropped");
-        assert_eq!(
-            stores.ask_subthread(id, "one", &asker("c3", 3)).unwrap(),
-            Asked::Repeat(thread.clone())
-        );
-        assert_eq!(
-            stores.ask_subthread(id, "two", &asker("c4", 4)).unwrap(),
-            Asked::Waits(thread)
-        );
+        let one = stores.ask_subthread(id, "one", &asker("c3", 3));
+        assert_eq!(did(one.unwrap()), ("repeat", id));
+        let two = stores.ask_subthread(id, "two", &asker("c4", 4));
+        assert_eq!(did(two.unwrap()), ("waits", id));
         assert_eq!(stores.next_ask(id).unwrap().unwrap().key, "c4");
+    }
+
+    /// Runs the next message of `id`, in a turn that fails with `why`, or
+    /// that answers.
+    fn turn(stores: &SqliteStores, id: SubthreadId, why: Option<&str>) -> Ask {
+        let ask = stores.next_ask(id).unwrap().unwrap();
+        stores
+            .begin_turn(id, &ask.key, (ask.attended, false), 0, 0)
+            .unwrap();
+        stores.move_subthread(id, Event::Start, 5).unwrap();
+        stores.end_ask(ask.id).unwrap();
+        stores.end_subthread(id, 6, why).unwrap();
+        ask
+    }
+
+    #[test]
+    fn a_message_with_no_answer_stays_until_the_owner_sends_it_again() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        turn(&stores, id, Some("HTTP 400"));
+        turn(&stores, id, Some("HTTP 500"));
+        let lost = stores.unanswered(id).unwrap();
+        let seen: Vec<_> = lost
+            .iter()
+            .map(|m| (m.text.as_str(), m.error.as_str(), m.at_ms))
+            .collect();
+        assert_eq!(seen, [("one", "HTTP 400", 1), ("two", "HTTP 500", 2)]);
+        let count = || {
+            let thread = stores.subthread(id).unwrap().unwrap();
+            (thread.queued, thread.unanswered)
+        };
+        assert_eq!(count(), (0, 2));
+
+        // Both go out once, in order, each as a new message.
+        assert_eq!(stores.resend_unanswered(id, None, 7).unwrap(), 2);
+        assert_eq!(stores.resend_unanswered(id, None, 8).unwrap(), 0);
+        assert_eq!(stores.unanswered(id).unwrap(), Vec::new());
+        assert_eq!(count(), (2, 0));
+        assert_eq!(stores.subthreads_with_work().unwrap(), [id]);
+        let first = turn(&stores, id, None);
+        assert_eq!((first.text.as_str(), first.attended), ("one", true));
+        assert_ne!(first.key, "c1", "the key of a turn that ran runs nothing");
+        // A second failure keeps the message again.
+        let second = turn(&stores, id, Some("HTTP 400"));
+        assert_eq!(second.text, "two");
+        assert_eq!(count(), (0, 1));
+        let again = stores.unanswered(id).unwrap().remove(0);
+        assert_eq!(stores.dismiss_unanswered(id, Some(again.id)).unwrap(), 1);
+        assert_eq!(stores.resend_unanswered(id, None, 9).unwrap(), 0);
+        assert_eq!(count(), (0, 0));
+    }
+
+    #[test]
+    fn one_message_goes_out_alone_and_an_archived_thread_takes_none() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        stores.ask_subthread(id, "two", &asker("c2", 2)).unwrap();
+        turn(&stores, id, Some("x"));
+        turn(&stores, id, Some("x"));
+        let other = opened(&stores, "c3", "three").id;
+        let two = stores.unanswered(id).unwrap().remove(1).id;
+        assert_eq!(stores.resend_unanswered(other, Some(two), 7).unwrap(), 0);
+        assert_eq!(stores.resend_unanswered(id, Some(two), 7).unwrap(), 1);
+        assert_eq!(turn(&stores, id, None).text, "two");
+        stores.move_subthread(id, Event::Archive, 8).unwrap();
+        assert_eq!(stores.resend_unanswered(id, None, 9).unwrap(), 0);
+        assert_eq!(stores.unanswered(id).unwrap().len(), 1, "it stays");
+    }
+
+    #[test]
+    fn a_resend_gets_no_more_rights_than_the_first_time() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        turn(&stores, id, None);
+        stores
+            .wake_subthread(id, "job-1", "a job ended", 2)
+            .unwrap();
+        assert!(!turn(&stores, id, Some("x")).attended);
+        stores.resend_unanswered(id, None, 3).unwrap();
+        assert!(!turn(&stores, id, None).attended);
+    }
+
+    #[test]
+    fn only_a_watched_chat_sends_a_message_again_that_got_no_answer() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        turn(&stores, id, Some("x"));
+        let alone = Asker {
+            attended: false,
+            ..asker("c2", 2)
+        };
+        let answer = stores.ask_subthread(id, "one", &alone).unwrap();
+        assert!(matches!(answer, Asked::Repeat(_)), "a loop: {answer:?}");
+        let answer = stores.ask_subthread(id, "one", &asker("c3", 3)).unwrap();
+        assert!(matches!(answer, Asked::Waits(_)), "{answer:?}");
+        // The new message took the place of the first one.
+        assert_eq!(stores.unanswered(id).unwrap(), Vec::new());
+        let answer = stores.ask_subthread(id, "one", &asker("c4", 4)).unwrap();
+        assert!(matches!(answer, Asked::Repeat(_)), "it waits: {answer:?}");
+    }
+
+    #[test]
+    fn a_turn_of_the_owner_that_fails_marks_no_message_of_the_main_chat() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        turn(&stores, id, None);
+        stores.begin_turn(id, "web-1", (true, false), 0, 1).unwrap();
+        stores.move_subthread(id, Event::Start, 7).unwrap();
+        stores.end_subthread(id, 8, Some("x")).unwrap();
+        assert_eq!(stores.unanswered(id).unwrap(), Vec::new());
     }
 
     #[test]
@@ -757,7 +1059,7 @@ mod tests {
             !stores.turn_of(id).unwrap().unwrap().stopping,
             "nothing runs"
         );
-        stores.begin_turn(id, false, true, 3, 7).unwrap();
+        stores.begin_turn(id, "c9", (false, true), 3, 7).unwrap();
         stores.move_subthread(id, Event::Start, 2).unwrap();
         let turn = stores.turn_of(id).unwrap().unwrap();
         assert_eq!(turn.failures_before, Some(3));

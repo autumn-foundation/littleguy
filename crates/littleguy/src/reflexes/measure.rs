@@ -9,7 +9,9 @@
 use std::sync::Arc;
 
 use littleguy_core::reflex_rules::Reflex;
-use littleguy_core::reflex_verdict::{Act, Arms, HOLD_OUT, Switch, act, held_back, verdict};
+use littleguy_core::reflex_verdict::{
+    Act, Arms, HOLD_OUT, Switch, Verdict, act, held_back, needs_verdict, verdict,
+};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::reflex_log::{Said, Standing};
 
@@ -91,7 +93,7 @@ impl Measure {
     pub fn came(&self, reflex: &Measured<'_>, run: &str) {
         let Some(stores) = &self.stores else { return };
         let noted = stores
-            .reflex_in_run(reflex.name, reflex.version, run, now_ms())
+            .reflex_so_far(reflex.name, reflex.version, run)
             .and_then(|(_, texts)| {
                 if texts.own == 0 {
                     return Ok(());
@@ -113,18 +115,32 @@ impl Measure {
         let Some(stores) = &self.stores else {
             return act(Switch::Kept, verdict(Arms::default()), false, false, before);
         };
-        let read = stores.reflex_in_run(reflex.name, reflex.version, run, now_ms());
-        let (standing, texts) = match read {
+        let read = stores
+            .reflex_so_far(reflex.name, reflex.version, run)
+            .and_then(|(switch, texts)| {
+                // The verdict counts each op of the log, so it comes last.
+                if !needs_verdict(switch, texts.all.saturating_add(before)) {
+                    return Ok((switch, Verdict::Measuring, texts));
+                }
+                // One read gives all three, so a switch that the owner turns
+                // in between never meets the numbers from before it.
+                stores
+                    .reflex_in_run(reflex.name, reflex.version, run, now_ms())
+                    .map(|(standing, texts)| {
+                        (standing.switch, verdict(reflex.arms(&standing)), texts)
+                    })
+            });
+        let (switch, verdict, texts) = match read {
             Ok(read) => read,
             Err(error) => {
                 tracing::warn!(%error, "the reflex log did not answer");
                 return Act::Rest;
             }
         };
-        let held = standing.switch != Switch::Kept && held(reflex.name, run);
+        let held = switch != Switch::Kept && held(reflex.name, run);
         act(
-            standing.switch,
-            verdict(reflex.arms(&standing)),
+            switch,
+            verdict,
             held,
             // Each reflex keeps the subjects of a run itself.
             false,
@@ -266,6 +282,94 @@ pub mod tests {
                 measure.came(&reflex, run);
             }
             assert_eq!(measure.act(&reflex, &shown[0], 0), Act::Speak);
+        }
+    }
+
+    /// What `reflex` did before it skipped the count: each call counted the
+    /// log, also when no verdict could change the act.
+    fn act_with_a_count(
+        stores: &SqliteStores,
+        reflex: &Measured<'_>,
+        run: &str,
+        before: u32,
+    ) -> Act {
+        let (standing, texts) = stores
+            .reflex_in_run(reflex.name, reflex.version, run, now_ms())
+            .unwrap();
+        act(
+            standing.switch,
+            verdict(reflex.arms(&standing)),
+            standing.switch != Switch::Kept && held(reflex.name, run),
+            false,
+            texts.all.saturating_add(before),
+        )
+    }
+
+    /// The rows of the log as the owner reads them: the standing of each
+    /// reflex and version.
+    fn standings(stores: &SqliteStores) -> Vec<Standing> {
+        ["index", "other"]
+            .into_iter()
+            .flat_map(|name| [7, 8].map(|version| (name, version)))
+            .map(|(name, version)| stores.reflex_standing(name, version, now_ms()).unwrap())
+            .collect()
+    }
+
+    proptest::proptest! {
+        /// Each row is a run, whether `other` or an older version wrote it,
+        /// its count of texts, whether the thing came later and whether it
+        /// is young.
+        #[test]
+        fn a_reflex_acts_as_it_did_with_a_count_each_time(
+            rows in proptest::collection::vec(
+                (0..60_u32, 0..8_u8, 1..3_u8, 0..3_u8, 0..8_u8),
+                0..120,
+            ),
+            position in 0..3_usize,
+            before in 0..5_u32,
+            wants_it: bool,
+        ) {
+            let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+            let again = Arc::new(SqliteStores::open_in_memory().unwrap());
+            let measure = Measure::new(Some(Arc::clone(&stores)));
+            let reflex = reflex(wants_it);
+            for (stores, by_count) in [(&stores, false), (&again, true)] {
+                stores.set_reflex(reflex.name, Switch::ALL[position]).unwrap();
+                for &(run, whose, texts, later, young) in &rows {
+                    let run = format!("r{run}");
+                    let said = Said {
+                        at_ms: if young == 0 { now_ms() } else { 0 },
+                        reflex: if whose == 0 { "other" } else { reflex.name },
+                        version: if whose == 1 { 8 } else { reflex.version },
+                        run: &run,
+                        held: held(reflex.name, &run),
+                        chars: 3,
+                    };
+                    for _ in 0..texts {
+                        stores.record_reflex(&said).unwrap();
+                    }
+                    for _ in 0..later {
+                        if !by_count {
+                            measure.came(&reflex, &run);
+                            continue;
+                        }
+                        let (_, texts) = stores
+                            .reflex_in_run(reflex.name, reflex.version, &run, now_ms())
+                            .unwrap();
+                        if texts.own > 0 {
+                            stores.reflex_came_later(reflex.name, &run).unwrap();
+                        }
+                    }
+                }
+            }
+            proptest::prop_assert_eq!(standings(&stores), standings(&again));
+            // Run 60 has no row.
+            for run in (0..=60).map(|n| format!("r{n}")) {
+                proptest::prop_assert_eq!(
+                    measure.act(&reflex, &run, before),
+                    act_with_a_count(&stores, &reflex, &run, before)
+                );
+            }
         }
     }
 }

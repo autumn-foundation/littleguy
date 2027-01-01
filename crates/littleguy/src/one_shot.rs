@@ -162,7 +162,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let place = Place::new(args.serve.db.clone())?;
     // The exporters send what waits at each way out of the task from here,
     // within a bound.
-    let telemetry = crate::start_telemetry(&config)?;
+    let telemetry = crate::start_telemetry(&config, args.trial)?;
     // From here a signal stops the task, and the task cleans up first.
     let mut alarm = stop::Alarm::listen();
     // The model comes from the config, then the flags, as for `lg serve`.

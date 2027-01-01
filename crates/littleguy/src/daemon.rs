@@ -2790,6 +2790,9 @@ impl Daemon {
             | Request::SubthreadRename { .. }
             | Request::SubthreadArchive { .. }
             | Request::SubthreadRestore { .. }
+            | Request::SubthreadUnanswered { .. }
+            | Request::SubthreadResend { .. }
+            | Request::SubthreadDismiss { .. }
             | Request::InSubthread { .. }) => Ok(no_threads(&request)),
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,

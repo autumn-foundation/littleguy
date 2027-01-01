@@ -92,7 +92,7 @@ fn paths(input: &Value, name: &str) -> Result<Vec<String>, AgentError> {
 /// `thread` as the model reads it.
 fn row(thread: &Subthread) -> Value {
     let entry = entry_of(thread);
-    json!({
+    let mut row = json!({
         "thread": thread.id.get(),
         "name": entry.name(),
         "state": entry.phase.label(),
@@ -101,7 +101,11 @@ fn row(thread: &Subthread) -> Value {
             Opener::Owner => "owner",
             Opener::Assistant => "you",
         },
-    })
+    });
+    if entry.unanswered > 0 {
+        row["messages_with_no_answer"] = json!(entry.unanswered);
+    }
+    row
 }
 
 impl Main {
@@ -352,7 +356,8 @@ const THREADS: &str = "Give a job to a side thread of yours. It is you, in a con
     can run while you go on, and one thread for each job. A small job you do here. One action \
     per call:\n\
     - list: each open thread with its number, name, state, project and who opened it. Use it to \
-    find the threads that a message is for.\n\
+    find the threads that a message is for, and to see whether one has messages that got no \
+    answer, such as after an error of the model provider.\n\
     - open (message, name): open a thread for a job. The message is all that it knows, so say the \
     goal, what you know already, and what to give back.\n\
     - message (thread, message): send a message to a thread, for more work or a correction. It \

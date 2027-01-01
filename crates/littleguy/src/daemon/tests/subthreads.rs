@@ -1555,7 +1555,9 @@ async fn the_end_of_a_job_wakes_the_thread_that_started_it() {
         tokio::time::timeout(LONG, waits).await.unwrap();
         // The registry takes the wake just after the store has it.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        jobs.status(id.as_str()).unwrap();
+        assert_eq!(jobs.list(None)["jobs"][0]["job"], id.as_str());
+        assert!(stores.next_ask(one).unwrap().is_some());
+        assert_eq!(jobs.list(Some(one))["jobs"][0]["state"], "ended");
         assert_eq!(stores.next_ask(one).unwrap(), None);
         model.gate.add_permits(1);
         held.await.unwrap();

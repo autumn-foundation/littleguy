@@ -73,6 +73,11 @@ pub const KEPT_ENDED: usize = 32;
 
 /// Books and cancels the wake that tells a conversation that a job ended.
 pub trait Waker: Send + Sync + fmt::Debug {
+    /// The side thread that hears the wake, or `None` for the main chat.
+    fn thread(&self) -> Option<littleguy_core::SubthreadId> {
+        None
+    }
+
     /// Books a wake for the call `key`, whose job `job` ended as `about`
     /// says. Returns its id, or `None` when no wake was booked. `about` can
     /// hold text from outside.
@@ -153,6 +158,8 @@ pub fn tail(text: &str) -> (String, bool) {
 /// One job in the registry.
 #[derive(Debug)]
 struct Job {
+    /// A list in another conversation must not silence this job.
+    thread: Option<littleguy_core::SubthreadId>,
     /// The count of its start. Ids sort as text, so this gives the order.
     seq: u64,
     runtime: String,
@@ -596,6 +603,7 @@ impl Jobs {
         registry.jobs.insert(
             id.clone(),
             Job {
+                thread: entry.waker.as_deref().and_then(Waker::thread),
                 seq,
                 runtime: entry.runtime,
                 project: entry.project,
@@ -727,17 +735,23 @@ impl Jobs {
         Ok(view)
     }
 
-    /// A short view of every job, newest first.
+    /// A short view of every job, newest first. Acknowledge only the
+    /// ends shown for `thread`.
     #[must_use]
-    pub fn list(&self) -> Value {
+    pub fn list(&self, thread: Option<littleguy_core::SubthreadId>) -> Value {
         let now = now_ms();
-        let registry = lock(&self.registry);
-        let mut newest: Vec<(&JobId, &Job)> = registry.jobs.iter().collect();
+        let mut wakes = Vec::new();
+        let mut registry = lock(&self.registry);
+        let mut newest: Vec<_> = registry.jobs.iter_mut().collect();
         newest.sort_by_key(|(_, job)| std::cmp::Reverse(job.seq));
         let jobs: Vec<Value> = newest
             .into_iter()
             .map(|(id, job)| {
                 let end = job.end.borrow();
+                if job.thread == thread && end.is_some() {
+                    job.seen = true;
+                    wakes.extend(job.wake.take());
+                }
                 json!({
                     "job": id.as_str(),
                     "runtime": job.runtime,
@@ -749,6 +763,9 @@ impl Jobs {
             })
             .collect();
         drop(registry);
+        for wake in wakes {
+            wake.cancel();
+        }
         json!({"jobs": jobs, "running_max": self.running})
     }
 
@@ -1011,7 +1028,7 @@ pub fn tools(jobs: &Arc<Jobs>, places: &Places) -> Vec<Arc<dyn Tool>> {
     };
     vec![
         start,
-        job_status(jobs, places.alerts),
+        job_status(jobs, places),
         job_wait(jobs, places.alerts),
         job_cancel(jobs),
     ]
@@ -1156,22 +1173,26 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
 const NO_PROJECT_SPRITE: &str = "no project here has a project Sprite, so leave `project` out";
 
 /// `job_status`: one job, or every job.
-fn job_status(jobs: &Arc<Jobs>, alerts: bool) -> Arc<dyn Tool> {
+fn job_status(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
+    let alerts = places.alerts;
+    let thread = places.waker.as_deref().and_then(Waker::thread);
     let status = Arc::clone(jobs);
     FnTool::new(
         "job_status",
         "See a background job: its state, how long it ran, and once it ended, its outcome and \
          the end of its stdout and stderr. A job on a project Sprite shows the end of its \
-         output while it runs too. With no id, list every job.",
+         output while it runs too. With no id, list every job and cancel pending wakes for \
+         ended jobs of this conversation.",
         json!({
             "type": "object",
             "properties": {"job": {"type": "string", "description": "A job id from start_job."}},
+            "additionalProperties": false,
         }),
         move |input| {
             let jobs = Arc::clone(&status);
             async move {
-                if input["job"].is_null() {
-                    return Ok(jobs.list());
+                if input == json!({}) {
+                    return Ok(jobs.list(thread));
                 }
                 Ok(told(jobs.status(&job_id(&input)?)?, alerts))
             }

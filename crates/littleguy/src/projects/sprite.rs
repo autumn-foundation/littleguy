@@ -975,7 +975,9 @@ impl SpriteCode {
                     " With `project`, a cargo build, test or lint, and a run with a \
                      `timeout_secs` of more than {MAX_TIMEOUT_SECS}, becomes a background job: {} \
                      seconds at most, an hour by default. When it does not end within seconds, \
-                     the answer is its job id, and job_status shows its output.",
+                     the answer is its job id, and job_status shows its output. Cargo inside \
+                     a script or `bash -c` may go undetected. Editor Stop ends the turn, not the \
+                     job. Use job_status to list jobs and job_cancel to stop one.",
                     super::sprite_jobs::MAX_SECS
                 ),
             );

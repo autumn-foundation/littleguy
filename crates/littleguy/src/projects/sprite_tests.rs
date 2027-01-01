@@ -1967,12 +1967,12 @@ mod jobs {
         assert!(error.to_string().contains("input/output error"), "{error}");
         assert_eq!(error.kind(), ErrorKind::Tool, "the code may run");
         for _ in 0..200 {
-            if jobs.list()["jobs"] == json!([]) {
+            if jobs.list(None)["jobs"] == json!([]) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(jobs.list()["jobs"], json!([]));
+        assert_eq!(jobs.list(None)["jobs"], json!([]));
     }
 
     #[tokio::test]
@@ -2231,6 +2231,8 @@ mod jobs {
             14_400
         );
         assert!(code.description().contains("background job"));
+        assert!(code.description().contains("bash -c"));
+        assert!(code.description().contains("job_cancel"));
         let run = |call: &'static str, code_text: &str, secs: u64| {
             let input = json!({"project": "app", "runtime": "bash", "code": code_text,
                                "timeout_secs": secs});
@@ -2288,7 +2290,7 @@ mod jobs {
         resume_at(&next, &projects, |_| Starter::default(), PACE);
         // A reload follows no job twice.
         resume_at(&next, &projects, |_| Starter::default(), PACE);
-        assert_eq!(next.list()["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(next.list(None)["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(next.status(id.as_str()).unwrap()["state"], "running");
         // It still holds the project for the thread that started it.
         #[cfg(feature = "subthreads")]

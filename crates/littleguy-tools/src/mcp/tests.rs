@@ -539,11 +539,26 @@ async fn a_list_timeout_leaves_the_next_call_to_open_a_new_connection() {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (client, server) = tokio::join!(().serve(client), Stuck.serve(server));
     let _server = server.unwrap();
-    *connection.client.lock().await = Some(Arc::new(client.unwrap()));
+    // Spend part of the refresh budget connecting to the stuck server.
+    // Subsequent opens reach the healthy server instead.
+    let first = std::sync::Mutex::new(Some(client.unwrap()));
+    let connector: Connector = Box::new(move || {
+        let next = first.lock().unwrap().take();
+        if let Some(client) = next {
+            return Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                Ok(client)
+            });
+        }
+        (connection.connector)()
+    });
+    let connection = Connection::new(http("http://unused", None), connector);
+    let start = tokio::time::Instant::now();
     assert!(matches!(
         connection.list_patiently(true).await,
         Err(McpError::Timeout(REFRESH_TIMEOUT))
     ));
+    assert_eq!(start.elapsed().as_secs(), 2);
 
     let (tools, _) = connection.named(listed, &mut BTreeSet::new());
     let echo = tools.iter().find(|t| t.name() == "web__echo").unwrap();

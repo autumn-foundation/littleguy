@@ -817,11 +817,14 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     profile.heartbeat(beat)
 }
 
-/// The reflexes of `config` and of the build, with the numbers of `stores`
+/// The reflexes `rules` and the ones of the build, with the numbers of `stores`
 /// (ADR `a-reflex-answers-a-move`).
 #[cfg(feature = "reflexes")]
-fn reflex_list(config: &Config, stores: Option<&SqliteStores>) -> Result<Response> {
-    reflexes::list(&config.reflex, stores)
+fn reflex_list(
+    rules: &[littleguy_core::reflex_rules::Reflex],
+    stores: Option<&SqliteStores>,
+) -> Result<Response> {
+    reflexes::list(rules, stores)
 }
 
 /// A build without reflexes has no list.
@@ -1749,6 +1752,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// What the reflexes of the skills were read from: whether the skills
+    /// load, and the folder then.
+    #[cfg(all(feature = "skills", feature = "reflexes"))]
+    reflexes_stamp: Option<(bool, crate::skills::Stamp)>,
     /// The skills folder at the last note that it loads nothing, because
     /// the config has no `[refine]` section.
     #[cfg(feature = "skills")]
@@ -2163,6 +2170,8 @@ impl Daemon {
             config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
+            #[cfg(all(feature = "skills", feature = "reflexes"))]
+            reflexes_stamp: None,
             #[cfg(feature = "skills")]
             skills_unused: Vec::new(),
             #[cfg(feature = "skills")]
@@ -2282,6 +2291,8 @@ impl Daemon {
             pairs: self.pairs(),
             #[cfg(feature = "refine")]
             refine: self.refine.clone(),
+            #[cfg(feature = "reflexes")]
+            reflex_rules: self.kit.reflex_rules(),
             #[cfg(feature = "skills")]
             skills_dir: self.skills_dir(),
             #[cfg(feature = "skills")]
@@ -3548,7 +3559,7 @@ impl Daemon {
         switch: littleguy_core::reflex_verdict::Switch,
     ) -> Result<Response> {
         let stores = self.kit.stores()?;
-        reflexes::set(&self.kit.config.reflex, &stores, name, switch)
+        reflexes::set(&self.kit.reflex_rules(), &stores, name, switch)
     }
 
     /// No reflex has a switch in a build without them.
@@ -9630,6 +9641,115 @@ mod tests {
             panic!("no listing");
         };
         assert!(sync_failure.is_none(), "a sync that works clears it");
+    }
+
+    /// The reflexes of a skill start with the skill and end with it, with no
+    /// reload (ADR `a-reflex-answers-a-move`).
+    #[cfg(all(feature = "skills", feature = "reflexes"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_reflexes_of_a_skill_come_and_go_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let add = |block: &str| Request::AddSkill {
+            name: String::from("fix-linking"),
+            description: String::from("A link step that fails."),
+            body: format!("Steps.\n\n```reflexes\n{block}\n```"),
+            replace: false,
+        };
+        let refused = daemon.handle_request(UID, add("[[reflex]")).await;
+        let Response::Error { message } = refused else {
+            panic!("a wrong block was taken");
+        };
+        assert!(message.contains("`reflexes` block"));
+
+        let block = "[[reflex]]\nname = 'linker'\nwhen = { move = 'fails' }";
+        daemon.handle_request(UID, add(block)).await;
+        assert_eq!(reflex_names(&mut daemon).await, ["fix-linking/linker"]);
+        let answer = daemon
+            .handle_request(
+                UID,
+                Request::SetReflex {
+                    name: String::from("fix-linking/linker"),
+                    switch: littleguy_core::reflex_verdict::Switch::Off,
+                },
+            )
+            .await;
+        assert!(matches!(answer, Response::Noted { .. }));
+
+        let retire = Request::RetireSkill {
+            name: String::from("fix-linking"),
+        };
+        daemon.handle_request(UID, retire).await;
+        assert_eq!(reflex_names(&mut daemon).await, [""; 0]);
+    }
+
+    /// A whole assistant gets the text of a skill that came after its tools.
+    #[cfg(all(feature = "skills", feature = "reflexes"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_reads_the_reflex_of_a_new_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let block = "[[reflex]]\nname = 'plans'\n\
+            when = { move = 'calls', tool = 'list_plans' }";
+        let add = Request::AddSkill {
+            name: String::from("plan-well"),
+            description: String::from("Plans that hold."),
+            body: format!("Steps.\n\n```reflexes\n{block}\n```"),
+            replace: false,
+        };
+        daemon.handle_request(UID, add).await;
+        assert_eq!(reflex_names(&mut daemon).await, ["plan-well/plans"]);
+        let always = Request::SetReflex {
+            name: String::from("plan-well/plans"),
+            switch: littleguy_core::reflex_verdict::Switch::Kept,
+        };
+        daemon.handle_request(UID, always).await;
+        daemon
+            .handle_request(UID, request("r-1", "use list_plans {}"))
+            .await;
+        let state = daemon.state().await.unwrap().unwrap();
+        let said = serde_json::to_string(&state.transcript).unwrap();
+        assert!(
+            said.contains("The skill plan-well is for this: Plans that hold."),
+            "{said}"
+        );
+    }
+
+    /// The reflexes on the page, without the one that is built in.
+    #[cfg(all(feature = "skills", feature = "reflexes"))]
+    async fn reflex_names(daemon: &mut Daemon) -> Vec<String> {
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Reflexes { reflexes } = daemon.handle_request(UID, Request::Reflexes).await
+        else {
+            panic!("no list");
+        };
+        let names = reflexes.into_iter().map(|reflex| reflex.name);
+        names.filter(|name| name != "index").collect()
+    }
+
+    /// A draft with a wrong block is refused when it is made, so the owner
+    /// never sees one that cannot land.
+    #[cfg(all(feature = "skills", feature = "reflexes"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_with_a_wrong_reflex_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        for (key, tool, waits) in [("w-1", "ask", 0), ("w-2", "say", 1)] {
+            let then = if tool == "ask" {
+                "{ ask = { tool = 'x' } }"
+            } else {
+                "{ say = 'Read it.' }"
+            };
+            let body = format!(
+                "Steps.\\n```reflexes\\n[[reflex]]\\nname = 'red'\\nwhen = {{ move = 'fails' }}\\n\
+                 then = {then}\\nexpect = {{ move = 'reads' }}\\n```"
+            );
+            daemon
+                .handle_request(UID, propose_ci(key, "fix-ci", &body))
+                .await;
+            assert_eq!(waiting_drafts(&mut daemon).await.len(), waits, "{tool}");
+        }
     }
 
     /// Issue #261: a skill in the folder loaded nothing, and the log said

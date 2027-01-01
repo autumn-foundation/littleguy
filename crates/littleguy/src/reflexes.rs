@@ -1,7 +1,8 @@
 //! Reflexes: what `lg` adds to the result of a tool call on its own (ADR
 //! `a-reflex-answers-a-move`).
 //!
-//! The rules come from the config, as `[[reflex]]` tables. A rule names a
+//! The rules come from the config, as `[[reflex]]` tables, and from the
+//! skills that load ([`littleguy_core::reflex_skill`]). A rule names a
 //! move, such as a search of the code for a name. When a call makes that
 //! move, its result also gets a short text: the name of a skill, a fixed
 //! text, or the answer of a tool that only reads. `lg` knows nothing about
@@ -26,7 +27,8 @@ pub mod measure;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::reversibility::{
@@ -65,7 +67,9 @@ const NEVER_ASKED: [&str; 4] = ["web_fetch", "web_search", "api_get", "call_rout
 /// A subject that a rule met in a run, and how often.
 struct Met {
     run: String,
-    rule: usize,
+    /// The name and the version of the rule. A rule of a skill can change
+    /// while a run goes on.
+    rule: (String, u32),
     subject: String,
     times: u32,
 }
@@ -79,7 +83,7 @@ struct Memory {
     loaded: VecDeque<(String, String)>,
 }
 
-/// One reflex of the config, ready to run.
+/// One reflex, ready to run.
 struct Rule {
     reflex: Reflex,
     version: u32,
@@ -88,6 +92,20 @@ struct Rule {
 }
 
 impl Rule {
+    /// The rule of `reflex`, which asks nothing.
+    fn of(reflex: &Reflex) -> Self {
+        Self {
+            version: measure::version(reflex),
+            reflex: reflex.clone(),
+            asked: None,
+        }
+    }
+
+    /// Whether a count in `met` belongs to this rule.
+    fn is(&self, met: &Met) -> bool {
+        met.rule.1 == self.version && met.rule.0 == self.reflex.name
+    }
+
     const fn measured(&self) -> Measured<'_> {
         Measured::of(&self.reflex, self.version)
     }
@@ -106,9 +124,57 @@ impl Rule {
     }
 }
 
-/// The reflexes of the config, and what each run did so far.
+/// The reflexes of the skills that load now. The daemon sets them when the
+/// skills folder changes, and each book reads them at each call. So a skill
+/// that the owner accepts brings its reflexes with no reload.
+#[derive(Clone, Default)]
+pub struct OfSkills {
+    rules: Arc<RwLock<Arc<[Arc<Rule>]>>>,
+    trial: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for OfSkills {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfSkills")
+            .field("rules", &self.get().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OfSkills {
+    /// Takes `reflexes` in place of the ones before.
+    #[cfg(feature = "skills")]
+    pub fn set(&self, reflexes: &[Reflex]) {
+        let rules = reflexes.iter().map(|one| Arc::new(Rule::of(one))).collect();
+        *self.rules.write().unwrap_or_else(PoisonError::into_inner) = rules;
+    }
+
+    /// Holds no reflex back from now on: the run is a trial of a skill, and
+    /// it compares the work with the skill and without it.
+    #[cfg(feature = "skills")]
+    pub fn in_trial(&self) {
+        self.trial.store(true, Ordering::Relaxed);
+    }
+
+    /// The reflexes now.
+    #[cfg(feature = "skills")]
+    #[must_use]
+    pub fn reflexes(&self) -> Vec<Reflex> {
+        self.get().iter().map(|rule| rule.reflex.clone()).collect()
+    }
+
+    fn get(&self) -> Arc<[Arc<Rule>]> {
+        Arc::clone(&self.rules.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// The reflexes of the config and of the skills, and what each run did so
+/// far.
 pub struct Book {
-    rules: Vec<Rule>,
+    /// The rules of the config.
+    rules: Vec<Arc<Rule>>,
+    /// The rules of the skills. `None` when no skill can bring one.
+    of_skills: Option<OfSkills>,
     /// The repository of each project, by its name.
     repos: BTreeMap<String, String>,
     measure: Measure,
@@ -133,7 +199,7 @@ impl std::fmt::Debug for Book {
 
 /// A rule that met a call, and what it does about it.
 struct Pick {
-    rule: usize,
+    rule: Arc<Rule>,
     /// The subjects that the run met for the first time.
     subjects: Vec<String>,
     values: Values,
@@ -172,17 +238,19 @@ impl Seen<'_> {
 }
 
 impl Book {
-    /// The book of `reflexes`, which ask `tools`. `repos` names the
-    /// repository of each project. `None` with no reflex.
+    /// The book of `reflexes`, which ask `tools`, and of the skills in
+    /// `of_skills`. `repos` names the repository of each project. `None`
+    /// when no reflex can come.
     #[must_use]
     pub fn new(
         reflexes: &[Reflex],
+        of_skills: Option<OfSkills>,
         tools: &[Arc<dyn Tool>],
         repos: BTreeMap<String, String>,
         measure: Measure,
         mark: &Arc<Untrusted>,
     ) -> Option<Self> {
-        if reflexes.is_empty() {
+        if reflexes.is_empty() && of_skills.is_none() {
             return None;
         }
         let rules = reflexes
@@ -192,15 +260,15 @@ impl Book {
                     Then::Ask(ask) => asked(&reflex.name, ask, tools),
                     Then::Skill(_) | Then::Say(_) => None,
                 };
-                Rule {
-                    version: measure::version(reflex),
-                    reflex: reflex.clone(),
+                Arc::new(Rule {
                     asked,
-                }
+                    ..Rule::of(reflex)
+                })
             })
             .collect();
         Some(Self {
             rules,
+            of_skills,
             repos,
             measure,
             mark: Arc::clone(mark),
@@ -219,7 +287,8 @@ impl Book {
     }
 
     /// `tool` with the reflexes that can answer it. A tool that none of them
-    /// can answer stays as it is.
+    /// can answer stays as it is. A skill can bring a reflex later, so then
+    /// each tool takes the wrapper.
     #[must_use]
     pub fn wrap(self: &Arc<Self>, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
         let name = tool.name();
@@ -228,11 +297,12 @@ impl Book {
                 && (rule.reflex.when.can_meet(name)
                     || rule.aim().is_some_and(|aim| aim.can_meet(name)))
         };
-        if !self.rules.iter().any(meets) {
+        if self.of_skills.is_none() && !self.rules.iter().any(|rule| meets(rule)) {
             return tool;
         }
         // The flow rules read the labels of the tool. So a result that can
-        // hold the answer of another tool carries the labels of both.
+        // hold the answer of another tool carries the labels of both. A
+        // skill never asks a tool, so its rules bring no label.
         let mut labels = tool.labels().to_vec();
         let has_project = tool.input_schema()["properties"]["project"].is_object();
         for rule in &self.rules {
@@ -256,13 +326,31 @@ impl Book {
         })
     }
 
+    /// Each rule now: the ones of the config, then the ones of the skills.
+    fn now(&self) -> Vec<Arc<Rule>> {
+        let skills = self.of_skills.as_ref().map(OfSkills::get);
+        let skills = skills.iter().flat_map(|rules| rules.iter());
+        self.rules.iter().chain(skills).cloned().collect()
+    }
+
+    /// What `rule` does with a match in `run`. `before` counts the texts of
+    /// this call that the log does not hold yet.
+    fn act(&self, rule: &Rule, run: &str, before: u32) -> Act {
+        let act = self.measure.act(&rule.measured(), run, before);
+        let trial = |skills: &OfSkills| skills.trial.load(Ordering::Relaxed);
+        if act == Act::Hold && self.of_skills.as_ref().is_some_and(trial) {
+            return Act::Speak;
+        }
+        act
+    }
+
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Counts each move of `seen` that a rule looks for after its text.
     fn aims(&self, seen: &Seen<'_>) {
-        for rule in &self.rules {
+        for rule in &self.now() {
             if rule.aim().is_some_and(|aim| seen.of(aim).next().is_some()) {
                 self.measure.came(&rule.measured(), seen.run);
             }
@@ -272,7 +360,7 @@ impl Book {
     /// Notes that `run` loads `skill`. It is the aim of each rule that names
     /// the skill, and such a rule then has nothing more to say.
     pub fn loaded(&self, run: &str, skill: &str) {
-        for rule in &self.rules {
+        for rule in &self.now() {
             if matches!(&rule.reflex.expect, Expect::Loads(name) if name == skill) {
                 self.measure.came(&rule.measured(), run);
             }
@@ -291,7 +379,7 @@ impl Book {
     /// texts that this call already gets.
     fn picks(&self, seen: &Seen<'_>, before: usize) -> Vec<Pick> {
         let mut picks: Vec<Pick> = Vec::new();
-        for (at, rule) in self.rules.iter().enumerate() {
+        for rule in self.now() {
             if !rule.works() || (rule.reflex.needs_repo() && seen.repo.is_none()) {
                 continue;
             }
@@ -302,19 +390,19 @@ impl Book {
                     subjects.into_iter().map(|one| (made.clone(), one))
                 })
                 .collect();
-            let fresh = self.fresh(seen.run, at, rule.reflex.when.times, found);
+            let fresh = self.fresh(seen.run, &rule, found);
             let Some((made, _)) = fresh.first() else {
                 continue;
             };
             let made = made.clone();
             let texts = u32::try_from(before + picks.len()).unwrap_or(u32::MAX);
-            let act = self.measure.act(&rule.measured(), seen.run, texts);
+            let act = self.act(&rule, seen.run, texts);
             let subjects: Vec<String> = fresh.into_iter().map(|(_, subject)| subject).collect();
             if act == Act::Rest {
                 continue;
             }
             picks.push(Pick {
-                rule: at,
+                rule,
                 values: Values {
                     subjects: subjects.join(" "),
                     repo: seen.repo.unwrap_or_default().to_owned(),
@@ -326,15 +414,9 @@ impl Book {
         picks
     }
 
-    /// Counts the subjects of `found` for the rule `at` in `run`, and
-    /// returns the few that the run met `times` times now.
-    fn fresh(
-        &self,
-        run: &str,
-        at: usize,
-        times: u32,
-        found: Vec<(Move, String)>,
-    ) -> Vec<(Move, String)> {
+    /// Counts the subjects of `found` for `rule` in `run`, and returns the
+    /// few that the run met now as often as the rule asks.
+    fn fresh(&self, run: &str, rule: &Rule, found: Vec<(Move, String)>) -> Vec<(Move, String)> {
         let mut memory = self.memory();
         let mut fresh: Vec<(Move, String)> = Vec::new();
         let mut counted: Vec<String> = Vec::new();
@@ -348,20 +430,20 @@ impl Book {
             let met = memory
                 .met
                 .iter_mut()
-                .find(|met| met.run == run && met.rule == at && met.subject == subject);
+                .find(|met| met.run == run && rule.is(met) && met.subject == subject);
             let now = if let Some(met) = met {
                 met.times = met.times.saturating_add(1);
                 met.times
             } else {
                 memory.met.push_back(Met {
                     run: run.to_owned(),
-                    rule: at,
+                    rule: (rule.reflex.name.clone(), rule.version),
                     subject: subject.clone(),
                     times: 1,
                 });
                 1
             };
-            if now == times {
+            if now == rule.reflex.when.times {
                 fresh.push((made, subject));
             }
         }
@@ -376,7 +458,7 @@ impl Book {
     /// such call can ask again.
     fn forget(&self, run: &str, pick: &Pick) {
         for met in &mut self.memory().met {
-            if met.run == run && met.rule == pick.rule && pick.subjects.contains(&met.subject) {
+            if met.run == run && pick.rule.is(met) && pick.subjects.contains(&met.subject) {
                 met.times = met.times.saturating_sub(1);
             }
         }
@@ -384,7 +466,7 @@ impl Book {
 
     /// What the rule of `pick` has to say about the call of `ctx`.
     async fn reply(&self, ctx: &ToolContext, pick: &Pick) -> Reply {
-        let rule = &self.rules[pick.rule];
+        let rule = &pick.rule;
         match &rule.reflex.then {
             Then::Say(text) => Reply::Text(pick.values.say(text)),
             Then::Skill(skill) => self.skill(ctx.run_id.as_str(), skill),
@@ -438,13 +520,13 @@ impl Book {
         waited: Duration,
     ) {
         for (pick, reply) in picks {
-            let rule = &self.rules[pick.rule];
+            let rule = &pick.rule;
             if reply == Reply::Late {
                 self.forget(run, &pick);
             }
             // Another reflex can speak while this one waits for its answer, so
             // the room in the op counts again here.
-            let act = self.measure.act(&rule.measured(), run, 0);
+            let act = self.act(rule, run, 0);
             let text = match &reply {
                 _ if act == Act::Rest => None,
                 // A result of another shape has no place for a text.

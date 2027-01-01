@@ -206,6 +206,10 @@ impl Daemon {
     /// trial of a skill (ADR `a-skill-proves-its-gain`).
     pub fn hold_every_run(&self) {
         self.kit.presence.held.hold_all();
+        // The trial compares the skill with no skill, so each reflex of it
+        // speaks.
+        #[cfg(all(feature = "skills", feature = "reflexes"))]
+        self.kit.skills_dir.reflexes().in_trial();
     }
 
     /// Readies a one-shot daemon for its op, as the first tick and each

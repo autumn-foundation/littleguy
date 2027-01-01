@@ -362,7 +362,8 @@ reversibility = []
 # the assistant does, such as a search of the code for a name, and adds a
 # short text to the result: the name of a skill, a fixed text, or the
 # answer of a tool that only reads. Each one has a switch, and one task in
-# four is held back to see whether the text changes anything (ADR
+# four is held back to see whether the text changes anything. A skill
+# brings its own in a `reflexes` block of its `SKILL.md` (ADR
 # `a-reflex-answers-a-move`).
 reflexes = ["littleguy-stores/reflexes", "dep:futures-util"]
 # `lg sources` and the Sources page: the hosts that `web_fetch` read in a

@@ -333,7 +333,8 @@ bind = "127.0.0.1:3004"
 ## text to the result (ADR a-reflex-answers-a-move). `move` is searches,
 ## reads, edits, runs, fails or calls. `then` names a skill, says a fixed
 ## text, or asks a tool that only reads. One task in four gets no text, so
-## the Reflexes page shows whether it changes anything.
+## the Reflexes page shows whether it changes anything. A skill brings its
+## own in a fenced `reflexes` block of its SKILL.md.
 # [[reflex]]
 # name = "linker-fails"
 # when = { move = "fails", command = "cargo *", output = "linking with .* failed" }

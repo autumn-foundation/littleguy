@@ -183,6 +183,40 @@ pub struct RawReflex {
     expect_none: Option<RawAim>,
 }
 
+impl RawThen {
+    /// What names the skill `name`.
+    pub(crate) fn skill(name: &str) -> Self {
+        Self {
+            skill: Some(name.to_owned()),
+            say: None,
+            ask: None,
+        }
+    }
+
+    /// Whether it is a fixed text and nothing else.
+    pub(crate) const fn only_says(&self) -> bool {
+        self.say.is_some() && self.skill.is_none() && self.ask.is_none()
+    }
+}
+
+impl RawReflex {
+    pub(crate) const fn new(
+        name: String,
+        when: RawWhen,
+        then: RawThen,
+        expect: Option<RawAim>,
+        expect_none: Option<RawAim>,
+    ) -> Self {
+        Self {
+            name,
+            when,
+            then,
+            expect,
+            expect_none,
+        }
+    }
+}
+
 /// A compiled pattern. Two patterns are equal when their texts are.
 #[derive(Debug, Clone)]
 struct Pattern(Regex);
@@ -385,7 +419,8 @@ impl Expect {
 /// One reflex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reflex {
-    /// Its name, unique in its list.
+    /// Its name, unique in its list. The one of a skill is
+    /// `<skill>/<name>`.
     pub name: String,
     /// What it notices.
     pub when: When,

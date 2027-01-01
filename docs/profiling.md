@@ -51,6 +51,7 @@ cargo xtask profile daemon --messages 300 --restart # only the next start
 cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
 cargo xtask profile daemon --pushes 3              # an agent that edits and pushes a project
 cargo xtask profile daemon --messages 45 --recalls 10 # only the searches of the memory
+cargo xtask profile daemon --idle 30 --skills 30   # the idle tick of an agent with skills
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -112,6 +113,10 @@ search brings their mirror level first. A search runs on more than one
 thread, so the harness dumps the counts before and after the searches, and
 the profile holds only the searches. The summary prints the cost of one. One
 search before the count embeds the skills.
+
+With `--skills N` the agent keeps N skills of about 3 KB, as an agent of
+zerg does. Add `--idle`: each tick looks at the skills folder, and the
+summary prints the cost of one look.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use autumn_harvest_agent::{ErrorKind, RunId, Tool, ToolContext};
+use autumn_harvest_agent::{RunId, Tool, ToolContext};
 use littleguy_core::Config;
 use serde_json::{Value, json};
 
@@ -45,9 +45,14 @@ fn ctx() -> ToolContext {
     ToolContext::new(RunId::new("r"), String::from("c"))
 }
 
+#[cfg(feature = "host-code")]
 async fn refused(tool: &ProjectCode, input: Value) -> String {
     let error = tool.execute(input, &ctx()).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
+    assert_eq!(
+        error.kind(),
+        autumn_harvest_agent::ErrorKind::Refused,
+        "{error}"
+    );
     error.to_string()
 }
 

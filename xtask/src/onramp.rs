@@ -22,7 +22,7 @@
 //! written ([`blocks`]), and sets each variable that an error asks for. A
 //! block that stops the daemon with no next step fails the run.
 
-mod blocks;
+pub mod blocks;
 
 use std::fmt::Write as _;
 use std::fs::File;

@@ -860,7 +860,7 @@ pub fn evals_schema() -> Value {
         "type": "array",
         "minItems": 1,
         "maxItems": littleguy_core::skill_gate::MAX_CASES,
-        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing.",
+        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. That agent has an empty workspace, an empty memory and no project tools, and it may only read. So put each text that the task needs into the task itself, and never name a file of yours. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing.",
         "items": {
             "type": "object",
             "properties": {
@@ -890,7 +890,7 @@ pub fn evals_schema() -> Value {
 fn draft_evals_schema() -> Value {
     let mut schema = evals_schema();
     schema["description"] = json!(
-        "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing. At least one more case must test that the skill does no harm: the agent meets its task today, and its task asks for something other than what the skill does by default. Mark it with `differs`."
+        "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. That agent has an empty workspace, an empty memory and no project tools, and it may only read. So put each text that the task needs into the task itself, and never name a file of yours. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing. At least one more case must test that the skill does no harm: the agent meets its task today, and its task asks for something other than what the skill does by default. Mark it with `differs`."
     );
     schema["items"]["properties"]["differs"] = json!({
         "type": "string",
@@ -2133,6 +2133,11 @@ mod tests {
         let case = |evals: &Value| evals["items"]["properties"]["differs"].clone();
         assert!(case(&schema["properties"]["evals"]).is_object());
         assert!(case(&evals_schema()).is_null());
+        // The author learns that a trial sees no file of the workspace.
+        for evals in [schema["properties"]["evals"].clone(), evals_schema()] {
+            let text = evals["description"].as_str().unwrap().to_owned();
+            assert!(text.contains("empty workspace"), "{text}");
+        }
     }
 
     /// ADR `skills-consolidate-before-accept`, step 3b: a draft gets the

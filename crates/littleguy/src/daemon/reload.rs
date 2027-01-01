@@ -891,7 +891,11 @@ impl Kit {
             return Ok(None);
         };
         let Some((api, _)) = &self.api else {
-            tracing::warn!("the patch tools are off: San Mateo did not start");
+            // An eval trial runs without San Mateo on purpose, so that is
+            // no fault to warn about.
+            if config.san_mateo.is_some() {
+                tracing::warn!("the patch tools are off: San Mateo did not start");
+            }
             return Ok(None);
         };
         let secrets = crate::house_keys::scannable(crate::house_keys::values(&self.keys, config));
@@ -931,7 +935,11 @@ impl Kit {
         }
         let section = config.projects.as_ref()?;
         let Some((api, _)) = &self.api else {
-            tracing::warn!("the project tools are off: San Mateo did not start");
+            // An eval trial runs without San Mateo on purpose, so that is
+            // no fault to warn about.
+            if config.san_mateo.is_some() {
+                tracing::warn!("the project tools are off: San Mateo did not start");
+            }
             return None;
         };
         config.san_mateo.as_ref()?.remote.as_ref()?;

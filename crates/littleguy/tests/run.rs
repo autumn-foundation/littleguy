@@ -596,6 +596,17 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// A project, and the San Mateo remote that it needs.
+    #[cfg(all(unix, feature = "projects"))]
+    const PROJECT_CONFIG: &str = "[san_mateo.remote]\nurl = \"https://zerg.example/sm\"\n\
+        bearer_env = \"LG_TEST_REMOTE\"\n\
+        [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n\
+        [projects]\n[[projects.project]]\nname = \"app\"\n\
+        integration = \"github\"\nrepo = \"acme/app\"\n";
+    /// A build without projects refuses the section.
+    #[cfg(all(unix, not(feature = "projects")))]
+    const PROJECT_CONFIG: &str = "";
+
     /// An eval trial of a skill changes nothing (ADR
     /// `a-skill-proves-its-gain`): the model asks to run code, the call is
     /// denied, and the model reads the denial. A section that `lg run`
@@ -610,8 +621,9 @@ mod on_a_provider {
             Canned::Text("Could not make it."),
         ])?;
         let text = format!(
-            "{}[hooks]\ntoken_env = \"LG_HOOK_TOKEN\"\n",
-            coding_config(&place.path("work"))
+            "{}[hooks]\ntoken_env = \"LG_HOOK_TOKEN\"\n{}",
+            coding_config(&place.path("work")),
+            PROJECT_CONFIG,
         );
         let config = place.config(&text)?;
         let skills = place.path("skills");
@@ -625,6 +637,9 @@ mod on_a_provider {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(stdout(&output)?, "Could not make it.");
         assert!(!place.path("work/made.txt").exists(), "a trial ran code");
+        // A trial never starts San Mateo, so its absence is no fault.
+        #[cfg(feature = "projects")]
+        assert!(!stderr(&output).contains("did not start"), "{output:?}");
         let requests = provider.requests()?;
         let result = requests[1]["messages"]
             .as_array()

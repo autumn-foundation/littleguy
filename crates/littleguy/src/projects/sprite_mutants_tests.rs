@@ -516,6 +516,10 @@ async fn a_small_step_builds_without_default_features() {
         .map(|line| line.contains(" --no-default-features "))
         .collect();
     assert_eq!(small, [false, true], "{flags}");
+    // One compiler each. Only the build was too large, so the tests of the
+    // small one run side by side again.
+    let width = std::fs::read_to_string(folder(&fake).join("width")).unwrap();
+    assert_eq!(width, "1 1 0\n1 4 0\n");
     // The diff names the line of each mutant of the shard, and no other.
     assert!(flags.lines().all(|line| line.contains(" --in-diff ")));
     let diff = std::fs::read_to_string(folder(&fake).join("out-new/only.diff")).unwrap();

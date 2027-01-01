@@ -692,19 +692,8 @@ impl Kit {
             tools = tools.with(plans);
         }
         #[cfg(feature = "subthreads")]
-        if let Some(seat) = &self.seat {
-            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
-        }
-        #[cfg(feature = "subthreads")]
-        if let Some(host) = self.thread_host.clone() {
-            let main = super::subthreads::tools::Main {
-                stores: self.stores()?,
-                host,
-                mark: Arc::clone(&self.untrusted),
-                watched: Arc::clone(&self.presence.watched),
-                reports: cfg!(feature = "followups") && config.tools.plans,
-            };
-            tools = tools.with(super::subthreads::tools::tools(&main, config.tools.files));
+        {
+            tools = self.thread_tools(config, tools)?;
         }
         #[cfg(feature = "patches")]
         {
@@ -785,6 +774,34 @@ impl Kit {
         #[cfg(feature = "aletheia")]
         {
             tools = self.memory_tools(config, tools)?;
+        }
+        Ok(tools)
+    }
+
+    /// `tools` and the tools of the side threads: the lookup of a thread in
+    /// the main chat, and the threads of the main chat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "subthreads")]
+    fn thread_tools(
+        &mut self,
+        config: &Config,
+        mut tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        if let Some(seat) = &self.seat {
+            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
+        }
+        if let Some(host) = self.thread_host.clone() {
+            let main = super::subthreads::tools::Main {
+                stores: self.stores()?,
+                host,
+                mark: Arc::clone(&self.untrusted),
+                watched: Arc::clone(&self.presence.watched),
+                reports: cfg!(feature = "followups") && config.tools.plans,
+            };
+            tools = tools.with(super::subthreads::tools::tools(&main, config.tools.files));
         }
         Ok(tools)
     }

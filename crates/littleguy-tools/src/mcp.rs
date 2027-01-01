@@ -430,7 +430,13 @@ impl Connection {
         loop {
             left = left.saturating_sub(1);
             match self.list().await {
-                Err(McpError::Timeout(_)) if left > 0 => self.forget().await,
+                Err(error @ McpError::Timeout(_)) => {
+                    // The next attempt may be the first call of a remembered tool.
+                    self.forget().await;
+                    if left == 0 {
+                        return Err(error);
+                    }
+                }
                 other => return other,
             }
         }

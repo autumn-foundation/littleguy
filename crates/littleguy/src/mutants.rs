@@ -752,8 +752,8 @@ impl Progress {
                 String::from("the project Sprite lost the mutant folder")
             }
             StepError::Memory(why) if !begun.first => format!(
-                "the machine of the project ran out of memory, though this build fitted before. Another \
-                 build probably ran beside it: {why}"
+                "the machine of the project ran out of memory, though this build fitted before. \
+                 Another build probably ran beside it: {why}"
             ),
             StepError::Memory(why) => format!(
                 "the build needs more memory than the project Sprite has, even with one compiler: \

@@ -909,6 +909,7 @@ impl SpriteCode {
                 )
             },
         );
+        let description = projects.told_rules(description);
         Self {
             inner,
             projects,

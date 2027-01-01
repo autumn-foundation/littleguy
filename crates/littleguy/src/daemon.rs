@@ -186,6 +186,10 @@ fn stacked(
     } else {
         provider
     };
+    // It reads the request that the provider gets, under each wrapper that
+    // hides an old result.
+    #[cfg(feature = "house-rules")]
+    let provider = crate::projects::house_rules::wrap(provider, tools.house_rules());
     let provider = planned(provider, config, plan_budget);
     skilled(
         recapped(
@@ -1595,6 +1599,11 @@ pub fn moved_marker(db: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+enum WorkspaceCheck {
+    Complete,
+    AfterApproval,
+}
+
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
 /// folders of both first. A durable runtime ships, so it opens with its
 /// checkpoint off.
@@ -1696,6 +1705,8 @@ pub struct Daemon {
     approver: Approver,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// At startup an approval hid the first workspace head until commit.
+    workspace_check: WorkspaceCheck,
     /// Where the assistant stood before the op of the last request that
     /// waited. It tells the answer of that op from the answer of a tick or
     /// of another person.
@@ -2088,6 +2099,7 @@ impl Daemon {
             approvals: built.approvals,
             approver: shared.unwrap_or_else(|| Approver::new(built.approver)),
             waiting,
+            workspace_check: WorkspaceCheck::Complete,
             op_words: None,
             op_stop: None,
             waited: None,
@@ -3592,14 +3604,7 @@ impl Daemon {
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
-                let head = state.as_ref().and_then(|state| state.workspace.as_ref());
-                let generation = state.as_ref().map_or(0, |state| state.workspace_generation);
-                let looked = self
-                    .settle_workspace(crate::workspace_blobs::Known { head, generation })
-                    .await;
-                if let Some(head) = head.filter(|_| looked) {
-                    self.mend_workspace(head).await;
-                }
+                self.check_workspace(state.as_ref()).await;
             }
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "no state to read the marks from");
@@ -6114,11 +6119,9 @@ async fn serve(
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(stop);
-    if let Err(error) = daemon.listens() {
-        stop_tasks(tasks).await;
-        return Err(error);
-    }
-    loop {
+    // A failure runs no job, and takes the same way out as a stop.
+    let begun = daemon.listens();
+    while begun.is_ok() {
         tokio::select! {
             queued = rx.recv() => {
                 let Some(queued) = queued else { break };
@@ -6181,7 +6184,7 @@ async fn serve(
     if let Some(connections) = daemon.connections.take() {
         connections.stop().await;
     }
-    Ok(())
+    begun
 }
 
 /// Asks the daemon for the cursors of `service`.
@@ -10315,6 +10318,8 @@ mod tests {
                 "thread",
                 "threads",
                 "merged",
+                // A sync of a project.
+                "moved_to",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -14795,6 +14800,8 @@ mod tests {
     mod idle;
     // The test backend lives with the scripts, and the wake with the
     // follow-ups.
+    #[cfg(feature = "house-rules")]
+    mod house_rules;
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
     mod lost_files;

@@ -335,8 +335,11 @@ async fn private_and_odd_urls_are_refused_before_any_request() {
         ("http://user:pw@example.com/", "user name or password"),
         ("not a url", "is not a URL"),
     ] {
-        let error = tool.fetch(url).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Tool);
+        let error = tool
+            .execute(json!({"url":url}), &ctx(None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
         assert!(error.to_string().contains(words), "{url}: {error}");
     }
 }

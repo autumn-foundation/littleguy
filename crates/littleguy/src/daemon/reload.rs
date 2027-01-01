@@ -661,36 +661,6 @@ impl Kit {
         }
     }
 
-    /// `tools` and the tools of the main chat for its side threads, when this
-    /// daemon hosts them. A heartbeat reads its due goals with `list_plans`,
-    /// so the hint to share them out is there (ADR
-    /// `a-heartbeat-hands-goals-to-threads`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the memory store does not open.
-    #[cfg(feature = "subthreads")]
-    fn thread_tools(
-        &mut self,
-        config: &Config,
-        tools: crate::tools::Tools,
-    ) -> Result<crate::tools::Tools> {
-        use super::subthreads::{handoff::Handoff, tools as threads};
-        let Some(host) = self.thread_host.clone() else {
-            return Ok(tools);
-        };
-        let main = threads::Main {
-            stores: self.stores()?,
-            host,
-            mark: Arc::clone(&self.untrusted),
-            watched: Arc::clone(&self.presence.watched),
-            reports: cfg!(feature = "followups") && config.tools.plans,
-        };
-        Ok(tools
-            .mapped(|tool| Handoff::wrap(tool, config, main.reports, &main.watched))
-            .with(threads::tools(&main, config.tools.files)))
-    }
-
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
     /// wakes and skills, and its notes. Each lives in the memory store.
     ///
@@ -722,10 +692,6 @@ impl Kit {
             tools = tools.with(plans);
         }
         #[cfg(feature = "subthreads")]
-        if let Some(seat) = &self.seat {
-            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
-        }
-        #[cfg(feature = "subthreads")]
         {
             tools = self.thread_tools(config, tools)?;
         }
@@ -739,6 +705,10 @@ impl Kit {
         #[cfg(feature = "projects")]
         if let Some(projects) = self.projects_of(config) {
             tools = tools.with(crate::projects::tools(&projects));
+            #[cfg(feature = "house-rules")]
+            if let Some(rules) = &projects.house_rules {
+                tools = tools.with_house_rules(Arc::clone(rules));
+            }
         }
         #[cfg(feature = "scripts")]
         {
@@ -804,6 +774,40 @@ impl Kit {
         #[cfg(feature = "aletheia")]
         {
             tools = self.memory_tools(config, tools)?;
+        }
+        Ok(tools)
+    }
+
+    /// `tools` and the tools of the side threads: the lookup of a thread in
+    /// the main chat, and the threads of the main chat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "subthreads")]
+    fn thread_tools(
+        &mut self,
+        config: &Config,
+        mut tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        use super::subthreads::handoff::Handoff;
+        if let Some(seat) = &self.seat {
+            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
+        }
+        if let Some(host) = self.thread_host.clone() {
+            let main = super::subthreads::tools::Main {
+                stores: self.stores()?,
+                host,
+                mark: Arc::clone(&self.untrusted),
+                watched: Arc::clone(&self.presence.watched),
+                reports: cfg!(feature = "followups") && config.tools.plans,
+            };
+            // A heartbeat reads its due goals with `list_plans`, so the hint
+            // to share them out is there (ADR
+            // `a-heartbeat-hands-goals-to-threads`).
+            tools = tools
+                .mapped(|tool| Handoff::wrap(tool, config, main.reports, &main.watched))
+                .with(super::subthreads::tools::tools(&main, config.tools.files));
         }
         Ok(tools)
     }
@@ -951,6 +955,15 @@ impl Kit {
         // of its project (the route kernel of each tool).
         let projects =
             projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
+        // The rules of each repository join the results of its tools (ADR
+        // `a-repository-brings-its-rules`).
+        #[cfg(feature = "house-rules")]
+        let projects = projects.map(|projects| {
+            let mark = Arc::clone(&self.untrusted);
+            projects.with_house_rules(Arc::new(crate::projects::house_rules::HouseRules::new(
+                mark,
+            )))
+        });
         // Each conversation has a checkout of its own.
         #[cfg(feature = "subthreads")]
         let projects = projects

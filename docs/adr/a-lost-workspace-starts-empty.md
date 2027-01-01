@@ -37,6 +37,10 @@ Two causes give that error.
 - **A start clears a lost workspace.** `Daemon::know_marks` runs before the
   first drive. When the head is not in the store, it sends
   `Control::ResetWorkspace` once per head. The file tools then work.
+- **The first write can still be waiting** (#712). If its op pauses for
+  approval, the committed state has no head yet. When the files disappear
+  before restart, the next message after the decision must be able to save
+  a file without another restart.
 - **A newer snapshot is no loss.** A stop in the gap above leaves the old
   head in the state and the new snapshot on the disk. The op resumes and
   brings it in. So the start clears nothing while the store holds a newer

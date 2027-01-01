@@ -403,6 +403,10 @@ pub struct Tools {
     /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
     #[cfg(feature = "catalog")]
     catalog: Option<Arc<crate::catalog::Catalog>>,
+    /// The rules of the repositories that the tools work on (ADR
+    /// `a-repository-brings-its-rules`).
+    #[cfg(feature = "house-rules")]
+    house_rules: Option<Arc<crate::projects::house_rules::HouseRules>>,
 }
 
 impl Tools {
@@ -440,7 +444,27 @@ impl Tools {
             newest: None,
             #[cfg(feature = "catalog")]
             catalog: None,
+            #[cfg(feature = "house-rules")]
+            house_rules: None,
         }
+    }
+
+    /// Lets the model stack tell `rules` what each request holds.
+    #[cfg(feature = "house-rules")]
+    #[must_use]
+    pub fn with_house_rules(
+        mut self,
+        rules: Arc<crate::projects::house_rules::HouseRules>,
+    ) -> Self {
+        self.house_rules = Some(rules);
+        self
+    }
+
+    /// The rules of the repositories, when the agent has projects.
+    #[cfg(feature = "house-rules")]
+    #[must_use]
+    pub fn house_rules(&self) -> Option<Arc<crate::projects::house_rules::HouseRules>> {
+        self.house_rules.clone()
     }
 
     /// Encodes each workspace snapshot with `codecs`. Without this call, the

@@ -564,6 +564,7 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
     SubthreadEntry {
         id: thread.id,
         title: thread.title.clone(),
+        last_turn_failed: thread.last_turn_failed,
         phase: match thread.phase {
             Phase::Idle => SubthreadPhase::Idle,
             Phase::Working => SubthreadPhase::Working,
@@ -683,6 +684,14 @@ const fn needs_threads(request: &Request) -> bool {
 
 /// Whether `request` runs a turn of the thread.
 const fn runs(request: &Request) -> bool {
+    if !cfg!(feature = "acp")
+        && matches!(
+            request,
+            Request::EditorChat { .. } | Request::EditorDecide { .. }
+        )
+    {
+        return false;
+    }
     matches!(
         request,
         Request::Chat { .. }
@@ -748,8 +757,29 @@ const fn decided(request: &Request) -> Option<i64> {
 
 impl Threads {
     /// Keeps `seed` for the next turn of each thread.
-    pub(super) fn refresh(&self, seed: Seed) {
-        *self.seed.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(seed));
+    pub(super) fn refresh(self: &Arc<Self>, seed: Seed) {
+        let seed = Arc::new(seed);
+        let previous = self
+            .seed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::clone(&seed));
+        if cfg!(feature = "thread-notices")
+            && previous.is_some_and(|old| {
+                old.view.config.approvals.approver != seed.view.config.approvals.approver
+            })
+        {
+            // A delivered notice has no retry timer. Drive each wait once
+            // so the new approver need not wait for the deadline.
+            match self.waiting() {
+                Ok(threads) => {
+                    for thread in threads {
+                        self.poke(thread.id);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "the waiting threads were not read"),
+            }
+        }
     }
 
     /// The newest seed.
@@ -1286,6 +1316,13 @@ impl Threads {
                 return;
             }
         };
+        // Reject bad ids before replacing the last turn's failure baseline.
+        if let Some((key, _)) = message_in(&request)
+            && super::MessageId::new(key.to_owned()).is_err()
+        {
+            let _ = reply.send(refused("bad message id"));
+            return;
+        }
         let answer = if runs(&request) {
             match stores.move_subthread(id, Event::Start, now_ms()) {
                 Ok(Moved::Done(_)) => {
@@ -1421,8 +1458,6 @@ impl Threads {
         if let Err(error) = Box::pin(daemon.rest()).await {
             tracing::warn!(%id, error = %format!("{error:#}"), "a side thread did not come to rest");
         }
-        #[cfg(feature = "thread-notices")]
-        self.mind_notice(daemon, id);
         #[cfg(feature = "thread-connects")]
         self.mind_connect(daemon, id);
         daemon.publish();
@@ -1431,17 +1466,47 @@ impl Threads {
         } else {
             Event::End
         };
+        let outcome = if event == Event::End {
+            let agent = daemon.assistant().clone();
+            match daemon.op_state(&agent).await {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "the outcome of a side thread was not read");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // At an open, the phase can be the one of the last stop.
         let moved = stores.subthread(id).and_then(|thread| {
             let working = thread.is_some_and(|thread| thread.phase == Phase::Working);
             if event == Event::End && !working {
                 stores.move_subthread(id, Event::Start, now_ms())?;
             }
+            if let Some(state) = outcome
+                && let Some(turn) = stores.turn_of(id)?
+            {
+                let failed = report::failure_at(&state, turn.failures_before).is_some();
+                // A crash or rejection between preparation and submission
+                // leaves both counters unchanged. It is not a success.
+                if failed
+                    || turn
+                        .segments_before
+                        .is_none_or(|before| state.segments > before)
+                {
+                    return stores.end_subthread(id, now_ms(), failed);
+                }
+            }
             stores.move_subthread(id, event, now_ms())
         });
         if let Err(error) = moved {
             tracing::warn!(%id, %error, "the phase of a side thread did not change");
         }
+        // A reload pokes waiting threads. Recheck the recipient after the
+        // phase is visible, in case the reload came during the send.
+        #[cfg(feature = "thread-notices")]
+        self.mind_notice(daemon, id);
         if event == Event::End
             && let Err(error) = self.report(daemon, stores, id).await
         {
@@ -1882,11 +1947,11 @@ impl Daemon {
         )? {
             return Ok(());
         }
-        let before = self
+        let (failures, segments) = self
             .op_state(&agent)
             .await?
-            .map_or(0, |state| state.failures);
-        Ok(stores.begin_turn(id, attended, owes, before)?)
+            .map_or((0, 0), |state| (state.failures, state.segments));
+        Ok(stores.begin_turn(id, attended, owes, failures, segments)?)
     }
 
     /// Hosts the side threads of this daemon, and goes on with each turn

@@ -1729,6 +1729,9 @@ pub struct Daemon {
     approver: Approver,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// The recipient-specific notice checked on the latest drive.
+    #[cfg(feature = "thread-notices")]
+    checked_notice: Option<String>,
     /// At startup an approval hid the first workspace head until commit.
     workspace_check: WorkspaceCheck,
     /// Where the assistant stood before the op of the last request that
@@ -2123,6 +2126,8 @@ impl Daemon {
             approvals: built.approvals,
             approver: shared.unwrap_or_else(|| Approver::new(built.approver)),
             waiting,
+            #[cfg(feature = "thread-notices")]
+            checked_notice: None,
             workspace_check: WorkspaceCheck::Complete,
             op_words: None,
             op_stop: None,

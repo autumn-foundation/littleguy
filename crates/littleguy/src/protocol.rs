@@ -2594,6 +2594,9 @@ pub struct SubthreadEntry {
     pub title: Option<String>,
     /// Where it stands.
     pub phase: SubthreadPhase,
+    /// Whether the last completed turn failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_turn_failed: bool,
     /// Who opened it.
     pub opener: SubthreadOpener,
     /// The project where it has a project Sprite of its own.
@@ -5010,6 +5013,7 @@ mod tests {
     #[test]
     fn the_answers_of_the_side_threads_round_trip() {
         let entry = SubthreadEntry {
+            last_turn_failed: false,
             id: SubthreadId::new(3).unwrap(),
             title: None,
             phase: SubthreadPhase::Waiting,
@@ -5021,6 +5025,17 @@ mod tests {
             step: None,
         };
         assert_eq!(entry.name(), "Thread #3");
+        let failed = SubthreadEntry {
+            phase: SubthreadPhase::Idle,
+            last_turn_failed: true,
+            ..entry.clone()
+        };
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["last_turn_failed"], true);
+        assert_eq!(
+            serde_json::from_value::<SubthreadEntry>(value).unwrap(),
+            failed
+        );
         let shape = r#"{"id":3,"phase":"waiting","opener":"owner","created_ms":10,"active_ms":20}"#;
         for (answer, wire) in [
             (

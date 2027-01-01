@@ -2265,7 +2265,11 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
     format!(
         "{} {}: {}{opener}{model}{doing}",
         entry.id,
-        entry.phase.label(),
+        if entry.last_turn_failed && entry.phase == crate::protocol::SubthreadPhase::Idle {
+            "idle (last turn failed)"
+        } else {
+            entry.phase.label()
+        },
         entry.name()
     )
 }
@@ -2375,6 +2379,7 @@ mod tests {
     #[test]
     fn a_thread_line_says_what_the_thread_does_now() {
         let mut entry = super::SubthreadEntry {
+            last_turn_failed: false,
             id: littleguy_core::SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: crate::protocol::SubthreadPhase::Working,
@@ -2396,6 +2401,13 @@ mod tests {
             "#3 working: Docs\n   Running cargo test (4m)"
         );
         entry.step = None;
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        entry.last_turn_failed = true;
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 idle (last turn failed): Docs"
+        );
+        entry.phase = crate::protocol::SubthreadPhase::Working;
         entry.model = Some(littleguy_core::thread_model::ThreadModel {
             provider: Some(littleguy_core::ModelProvider::Claude),
             name: Some(String::from("claude-opus-5-5")),

@@ -75,6 +75,8 @@ pub struct Turn {
     pub owes: bool,
     /// Failed ops before this turn, unknown for turns before schema 56.
     pub failures_before: Option<u64>,
+    /// Completed segments when the turn was prepared, unknown before schema 58.
+    pub segments_before: Option<u64>,
     /// Whether the main chat stopped it.
     pub stopping: bool,
     /// The marks that the thread started with.
@@ -357,16 +359,18 @@ impl SqliteStores {
         self.read(|conn| {
             let turn = conn
                 .query_row(
-                    "SELECT attended, owes, stopping, failures_before FROM subthreads WHERE id = ?1",
+                    "SELECT attended, owes, stopping, failures_before, segments_before FROM subthreads WHERE id = ?1",
                     params![id.get()],
                     |row| {
                         let before: Option<i64> = row.get(3)?;
                         let failures = before.and_then(|n| u64::try_from(n).ok());
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, failures))
+                        let segments: Option<i64> = row.get(4)?;
+                        let segments = segments.and_then(|n| u64::try_from(n).ok());
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, failures, segments))
                     },
                 )
                 .optional()?;
-            let Some((attended, owes, stopping, failures_before)) = turn else {
+            let Some((attended, owes, stopping, failures_before, segments_before)) = turn else {
                 return Ok(None);
             };
             Ok(Some(Turn {
@@ -374,6 +378,7 @@ impl SqliteStores {
                 owes,
                 stopping,
                 failures_before,
+                segments_before,
                 marks: marks_in(conn, id)?,
             }))
         })
@@ -392,16 +397,18 @@ impl SqliteStores {
         attended: bool,
         owes: bool,
         failures_before: u64,
+        segments_before: u64,
     ) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
                 "UPDATE subthreads SET attended = ?2, owes = ?3, stopping = 0, \
-                 failures_before = ?4 WHERE id = ?1",
+                 failures_before = ?4, segments_before = ?5 WHERE id = ?1",
                 params![
                     id.get(),
                     attended,
                     owes,
-                    i64::try_from(failures_before).unwrap_or(i64::MAX)
+                    i64::try_from(failures_before).unwrap_or(i64::MAX),
+                    i64::try_from(segments_before).unwrap_or(i64::MAX)
                 ],
             )?;
             Ok(())
@@ -750,10 +757,11 @@ mod tests {
             !stores.turn_of(id).unwrap().unwrap().stopping,
             "nothing runs"
         );
-        stores.begin_turn(id, false, true, 3).unwrap();
+        stores.begin_turn(id, false, true, 3, 7).unwrap();
         stores.move_subthread(id, Event::Start, 2).unwrap();
         let turn = stores.turn_of(id).unwrap().unwrap();
         assert_eq!(turn.failures_before, Some(3));
+        assert_eq!(turn.segments_before, Some(7));
         assert!(!turn.attended && turn.owes && !turn.stopping);
         stores.stop_asked(id).unwrap();
         let turn = stores.turn_of(id).unwrap().unwrap();

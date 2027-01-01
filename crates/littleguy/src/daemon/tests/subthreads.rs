@@ -1068,6 +1068,7 @@ async fn an_archived_thread_keeps_its_failure_when_it_refuses_a_message() {
             matches!(restored, Response::Subthread { .. }),
             "{restored:?}"
         );
+        assert!(listed(&handle).await[0].last_turn_failed);
         let read = call(
             &handle,
             "read-restored",
@@ -1095,6 +1096,20 @@ async fn replaying_a_message_keeps_the_failure_of_the_latest_turn() {
             matches!(&failed, Response::NoAnswer { reason } if reason.contains("HTTP 400")),
             "{failed:?}"
         );
+        let bad = ask(&handle, beside(thread, request("", "invalid"))).await;
+        assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
+        assert!(listed(&handle).await[0].last_turn_failed);
+        #[cfg(not(feature = "acp"))]
+        {
+            let editor = Request::EditorChat {
+                message_id: "m-3".into(),
+                text: "unsupported".into(),
+                editor: None,
+            };
+            let bad = ask(&handle, beside(thread, editor)).await;
+            assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
+            assert!(listed(&handle).await[0].last_turn_failed);
+        }
         for (key, text) in [("m-2", "refuse this"), ("m-1", "first question")] {
             let replay = ask(&handle, beside(thread, request(key, text))).await;
             assert!(matches!(replay, Response::Duplicate { .. }), "{replay:?}");
@@ -1127,6 +1142,7 @@ async fn a_failed_second_message_reports_the_failure_and_keeps_the_first_turn() 
         let more = json!({"action": "message", "thread": 1, "message": "refuse this"});
         call(&handle, "c-2", "threads", &more).await;
         reported(&stores, 2).await;
+        assert!(listed(&handle).await[0].last_turn_failed);
         let wakes = stores.pending_wakes().unwrap();
         let report = &wakes.last().unwrap().about;
         assert!(
@@ -1143,6 +1159,7 @@ async fn a_failed_second_message_reports_the_failure_and_keeps_the_first_turn() 
         let retry = json!({"action": "message", "thread": 1, "message": "third question"});
         call(&handle, "c-4", "threads", &retry).await;
         reported(&stores, 3).await;
+        assert!(!listed(&handle).await[0].last_turn_failed);
         let wakes = stores.pending_wakes().unwrap();
         let report = &wakes.last().unwrap().about;
         assert!(

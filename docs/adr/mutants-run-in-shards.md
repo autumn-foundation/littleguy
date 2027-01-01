@@ -262,6 +262,11 @@ ever reached the code of the branch.
   rest of the code fills the sample, so a lost kill elsewhere still shows.
 - **A branch that changes only tests has no such line.** Its sample stays
   random.
+- **The tests of a small build run side by side again.** One test at a time was
+  for a run whose tests could be what took the memory. A small build comes
+  after that did not help. On 4 cores, a mutant of `autumn-harvest` that no
+  test catches took 152 s, and all of it was tests. Side by side, the same
+  tests take about 70 s, and no test program passed 0.9 GB.
 
 ## Amendment: only a run with no gain wakes the agent
 

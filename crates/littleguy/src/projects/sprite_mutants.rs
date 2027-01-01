@@ -265,6 +265,13 @@ fi
 exit "$code"
 "#;
 
+/// How many tests of a step run at once. After the first step that ran out of
+/// memory, the cause can be the build or the tests, so one runs at a time.
+/// That did not help a small step, so there the cause is the build.
+const fn test_threads(step: &ArmStep<'_>) -> u8 {
+    if step.frugal && !step.small { 1 } else { 4 }
+}
+
 /// Whether a run of `cargo mutants` that ended with `code` wrote its
 /// outcome file. 0: all caught. 2: some missed. 3: some timed out. 4: the
 /// baseline failed.
@@ -528,7 +535,7 @@ impl SpriteShards {
             commit(step.tree)?,
             step.limit_secs,
             if step.frugal { 1 } else { 2 },
-            if step.frugal { 1 } else { 4 },
+            test_threads(step),
             u8::from(step.small),
             STANDARD.encode(lines),
             self.meminfo,

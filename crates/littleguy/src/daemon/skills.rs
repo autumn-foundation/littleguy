@@ -57,6 +57,25 @@ fn add_refusal(shelf: &skills::Shelf, name: &str, taken: bool, replace: bool) ->
     }
 }
 
+/// A folder can hold a skill whose declared name differs from its own.
+#[cfg(feature = "aletheia")]
+fn record_displacement(
+    stores: &littleguy_stores::SqliteStores,
+    before: &skills::Shelf,
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<()> {
+    let path = dir.join(name).join(skills::SKILL_FILE);
+    if let Some(old) = before
+        .skills
+        .iter()
+        .find(|s| s.path == path && s.name != name)
+    {
+        stores.record_skill_change(&old.name, None)?;
+    }
+    Ok(())
+}
+
 /// Why `request` is off in this daemon, or `None` when it works.
 fn off_reason(daemon: &Daemon, request: &Request) -> Option<String> {
     let (has_dir, has_refine) = (daemon.skills_dir().is_some(), daemon.refine.is_some());
@@ -675,7 +694,11 @@ pub(super) fn write_draft(
         }
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
+    #[cfg(feature = "aletheia")]
+    let before = skills::load(dir)?;
     skills::write(dir, &found.name, &found.description, &body, author)?;
+    #[cfg(feature = "aletheia")]
+    record_displacement(stores, &before, dir, &found.name)?;
     #[cfg(feature = "aletheia")]
     if let Some(installed) = skills::load(dir)?
         .skills
@@ -930,7 +953,8 @@ fn add_owner_skill(
         return Ok(Some(reason));
     }
     let taken = candidate.path.exists();
-    if let Some(reason) = add_refusal(&skills::load(dir)?, name, taken, replace) {
+    let before = skills::load(dir)?;
+    if let Some(reason) = add_refusal(&before, name, taken, replace) {
         return Ok(Some(reason));
     }
     let path = skills::write(dir, name, description, body, OWNER_AUTHOR)?;
@@ -946,6 +970,8 @@ fn add_owner_skill(
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         let installed = skills::parse(&text, &path).unwrap_or(candidate);
+        #[cfg(feature = "aletheia")]
+        record_displacement(stores, &before, dir, name)?;
         #[cfg(feature = "aletheia")]
         stores.record_skill_change(name, Some(&crate::mirror::skill_text(&installed)))?;
         let subject = crate::skill_vet::Subject::of_skill(
@@ -2037,7 +2063,8 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("memory.db");
-        let record = SqliteStores::open(&db)?;
+        let mut record = SqliteStores::open(&db)?;
+        record.enable_mirror();
         let add = |body, replace| {
             add_owner_skill(
                 Some(&record),
@@ -2052,6 +2079,10 @@ mod tests {
         let between = jiff::Timestamp::now().as_millisecond();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         assert_eq!(add("Moor at the heron pier.", true)?, None);
+        assert_eq!(retire_owner_skill(Some(&record), dir.path(), "boat")?, None);
+        let gap = jiff::Timestamp::now().as_millisecond();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(add("Moor at the heron pier.", false)?, None);
         drop(record);
 
         let record = Arc::new(SqliteStores::open(&db)?);
@@ -2062,7 +2093,7 @@ mod tests {
         folder.set(Some(dir.path().to_owned()));
         let mirror =
             crate::mirror::KnowledgeMirror::new(&stores, &record, "mark").with_skills(&folder);
-        assert_eq!(mirror.sync_skills().await?, 2);
+        assert_eq!(mirror.sync_skills().await?, 4);
         let mut query = crate::recall::parse(
             &serde_json::json!({"query":"walrus", "kind":"skills"}),
             &crate::recall::scope_of("mark"),
@@ -2074,6 +2105,9 @@ mod tests {
         );
         query.window = Window::Then(between);
         assert!(stores.recall(&query).await?[0].text.contains("walrus"));
+        query.window = Window::Then(gap);
+        query.query = "heron".into();
+        assert_eq!(stores.recall(&query).await?.len(), 0);
         assert_eq!(mirror.sync().await?, 0);
         Ok(())
     }

@@ -451,6 +451,17 @@ impl Kit {
             return Ok(Arc::clone(stores));
         }
         let stores = crate::memory::open(&self.db, self.tenant.as_deref())?;
+        #[cfg(feature = "aletheia")]
+        let stores = {
+            let mut stores = stores;
+            if self.config.memory.enabled && (self.aletheia.is_some() || self.memory_down.is_some())
+            {
+                Arc::get_mut(&mut stores)
+                    .context("the newly opened record is already shared")?
+                    .enable_mirror();
+            }
+            stores
+        };
         self.stores = Some(Arc::clone(&stores));
         Ok(stores)
     }

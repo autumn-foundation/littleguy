@@ -149,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 58;
+pub const SCHEMA_VERSION: i64 = 59;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -1020,6 +1020,8 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
+    #[cfg(feature = "aletheia")]
+    mirror_enabled: bool,
     source: Arc<Source>,
     /// The side thread that uses these stores, or none for the main chat.
     /// It only scopes the approvals ([`approvals`]).
@@ -1083,6 +1085,8 @@ impl SqliteStores {
                 path,
                 kept: KeptConnection::default(),
             }),
+            #[cfg(feature = "aletheia")]
+            mirror_enabled: false,
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -1138,6 +1142,8 @@ impl SqliteStores {
         prepare(&conn)?;
         Ok(Self {
             source: Arc::new(Source::Held(Mutex::new(conn))),
+            #[cfg(feature = "aletheia")]
+            mirror_enabled: false,
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),

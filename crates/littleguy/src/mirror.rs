@@ -383,7 +383,9 @@ mod tests {
     use super::*;
 
     async fn stores() -> anyhow::Result<(Arc<SqliteStores>, Arc<AletheiaStores>)> {
-        let record = Arc::new(SqliteStores::open_in_memory()?);
+        let mut record = SqliteStores::open_in_memory()?;
+        record.enable_mirror();
+        let record = Arc::new(record);
         let stores = Arc::new(
             AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0).await?,
         );
@@ -593,6 +595,11 @@ mod tests {
         assert!(!hits[0].current);
         assert_eq!(hits[0].name.as_deref(), Some("walk-repo"));
         assert!(!hits[0].text.contains("import os"));
+        let mut query = recall("Sorts files by age", "scripts").unwrap();
+        query.window = littleguy_stores::aletheia::Window::Then(5);
+        let replacement = stores.recall(&query).await.unwrap();
+        assert_eq!(replacement[0].at_ms, 5);
+        assert!(replacement[0].text.contains("Sorts files by age"));
         record.retire_script("walk-repo").unwrap();
         mirror.refresh().await;
         let hits = stores

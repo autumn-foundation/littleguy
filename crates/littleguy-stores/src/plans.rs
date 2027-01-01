@@ -458,6 +458,9 @@ impl SqliteStores {
         #[cfg(feature = "aletheia")]
         self.write(|tx| {
             use crate::aletheia::{Mirrored, now_ms, plan_notes};
+            if !self.mirror_enabled {
+                return f(tx);
+            }
             let before = listing(tx, Answered::Skip)?;
             let result = f(tx)?;
             let after = listing(tx, Answered::Skip)?;

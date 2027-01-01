@@ -123,13 +123,32 @@ impl Mirrored {
 }
 
 impl crate::SqliteStores {
+    /// Enable change capture for a record paired with an Aletheia backend,
+    /// even when the graph is temporarily offline.
+    pub const fn enable_mirror(&mut self) {
+        self.mirror_enabled = true;
+    }
+
     /// Records a skill as it loads after a write, or its retirement.
     ///
     /// # Errors
     /// Returns an error when SQLite cannot save the change.
     #[cfg(feature = "skills")]
     pub fn record_skill_change(&self, name: &str, text: Option<&str>) -> Result<(), AgentError> {
+        if !self.mirror_enabled {
+            return Ok(());
+        }
         self.write(|tx| Ok(Mirrored::Skill.enqueue(tx, name, text, now_ms())?))
+    }
+
+    fn latest_change(&self, kind: Mirrored) -> Result<i64, AgentError> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT coalesce(max(id), 0) FROM mirror_changes WHERE kind = ?1",
+                [kind.label()],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     fn next_change(&self, kind: Mirrored) -> Result<Option<(i64, NoteChange, i64)>, AgentError> {
@@ -158,21 +177,26 @@ impl AletheiaStores {
     ) -> Result<usize, AgentError> {
         let _turn = self.refresh.lock().await;
         let mut wrote = 0;
-        loop {
-            while let Some((id, change, at)) = record.next_change(kind)? {
-                wrote += self.put_at(kind, scope, vec![change], Some(at)).await?;
-                record.write(|tx| {
-                    tx.execute("DELETE FROM mirror_changes WHERE id = ?1", [id])?;
-                    Ok(())
-                })?;
+        // Bound replay before awaiting any embeddings. If a writer raced
+        // the read, replay its dated change but defer drift repair: the
+        // snapshot could otherwise undo it or give it the refresh date.
+        let before = record.latest_change(kind)?;
+        let docs = current()?;
+        let through = record.latest_change(kind)?;
+        while let Some((id, change, at)) = record.next_change(kind)? {
+            if id > through {
+                break;
             }
-            let docs = current()?;
-            // A write during the read must get its own date, not the
-            // time of the repair. Read again after replaying it.
-            if record.next_change(kind)?.is_none() {
-                return Ok(wrote + self.reconcile_docs(kind, scope, &docs).await?);
-            }
+            wrote += self.put_at(kind, scope, vec![change], Some(at)).await?;
+            record.write(|tx| {
+                tx.execute("DELETE FROM mirror_changes WHERE id = ?1", [id])?;
+                Ok(())
+            })?;
         }
+        if before == through {
+            wrote += self.reconcile_docs(kind, scope, &docs).await?;
+        }
+        Ok(wrote)
     }
 
     /// Writes `changes` to the mirror of `scope`. A change to the text that
@@ -487,6 +511,44 @@ mod tests {
             window: Window::of(as_of_ms),
             expand: true,
         }
+    }
+
+    #[tokio::test]
+    async fn replay_respects_a_write_during_the_read_and_a_late_end() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 16)
+            .await
+            .unwrap();
+        let record = crate::SqliteStores::open_in_memory().unwrap();
+        let kind = Mirrored::Note;
+        stores
+            .refresh_docs(&record, kind, &scope(), || {
+                record.write(|tx| Ok(kind.enqueue(tx, "pier", Some("walrus"), 5)?))?;
+                Ok(BTreeMap::from([("pier".to_owned(), "walrus".to_owned())]))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stores.recall(&recall("walrus", Some(5))).await.unwrap()[0].at_ms,
+            5
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let end = now_ms();
+        record
+            .write(|tx| Ok(kind.enqueue(tx, "pier", None, end)?))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        stores
+            .refresh_docs(&record, kind, &scope(), || Ok(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stores
+                .recall(&recall("walrus", Some(end + 1)))
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[tokio::test]

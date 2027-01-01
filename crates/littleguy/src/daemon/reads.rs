@@ -68,6 +68,9 @@ pub struct View {
     pub(super) pairs: Response,
     #[cfg(feature = "refine")]
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
+    /// The reflexes of the config and of the skills.
+    #[cfg(feature = "reflexes")]
+    pub(super) reflex_rules: Vec<littleguy_core::reflex_rules::Reflex>,
     #[cfg(feature = "skills")]
     pub(super) skills_dir: Option<PathBuf>,
     /// Why the last sync of the skills folder failed, or `None`.
@@ -532,6 +535,18 @@ impl View {
         })
     }
 
+    /// The reflexes of the config and of the skills.
+    #[cfg(feature = "reflexes")]
+    fn reflexes(&self) -> Result<Response> {
+        super::reflex_list(&self.reflex_rules, self.stores.as_deref())
+    }
+
+    /// A build without reflexes has none.
+    #[cfg(not(feature = "reflexes"))]
+    fn reflexes(&self) -> Result<Response> {
+        super::reflex_list(&self.config, self.stores.as_deref())
+    }
+
     /// The look-ahead list, the look-back list, the shelf, the
     /// reversibility counters, the reflexes or the sources, for a request of one of
     /// them. `None` for any other request, and for a state that the
@@ -543,7 +558,7 @@ impl View {
             Request::Shelf { days } => Some(self.shelf(*days)),
             Request::Reversibility => self.reversibility(),
             Request::Sources { days } => Some(self.sources(*days)),
-            Request::Reflexes => Some(super::reflex_list(&self.config, self.stores.as_deref())),
+            Request::Reflexes => Some(self.reflexes()),
             _ => None,
         }
     }

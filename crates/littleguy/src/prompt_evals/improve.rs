@@ -366,6 +366,7 @@ impl<'a> Skill<'a> {
         let edited = apply(base, &change)?;
         let whole = autumn_harvest_agent::skill::SkillText::new(&edited.description, &edited.body);
         autumn_harvest_agent::skill::check(&self.name, &whole).map_err(ToString::to_string)?;
+        crate::skills::check_reflexes(&self.name, &edited.body)?;
         serde_json::to_string(&edited)
             .map(Edit::Text)
             .map_err(|error| error.to_string())

@@ -76,6 +76,10 @@ struct Rig {
 }
 
 fn rig(rules: &str, tools: &[Arc<dyn Tool>]) -> Rig {
+    rig_with(rules, None, tools)
+}
+
+fn rig_with(rules: &str, of_skills: Option<OfSkills>, tools: &[Arc<dyn Tool>]) -> Rig {
     let config = Config::parse(&format!("owner = 'mark'\n{rules}")).unwrap();
     let mark = Arc::new(Untrusted::default());
     let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
@@ -85,7 +89,7 @@ fn rig(rules: &str, tools: &[Arc<dyn Tool>]) -> Rig {
     }
     let repos = BTreeMap::from([(String::from("app"), String::from("owner/app"))]);
     let measure = Measure::new(Some(Arc::clone(&stores)));
-    let book = Book::new(&config.reflex, tools, repos, measure, &mark).unwrap();
+    let book = Book::new(&config.reflex, of_skills, tools, repos, measure, &mark).unwrap();
     Rig {
         book: Arc::new(book),
         mark,
@@ -532,4 +536,63 @@ async fn a_failure_names_the_skill_for_it_until_the_run_loads_it() {
 
     let found = call(&code, "r", script("make b")).await.unwrap();
     assert!(found.get(NOTE_KEY).is_none());
+}
+
+/// The reflexes of the skill `fix`, whose rules are `rules`.
+#[cfg(feature = "skills")]
+fn brought(rules: &str) -> Vec<Reflex> {
+    littleguy_core::reflex_skill::of_skill("fix", &format!("```reflexes\n{rules}\n```")).unwrap()
+}
+
+#[cfg(feature = "skills")]
+const BROUGHT: &str = "[[reflex]]\nname = 'red'\nwhen = { move = 'fails' }\n\
+    then = { say = 'Read the log.' }\nexpect = { move = 'reads' }";
+
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_skill_brings_its_reflex_while_the_tools_stay() {
+    let skills = OfSkills::default();
+    let rig = rig_with("", Some(skills.clone()), &[]);
+    let code = rig.book.wrap(inner("run_code", Ok(ran(1, "broken"))));
+    let silent = call(&code, "a", script("make")).await.unwrap();
+    assert!(silent[NOTE_KEY].is_null());
+
+    skills.set(&brought(BROUGHT));
+    rig.stores.set_reflex("fix/red", Switch::Kept).unwrap();
+    let found = call(&code, "b", script("make")).await.unwrap();
+    assert_eq!(texts(&found, NOTE_KEY), ["Read the log."]);
+    assert_eq!(found[NOTE_KEY][0]["from"], "fix/red");
+    // A changed rule is a new one, also in the same run.
+    skills.set(&brought(&BROUGHT.replace("the log", "the error")));
+    let found = call(&code, "b", script("make")).await.unwrap();
+    assert_eq!(texts(&found, NOTE_KEY), ["Read the error."]);
+
+    skills.set(&[]);
+    let silent = call(&code, "c", script("make")).await.unwrap();
+    assert!(silent[NOTE_KEY].is_null());
+}
+
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_trial_of_a_skill_holds_no_reflex_back() {
+    let skills = OfSkills::default();
+    skills.set(&brought(BROUGHT));
+    let rig = rig_with("", Some(skills.clone()), &[]);
+    let code = rig.book.wrap(inner("run_code", Ok(ran(1, "broken"))));
+    let mut silent = 0;
+    for run in 0..16 {
+        let found = call(&code, &format!("r{run}"), script("make"))
+            .await
+            .unwrap();
+        silent += usize::from(found[NOTE_KEY].is_null());
+    }
+    assert!(silent > 0, "one op in four is held back");
+
+    skills.in_trial();
+    for run in 16..32 {
+        let found = call(&code, &format!("r{run}"), script("make"))
+            .await
+            .unwrap();
+        assert_eq!(texts(&found, NOTE_KEY), ["Read the log."]);
+    }
 }

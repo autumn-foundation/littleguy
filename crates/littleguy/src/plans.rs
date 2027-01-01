@@ -242,6 +242,8 @@ pub struct SkillsDir {
     run_tools: Arc<std::sync::RwLock<Option<RunTools>>>,
     mode: Arc<std::sync::RwLock<littleguy_core::config::SkillMode>>,
     tools: Arc<std::sync::RwLock<Option<std::collections::BTreeSet<String>>>>,
+    #[cfg(feature = "reflexes")]
+    reflexes: crate::reflexes::OfSkills,
 }
 
 /// The tools that the engine adds to a run by itself. The tool list of
@@ -283,6 +285,13 @@ impl SkillsDir {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The reflexes of the skills in the folder (ADR
+    /// `a-reflex-answers-a-move`).
+    #[cfg(feature = "reflexes")]
+    pub(crate) const fn reflexes(&self) -> &crate::reflexes::OfSkills {
+        &self.reflexes
     }
 
     /// Sets the consolidation of the config that runs.
@@ -1408,6 +1417,22 @@ const PROPOSE_SKILL: &str = "Draft a skill: know-how that you will load on deman
      Never write inside that section. Give its `scope`: `invariant` for a rule that \
      holds for every task, `procedure` for the steps of a kind of task.";
 
+/// What `propose_skill` says about the reflexes of a skill (ADR
+/// `a-reflex-answers-a-move`).
+#[cfg(all(feature = "skills", feature = "reflexes"))]
+const SKILL_REFLEXES: &str = " A skill can come up by itself in the middle of a task. For that, \
+     put one fenced block with the word `reflexes` in the body, with 1 to 4 TOML tables such \
+     as `[[reflex]]`, `name = \"linker-fails\"`, `when = { move = \"fails\", command = \
+     \"cargo *\", output = \"linking with .* failed\" }`. The result of a call that makes the \
+     move then names the skill. A `move` is `searches` (with `pattern`), `reads` or `edits` \
+     (`path`), `runs` or `fails` (`command`, `output`) or `calls` (`tool`). `*` stands for \
+     any text in a path, a command and a tool; `pattern` and `output` are regular \
+     expressions. Pick a move that rarely happens without the need for the skill.";
+
+/// A build without reflexes says nothing about them.
+#[cfg(all(feature = "skills", not(feature = "reflexes")))]
+const SKILL_REFLEXES: &str = "";
+
 /// `propose_skill`: a draft that the owner accepts or declines.
 #[cfg(feature = "skills")]
 fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool> {
@@ -1415,7 +1440,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
     let shelf = skills.clone();
     FnTool::with_context(
         "propose_skill",
-        PROPOSE_SKILL,
+        format!("{PROPOSE_SKILL}{SKILL_REFLEXES}"),
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -1486,6 +1511,7 @@ fn draft_skill(
     let record = drafted_record(stores, shelf, &input["record"], merge.as_ref())?;
     let trace = crate::skill_consolidate::plain_trace(shelf.run_tools(ctx.run_id.as_str()));
     let body = script_sections(stores, text(input, "body")?)?;
+    crate::skills::check_reflexes(name, &body).map_err(refuse)?;
     let drafted = Drafted {
         key: call_key(ctx),
         name,

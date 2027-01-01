@@ -3,7 +3,8 @@
 ## Status
 
 Accepted, 2026-12-31. Steps 1 and 2 of the build order are
-built, and the littleguy part of step 3. Mark
+built, and the littleguy part of step 3, and the reflexes of a skill from
+step 4. Mark
 asked whether littleguy has tool hooks, and
 said "I don't just want to copy stuff". Then: "I love reflexes, we should
 put customizable reflexes into littleguy. That actually gets pretty cool
@@ -134,9 +135,16 @@ call goes on as it is.
    tool is not there stays silent, with a warning at start. The
    question has the workspace of the call, so a tool such as `read_file`
    answers only beside a call that has one.
-2. **A skill**: `reflexes.toml` beside its `SKILL.md`. `SKILL.md` stays
-   the plain format that other tools read. `propose_skill` and `add_skill`
-   take the reflexes, and a retire takes them away with the folder.
+2. **A skill**: one fenced block with the word `reflexes` in the body of its
+   `SKILL.md`. Changed 2027-01-01 from a file beside it. The vet, the evals, a
+   merge, an edit and a share all read the body, so each one covers the
+   reflexes with no work of its own. A second file would need a place in each,
+   and one that is forgotten is a gap. Another tool shows the block as
+   code, which does no harm. With no `then`, the reflex names its skill. It
+   may also `say` a text. A skill brings at most 4, and the name on the page
+   is `<skill>/<name>`. A block that is not valid refuses the skill, with the
+   reason. The reflexes follow the folder: an accept starts them, and a retire
+   ends them, with no reload.
 3. **The owner**: a form on the Workspace page and in zerg, with no
    command line. Each reflex has an on switch there, whatever its source.
 
@@ -276,8 +284,8 @@ press on a page would have to write that file.
 3. `[[reflex]]` in the config, `ask`, `say` and `skill`, the other moves and
    the wrapper around each tool (built). Then zerg brings the index reflex,
    and the one that is built in goes away.
-4. The reflexes of a skill, with the vet, the digests and `propose_skill`,
-   and the try on the past.
+4. The reflexes of a skill, with the vet, the digests and `propose_skill`
+   (built). Then the try on the past.
 5. The owner form on the Reflexes page here, then the page in zerg.
 6. **Learned reflexes.** After the nightly reflection, code looks for a
    skill that runs loaded after the same kind of move, in three ops or

@@ -1457,6 +1457,15 @@ impl Kit {
         }
     }
 
+    /// Each reflex that runs now: the ones of the config and of the skills.
+    #[cfg(feature = "reflexes")]
+    pub(super) fn reflex_rules(&self) -> Vec<littleguy_core::reflex_rules::Reflex> {
+        let rules = self.config.reflex.iter().cloned();
+        #[cfg(feature = "skills")]
+        let rules = rules.chain(self.skills_dir.reflexes().reflexes());
+        rules.collect()
+    }
+
     /// The reflexes of `config` over `tools`, before the catalog hides any
     /// (ADR `a-reflex-answers-a-move`).
     ///
@@ -1470,7 +1479,15 @@ impl Kit {
         config: &Config,
         tools: &[Arc<dyn autumn_harvest_agent::Tool>],
     ) -> Result<Option<Arc<crate::reflexes::Book>>> {
-        if config.reflex.is_empty() {
+        // A skill loads only with `[refine]`, and brings its reflexes then.
+        #[cfg(feature = "skills")]
+        let of_skills = config
+            .refine
+            .is_some()
+            .then(|| self.skills_dir.reflexes().clone());
+        #[cfg(not(feature = "skills"))]
+        let of_skills = None;
+        if config.reflex.is_empty() && of_skills.is_none() {
             return Ok(None);
         }
         let measure = crate::reflexes::measure::Measure::new(Some(self.stores()?));
@@ -1480,8 +1497,14 @@ impl Kit {
             .flat_map(|projects| &projects.projects)
             .map(|project| (project.name.clone(), project.repo.clone()))
             .collect();
-        let book =
-            crate::reflexes::Book::new(&config.reflex, tools, repos, measure, &self.untrusted);
+        let book = crate::reflexes::Book::new(
+            &config.reflex,
+            of_skills,
+            tools,
+            repos,
+            measure,
+            &self.untrusted,
+        );
         #[cfg(feature = "skills")]
         let book = book.map(|book| book.with_skills(&self.skills_dir));
         Ok(book.map(Arc::new))

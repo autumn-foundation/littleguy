@@ -1479,7 +1479,9 @@ fn render_rhythm(
 /// whether its text changes anything.
 fn render_reflexes(reflexes: &[crate::protocol::ReflexView]) -> String {
     if reflexes.is_empty() {
-        return String::from("The config has no reflex. Add a [[reflex]] table to lg.toml.");
+        return String::from(
+            "No reflex yet. Add a [[reflex]] table to lg.toml, or a `reflexes` block to a skill.",
+        );
     }
     let mut lines = Vec::new();
     for reflex in reflexes {
@@ -2436,7 +2438,7 @@ mod tests {
         assert!(text.contains("Held back: 8 of 20 tasks (40%)"));
         assert_eq!(
             render_reflexes(&[]),
-            "The config has no reflex. Add a [[reflex]] table to lg.toml."
+            "No reflex yet. Add a [[reflex]] table to lg.toml, or a `reflexes` block to a skill."
         );
     }
 

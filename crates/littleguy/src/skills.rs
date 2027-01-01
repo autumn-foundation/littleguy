@@ -36,6 +36,9 @@ pub const SKILL_FILE: &str = "SKILL.md";
 /// The folder that holds retired skills, inside the skills folder.
 pub const RETIRED: &str = ".retired";
 
+/// The state of a skills folder: each file with its time and its size.
+pub type Stamp = Vec<(PathBuf, std::time::SystemTime, u64)>;
+
 /// One skill from a `SKILL.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -86,6 +89,19 @@ impl Shelf {
                     SkillText::new(skill.description.as_str(), skill.body.as_str()),
                 )
             })
+            .collect()
+    }
+
+    /// The reflexes of the skills that load.
+    #[cfg(feature = "reflexes")]
+    #[must_use]
+    pub fn reflexes(&self) -> Vec<littleguy_core::reflex_rules::Reflex> {
+        self.skills
+            .iter()
+            .filter_map(|skill| {
+                littleguy_core::reflex_skill::of_skill(&skill.name, &skill.body).ok()
+            })
+            .flatten()
             .collect()
     }
 }
@@ -223,12 +239,36 @@ pub fn parse(text: &str, path: &Path) -> Result<Skill, String> {
     Ok(skill)
 }
 
-/// Why the engine would refuse `skill`, or `Ok`.
+/// Why the reflexes in `body` are not valid for the skill `name`, or `Ok`
+/// (ADR `a-reflex-answers-a-move`).
 ///
 /// # Errors
 ///
-/// Returns the reason of the engine.
+/// Returns the reason.
+#[cfg(feature = "reflexes")]
+pub fn check_reflexes(name: &str, body: &str) -> Result<(), String> {
+    littleguy_core::reflex_skill::of_skill(name, body).map(drop)
+}
+
+/// A build without reflexes reads the block as plain text.
+#[cfg(not(feature = "reflexes"))]
+#[expect(
+    clippy::missing_const_for_fn,
+    clippy::unnecessary_wraps,
+    reason = "the build with reflexes refuses a wrong block"
+)]
+pub fn check_reflexes(_name: &str, _body: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Why `lg` or the engine would refuse `skill`, or `Ok`.
+///
+/// # Errors
+///
+/// Returns the reason of the engine, or why the reflexes in the body are
+/// not valid.
 pub fn check(skill: &Skill) -> Result<(), String> {
+    check_reflexes(&skill.name, &skill.body)?;
     autumn_harvest_agent::skill::check(
         &skill.name,
         &SkillText::new(skill.description.as_str(), skill.body.as_str()),
@@ -475,7 +515,7 @@ pub fn near(a: &str, b: &str) -> bool {
 /// The change stamp of the folder `dir`: each `SKILL.md` with its time and
 /// length. The daemon syncs the skills when it changes.
 #[must_use]
-pub fn stamp(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, u64)> {
+pub fn stamp(dir: &Path) -> Stamp {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

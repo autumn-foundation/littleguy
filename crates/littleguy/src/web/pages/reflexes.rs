@@ -84,7 +84,8 @@ fn reflexes_body(answer: &Answer, done: Option<&Markup>) -> Markup {
             @match answer {
                 Answer::Reflexes { reflexes } if reflexes.is_empty() => {
                     p.empty {
-                        "No reflex yet. Each one is a " code { "[[reflex]]" } " table in the config."
+                        "No reflex yet. Each one is a " code { "[[reflex]]" } " table in the config, or in the "
+                        code { "reflexes" } " block of a skill."
                     }
                 }
                 Answer::Reflexes { reflexes } => {

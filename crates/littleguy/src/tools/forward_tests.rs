@@ -226,6 +226,7 @@ fn wrappings(inner: &Arc<Declares>) -> Vec<(&'static str, Arc<dyn Tool>)> {
             let book = Arc::new(
                 crate::reflexes::Book::new(
                     &config.reflex,
+                    None,
                     &[],
                     std::collections::BTreeMap::new(),
                     crate::reflexes::measure::Measure::new(None),

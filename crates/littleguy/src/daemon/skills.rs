@@ -309,6 +309,32 @@ impl Daemon {
             .flatten()
     }
 
+    /// Reads the reflexes of the skills again, when the folder changed or
+    /// the skills began or stopped to load. A side thread reads them too,
+    /// since its tools are its own.
+    #[cfg(feature = "reflexes")]
+    fn sync_reflexes(&mut self) {
+        let loads = self.kit.config.refine.is_some();
+        let dir = self.skills_dir().filter(|_| loads);
+        let stamp = (loads, dir.as_deref().map(skills::stamp).unwrap_or_default());
+        if self.reflexes_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        let found = dir.map_or_else(|| Ok(skills::Shelf::default()), |dir| skills::load(&dir));
+        match found {
+            Ok(held) => {
+                let rules = held.reflexes();
+                if !rules.is_empty() {
+                    tracing::info!(reflexes = rules.len(), "the skills bring reflexes");
+                }
+                self.kit.skills_dir.reflexes().set(&rules);
+            }
+            // The sync of the skills logs the reason.
+            Err(_) => return,
+        }
+        self.reflexes_stamp = Some(stamp);
+    }
+
     /// Puts the skills of the folder in the overlay, when the folder changed
     /// since the last sync. A failure goes to the log once: the next change
     /// of the folder tries again. The failure also stays in the skills
@@ -322,6 +348,8 @@ impl Daemon {
             .skills_dir
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
+        #[cfg(feature = "reflexes")]
+        self.sync_reflexes();
         // The main chat keeps the overlay, and a side thread reads it.
         if self.kit.is_seated() {
             return;

@@ -146,8 +146,9 @@ impl ChangedLines {
             } else if let Some((old, (start, count))) = hunk_of(line) {
                 body = old.saturating_add(count);
                 if let Some(file) = &file {
-                    let last =
-                        start.saturating_add(count.saturating_sub(1).max(u32::from(count == 0)));
+                    // With no new line, git names the line before the gap.
+                    let more = if count == 0 { 1 } else { count - 1 };
+                    let last = start.saturating_add(more);
                     found.0.entry(file.clone()).or_default().push((start, last));
                 }
             }
@@ -205,7 +206,7 @@ pub fn sample(head: &str, names: Vec<String>, changed: &ChangedLines, max: usize
     let unique: BTreeSet<String> = names.into_iter().filter(|name| fits(name)).collect();
     let mut keyed: Vec<(bool, [u8; 32], String)> = unique
         .into_iter()
-        .map(|name| (false, sample_key(head, &name), name))
+        .map(|name| (!changed.near(&name), sample_key(head, &name), name))
         .collect();
     keyed.sort();
     keyed

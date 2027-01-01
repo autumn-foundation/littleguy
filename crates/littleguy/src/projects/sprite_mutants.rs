@@ -652,9 +652,8 @@ fn commit(text: &str) -> Result<&str, StepError> {
     }
 }
 
-/// The lines that `run` changed since its fork point. An error gives none,
-/// and the sample then has no order of its own: it is no reason to measure
-/// nothing.
+/// The lines that `run` changed since its fork point. An error gives none:
+/// the sample is then as random as before, and the run still goes on.
 async fn changed_lines(git: &Git, run: &MutantRun) -> ChangedLines {
     let args = [
         "-c",

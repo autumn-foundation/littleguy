@@ -57,6 +57,11 @@ unattended = ["workspace"]
 
 [skills]
 
+[[reflex]]
+name = "build-fails"
+when = { move = "fails", command = "make *" }
+then = { say = "Read the first error, not the last one." }
+
 [reversibility]
 mode = "shadow"
 

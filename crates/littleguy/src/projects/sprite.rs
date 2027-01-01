@@ -804,7 +804,7 @@ fn timeout_of(input: &Value) -> Result<u64, AgentError> {
 /// Refuses `input` when it has a field of the sandbox that a project Sprite
 /// does not take.
 pub(super) fn refuse_fields(projects: &Projects, input: &Value) -> Result<(), AgentError> {
-    for field in ["args", "stdin", "files", "env", "outputs"] {
+    for field in ["args", "stdin", "files", "env", "outputs", "workspace"] {
         let given = match &input[field] {
             Value::Null => false,
             Value::Array(items) => !items.is_empty(),

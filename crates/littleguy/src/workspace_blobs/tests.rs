@@ -441,3 +441,37 @@ async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
     assert!(find(&store, SCOPE, &head, &fails).await.is_err());
     assert!(!find(&store, SCOPE, &newer, &none).await.unwrap().lost);
 }
+
+#[tokio::test]
+async fn a_hold_stops_retention_after_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = saved(dir.path(), 1, "tea.md").await;
+    let hold = Arc::new(Hold::default());
+    let source = store(dir.path().to_owned(), PayloadCodecs::default());
+    let guarded = holdable(&source, PayloadCodecs::default(), Arc::clone(&hold));
+    hold.set(true);
+    assert!(guarded.blobs().delete(SCOPE, &head.key()).await.is_err());
+    source.load(&mount(&head)).await.unwrap();
+    hold.set(false);
+    assert!(guarded.blobs().delete(SCOPE, &head.key()).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_truncated_backup_does_not_count_as_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let aside = tempfile::tempdir().unwrap();
+    saved(dir.path(), 1, "tea.md").await;
+    let source = reader(dir.path().to_owned(), PayloadCodecs::default());
+    let copy = || {
+        copy_aside(
+            &source,
+            SCOPE,
+            aside.path().to_owned(),
+            PayloadCodecs::default(),
+        )
+    };
+    assert_eq!(copy().await.unwrap(), 1);
+    assert_eq!(copy().await.unwrap(), 0);
+    std::fs::write(snapshot(aside.path()), "cut").unwrap();
+    assert!(copy().await.is_err());
+}

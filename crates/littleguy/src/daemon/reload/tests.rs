@@ -1181,3 +1181,26 @@ fn run_log_opens_the_store_for_the_verdicts_of_projects() {
     config.memory.enabled = true;
     assert!(run_log_opens_store(&config));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_applies_the_system_prompt_without_memory_dates_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "[memory]\nenabled = false");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    write(&file, "system = \"No memory.\"\n[memory]\nenabled = false");
+    daemon.handle_request(UID, Request::Reload).await;
+    daemon.handle_request(UID, chat("m1")).await;
+    assert!(model.last_system().contains("No memory."));
+    assert!(!model.last_system().contains("Do not copy the write date"));
+}

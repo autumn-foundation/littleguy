@@ -559,23 +559,7 @@ pub fn harness(
     holds: crate::guard::Holds,
 ) -> AgentHarness {
     let Databases { memory, runtime } = databases;
-    let mut system = config.system.clone();
-    if memory.is_some() && cfg!(feature = "fact-conflicts") {
-        system.push_str(
-            "\n\nIn the memory and user blocks, lg appends a write date (YYYY-MM-DD). \
-             Include it when matching the old entry. Do not copy the write date into new text. \
-             Keep dates that are part of the fact.",
-        );
-    }
-    let mut profile = AgentProfile::new(ASSISTANT_KIND)
-        .system(system)
-        .window(config.window)
-        // A tick with no cap of its own takes this one too. With no bound
-        // in the config, an op runs until the model answers (ADR 0034).
-        .max_steps(config.max_steps.unwrap_or(u32::MAX))
-        // Each op ends its run, so a run holds the history of one op
-        // (ADR 0035).
-        .max_ops_per_run(runs::OPS_PER_RUN);
+    let mut profile = base_profile(config, memory.is_some());
     // With no cap in the config, the cap follows the window of the model.
     // With no known window, the engine cap applies.
     let cap = config.request_cap(models.window.map(|window| window.tokens));
@@ -700,6 +684,26 @@ pub fn harness(
         harness = harness.delivery(Arc::new(delivery));
     }
     opted_in(harness, profile, config, runtime, waived)
+}
+
+fn base_profile(config: &Config, has_memory: bool) -> AgentProfile {
+    let mut system = config.system.clone();
+    if has_memory && cfg!(feature = "fact-conflicts") {
+        system.push_str(
+            "\n\nIn the memory and user blocks, lg appends a write date (YYYY-MM-DD). \
+             Include it when matching the old entry. Do not copy the write date into new text. \
+             Keep dates that are part of the fact.",
+        );
+    }
+    AgentProfile::new(ASSISTANT_KIND)
+        .system(system)
+        .window(config.window)
+        // A tick with no cap of its own takes this one too. With no bound
+        // in the config, an op runs until the model answers (ADR 0034).
+        .max_steps(config.max_steps.unwrap_or(u32::MAX))
+        // Each op ends its run, so a run holds the history of one op
+        // (ADR 0035).
+        .max_ops_per_run(runs::OPS_PER_RUN)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of

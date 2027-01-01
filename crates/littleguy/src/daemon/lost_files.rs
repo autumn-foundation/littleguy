@@ -61,10 +61,11 @@ async fn keep_aside(
     scope: &str,
     folder: &Path,
     generation: u64,
+    codecs: PayloadCodecs,
 ) -> Result<()> {
     let aside = crate::tools::workspace_aside(folder, generation);
     crate::paths::private_folder(&aside)?;
-    let copied = crate::workspace_blobs::copy_aside(store, scope, aside.clone())
+    let copied = crate::workspace_blobs::copy_aside(store, scope, aside.clone(), codecs)
         .await
         .context("keeping the other snapshots of the workspace")?;
     if copied > 0 {
@@ -112,11 +113,11 @@ async fn spare_others(
 ) -> Result<()> {
     let folder = crate::tools::workspace_for(db);
     if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, head, ours).await? {
-        let store = crate::workspace_blobs::reader(folder.clone(), codecs);
+        let store = crate::workspace_blobs::reader(folder.clone(), codecs.clone());
         // A lost head triggers another copy before reset. Use the same
         // folder so that copy skips the snapshots already kept here.
         let generation = head.map_or(newest, |h| h.generation);
-        keep_aside(&store, scope, &folder, generation).await?;
+        keep_aside(&store, scope, &folder, generation, codecs).await?;
     }
     Ok(())
 }
@@ -261,7 +262,14 @@ impl Daemon {
             return Ok(false);
         }
         if found.others {
-            keep_aside(&store, &scope, &folder, head.generation).await?;
+            keep_aside(
+                &store,
+                &scope,
+                &folder,
+                head.generation,
+                self.kit.keys.workspace_codecs(),
+            )
+            .await?;
         }
         // One loss of one head clears once, also when a start dies here.
         let key = format!("workspace-lost:{}", head.key());

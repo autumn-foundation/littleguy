@@ -633,6 +633,13 @@ pub async fn pass(
             "the skills changed during the run: start it again",
         );
     }
+    #[cfg(feature = "skill-improve")]
+    if run.kind == IMPROVE && improve::shared_check(&report.cases) {
+        return end(
+            unmeasured,
+            "train and held-out cases share a check text: start the run again",
+        );
+    }
     let subject = subject_of(stores, settings, brain, &run, &report)?;
     let mut step = Step {
         stores,

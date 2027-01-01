@@ -18,6 +18,7 @@ use anyhow::{Result, anyhow};
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::config::{SkillEvalsConfig, SkillImproveConfig};
 use littleguy_core::prompt_gate::{MIN_CASES_PER_SIDE, Side, Verdict};
+use littleguy_core::session_case::keeps_side;
 use littleguy_core::skill_edit::{Change, SkillText, apply, headings};
 use littleguy_core::skill_gate::{EvalCase, MAX_HYPOTHESIS_CHARS};
 use littleguy_core::{MessageId, SessionCaseId};
@@ -146,7 +147,36 @@ pub fn cases(stores: &SqliteStores, name: &str) -> Result<Vec<RunCase>> {
         quote: found.case.quote,
         no_harm: false,
     });
-    Ok(authored.chain(real).collect())
+    let mut selected = authored.collect::<Vec<_>>();
+    separate(&mut selected, real);
+    Ok(selected)
+}
+
+/// The store separates session cases from one another. An authored train
+/// case yields to a do-no-harm guard, then session cases yield to both.
+fn separate(authored: &mut Vec<RunCase>, real: impl Iterator<Item = RunCase>) {
+    let checks = |case: &RunCase| (case.side, case.checks.clone());
+    let guards: Vec<_> = authored
+        .iter()
+        .filter(|case| case.no_harm)
+        .map(checks)
+        .collect();
+    authored.retain(|case| keeps_side(case.side, &case.checks, &guards));
+    let kept: Vec<_> = authored.iter().map(checks).collect();
+    authored.extend(real.filter(|case| keeps_side(case.side, &case.checks, &kept)));
+}
+
+/// Older runs may have pinned cases before we checked the author's texts.
+/// Do not change the case list underneath saved trials.
+pub(super) fn shared_check(cases: &[RunCase]) -> bool {
+    let authored: Vec<_> = cases
+        .iter()
+        .filter(|case| session_case_of(case).is_none())
+        .map(|case| (case.side, case.checks.clone()))
+        .collect();
+    cases
+        .iter()
+        .any(|case| !keeps_side(case.side, &case.checks, &authored))
 }
 
 /// The number of `case`, when it comes from a past message.
@@ -240,13 +270,16 @@ pub fn pin(
 ) -> Result<Result<Report, String>> {
     let name = run.skill.as_deref().unwrap_or_default();
     let dir = settings.skills_dir.as_deref();
-    if let Some(why) = blocked(stores, dir, name)? {
+    if let Some(why) = waiting(stores, name)? {
         return Ok(Err(why));
     }
     let Some(skill) = kept(dir, name)? else {
         return Ok(Err(String::from("the skill is gone")));
     };
     report.cases = cases(stores, name)?;
+    if let Some(why) = too_few(&report.cases) {
+        return Ok(Err(why));
+    }
     report.base = Some(arm_text(&text_of(&skill))?);
     Ok(Ok(report))
 }
@@ -520,7 +553,8 @@ pub fn proof(
         let same = won.is_some_and(|won| won.text.overlay == text)
             && report.config == settings.config
             && report.model == settings.model
-            && report.skills == skills;
+            && report.skills == skills
+            && !shared_check(&report.cases);
         let mut judged = report.held_out.iter();
         let judged = judged.find(|found| Some(found.arm.as_str()) == arm);
         let gained = |verdict: &str| Verdict::from_label(verdict).is_some_and(Verdict::adoptable);

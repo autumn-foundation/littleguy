@@ -433,6 +433,7 @@ async fn the_page_of_a_thread_shows_a_message_with_no_answer() {
     // A page that stays open takes them with the list.
     let list = rig.client.get("/threads?open=1").send().await;
     list.assert_selector_count("#unanswered[hx-swap-oob] .approval", 2);
+    list.assert_text_contains("#thread-1 .state", "no answer");
 
     let gone = post(
         &rig,

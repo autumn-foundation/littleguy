@@ -148,8 +148,8 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-/// One thread of the list. An idle thread says nothing after its name. A
-/// thread that runs a tool call says what the call does (ADR
+/// One thread of the list. An idle thread says nothing after its name, unless
+/// a message got no answer there. A thread that runs a tool call says what the call does (ADR
 /// `a-side-thread-says-what-it-does-now`).
 fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
     let state = match entry.phase {
@@ -163,6 +163,8 @@ fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
             span.name { (entry.name()) }
             @if let Some(state) = state {
                 " " span.state.(state) { (entry.phase.label()) }
+            } @else if entry.unanswered > 0 {
+                " " span.state { "no answer" }
             }
             @if let Some(step) = &entry.step {
                 @let now = now_ms();
@@ -388,6 +390,8 @@ pub(super) async fn show(
         Answer::Thread { turns, .. } => turns,
         _ => &[],
     };
+    // A turn that runs, or a message with no answer, is more than a new thread.
+    let new = turns.is_empty() && entry.unanswered == 0 && entry.phase != SubthreadPhase::Working;
     let count = unread::count(&web).await;
     let cards = pending(&web, Some(id)).await;
     let spent = cost_of(&web, &entry).await;
@@ -402,7 +406,7 @@ pub(super) async fn show(
                 head: Some(&head(&entry, spent.as_deref(), csrf.token())),
                 turns: &html! {
                     @match &answer {
-                        Answer::Thread { .. } if turns.is_empty() && entry.unanswered == 0 => p.empty {
+                        Answer::Thread { .. } if new => p.empty {
                             "A new thread. It knows what littleguy remembers, and starts with a \
                              copy of its files. The main chat goes on beside it."
                         },

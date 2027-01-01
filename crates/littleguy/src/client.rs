@@ -2259,7 +2259,7 @@ fn render_unanswered(entries: &[UnansweredMessage]) -> String {
     }
     entries
         .iter()
-        .map(|entry| format!("no answer: {}\n{}", entry.error, entry.text))
+        .map(|entry| format!("{}\n   no answer: {}", entry.text, entry.error))
         .collect::<Vec<_>>()
         .join("\n\n")
 }

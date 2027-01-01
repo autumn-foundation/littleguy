@@ -29,7 +29,8 @@ owner has ten messages to look for.
   that the turn gave no answer, and why, in the same transaction as the phase
   of the thread. A restart loses nothing.
 - **The owner sees it in the thread.** The page shows the message and its error
-  under the turns, and `lg threads show` prints them. `lg threads` counts them.
+  under the turns, and `lg threads show` prints them. `lg threads` counts them,
+  and the list beside the chat says "no answer".
 - **The owner sends it again, or dismisses it.** The page has a button for each.
   `lg threads resend 3` sends each such message of one thread, and `lg threads
   resend` those of each open thread. `lg threads dismiss 3` lets them go.

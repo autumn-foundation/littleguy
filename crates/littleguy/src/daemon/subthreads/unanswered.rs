@@ -17,12 +17,25 @@ use littleguy_stores::subthreads::Subthread;
 use super::{Threads, entry_of, now_ms, refused, unknown, why_not};
 use crate::protocol::{Request, Response, UnansweredMessage};
 
+/// The most characters of an error that the owner sees.
+const ERROR_CHARS: usize = 400;
+
+/// `error` in one line, cut at [`ERROR_CHARS`]. A provider can answer with a
+/// whole page.
+fn brief(error: &str) -> String {
+    let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let start: String = chars.by_ref().take(ERROR_CHARS).collect();
+    let more = if chars.next().is_some() { "…" } else { "" };
+    format!("{start}{more}")
+}
+
 /// `message` as the protocol shows it.
 fn shown(message: Unanswered) -> UnansweredMessage {
     UnansweredMessage {
         id: message.id,
         text: message.text,
-        error: message.error,
+        error: brief(&message.error),
         at_ms: message.at_ms,
     }
 }
@@ -126,5 +139,19 @@ impl Threads {
             }
         }
         Ok(Response::SubthreadsResent { messages, threads })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_is_one_line_with_a_bound() {
+        assert_eq!(brief("HTTP 400:\n  <html>\n"), "HTTP 400: <html>");
+        let long = brief(&"é".repeat(ERROR_CHARS + 1));
+        assert_eq!(long.chars().count(), ERROR_CHARS + 1);
+        assert!(long.ends_with('…'), "{long}");
+        assert_eq!(brief(&"é".repeat(ERROR_CHARS)).chars().count(), ERROR_CHARS);
     }
 }

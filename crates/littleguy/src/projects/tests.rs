@@ -93,12 +93,14 @@ pub struct Rig {
     #[cfg_attr(
         not(any(
             feature = "mutants",
+            feature = "house-rules",
             feature = "project-sprite",
             feature = "subthreads"
         )),
         expect(
             dead_code,
-            reason = "the tests of the mutant gate, a project Sprite and a side thread read it"
+            reason = "the tests of the mutant gate, the rules of a repository, a project Sprite \
+                      and a side thread read it"
         )
     )]
     pub projects: Arc<Projects>,

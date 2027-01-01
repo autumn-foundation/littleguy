@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
+use littleguy_core::refusal::as_refusal;
 use serde_json::{Value, json};
 
 use crate::{refuse, text_field};
@@ -275,7 +276,7 @@ pub fn search_notes_tool() -> Arc<dyn Tool> {
             },
             "required": ["query"],
         }),
-        |input, ctx| async move { search(&input, &ctx) },
+        |input, ctx| async move { search(&input, &ctx).map_err(as_refusal) },
     )
     .effect(ToolEffect::ReadOnly)
     .idempotent()

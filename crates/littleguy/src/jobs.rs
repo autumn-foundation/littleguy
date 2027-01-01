@@ -1003,8 +1003,14 @@ pub struct Places {
 
 /// The tools of `jobs`, which start in `places`.
 pub fn tools(jobs: &Arc<Jobs>, places: &Places) -> Vec<Arc<dyn Tool>> {
+    let start = start_job(jobs, places);
+    #[cfg(all(feature = "house-rules", feature = "project-sprite"))]
+    let start = match &places.projects {
+        Some(projects) => crate::projects::house_rules::ruled(start, projects),
+        None => start,
+    };
     vec![
-        start_job(jobs, places),
+        start,
         job_status(jobs, places.alerts),
         job_wait(jobs, places.alerts),
         job_cancel(jobs),

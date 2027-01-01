@@ -38,6 +38,8 @@ pub struct State {
     running: BTreeSet<String>,
     /// Each op or sync that came, as `op` or `sync discard=<b>`.
     seen: Vec<String>,
+    /// Whether each sync bundle that came needs a commit of the Sprite.
+    needs_base: Vec<bool>,
     /// Each run key that came.
     keys: Vec<String>,
     /// The answers of the polls of a job, in order. The last one stays.
@@ -110,6 +112,10 @@ impl Fake {
 
     fn seen(&self) -> Vec<String> {
         self.state.lock().unwrap().seen.clone()
+    }
+
+    fn needs_base(&self) -> Vec<bool> {
+        self.state.lock().unwrap().needs_base.clone()
     }
 }
 
@@ -362,6 +368,13 @@ fn sync(state: &Arc<Mutex<State>>, commit: &str, discard: bool, bundle: &[u8]) -
     let tree = {
         let mut state = state.lock().unwrap();
         state.seen.push(format!("sync discard={discard}"));
+        // The header names each commit that the bundle needs after a `-`,
+        // and an empty line ends it.
+        let needs = bundle
+            .split(|byte| *byte == b'\n')
+            .take_while(|line| !line.is_empty())
+            .any(|line| line.starts_with(b"-"));
+        state.needs_base.push(needs);
         state.tree.clone()
     };
     if !tree.join(".git").is_dir() {
@@ -385,8 +398,9 @@ fn sync(state: &Arc<Mutex<State>>, commit: &str, discard: bool, bundle: &[u8]) -
             "+refs/lg/sync:refs/lg/sync",
         ],
     );
+    // zerg answers 400 for a bundle that the Sprite cannot fetch.
     if !ok {
-        return (502, json!({"error": why}));
+        return (400, json!({"error": why}));
     }
     let (_, head, _) = git(&tree, &["rev-parse", "refs/lg/sync"]);
     if String::from_utf8_lossy(&head).trim() != commit {
@@ -754,6 +768,52 @@ async fn a_sync_moves_the_project_sprite_and_keeps_only_the_git_folder_here() {
     let mirror = rig.dir.join(".git/app");
     assert_eq!(sh_git(&mirror, &["rev-parse", "refs/lg/box"]), head);
     assert!(fake.seen().contains(&String::from("sync discard=false")));
+}
+
+/// Commits `text` as `src/lib.rs` on `main` of the remote.
+fn push_to_main(rig: &Rig, text: &str) {
+    let other = rig.dir.join("other");
+    if !other.exists() {
+        let remote = rig.remote.to_string_lossy().into_owned();
+        sh_git(&rig.dir, &["clone", "-q", &remote, "other"]);
+    }
+    std::fs::write(other.join("src/lib.rs"), text).unwrap();
+    sh_git(&other, &["commit", "-qam", text]);
+    sh_git(&other, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+#[tokio::test]
+async fn a_later_sync_sends_only_what_the_sprite_lacks() {
+    let (rig, fake) = sprite_rig(false).await;
+    let sync = json!({"project": "app"});
+    rig.ok("project_sync", sync.clone()).await;
+    push_to_main(&rig, "fn c() {}\n");
+    rig.ok("project_sync", sync.clone()).await;
+    let lib = || std::fs::read_to_string(fake.tree().join("src/lib.rs")).unwrap();
+    assert_eq!(lib(), "fn c() {}\n");
+    // Nothing is new here, and a discard still resets the work tree.
+    std::fs::write(fake.tree().join("src/lib.rs"), "changed\n").unwrap();
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    assert_eq!(lib(), "fn c() {}\n");
+    assert_eq!(fake.needs_base(), [false, true, true]);
+}
+
+#[tokio::test]
+async fn a_sprite_that_lost_the_base_gets_the_whole_history() {
+    let (rig, fake) = sprite_rig(false).await;
+    let sync = json!({"project": "app"});
+    rig.ok("project_sync", sync.clone()).await;
+    push_to_main(&rig, "fn c() {}\n");
+    // zerg made a new Sprite, so the work tree is empty.
+    std::fs::remove_dir_all(fake.tree()).unwrap();
+    std::fs::create_dir_all(fake.tree()).unwrap();
+    rig.ok("project_sync", sync).await;
+    assert_eq!(
+        std::fs::read_to_string(fake.tree().join("src/lib.rs")).unwrap(),
+        "fn c() {}\n"
+    );
+    assert_eq!(fake.needs_base(), [false, true, false]);
 }
 
 #[tokio::test]

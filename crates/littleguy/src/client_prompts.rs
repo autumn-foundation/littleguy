@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use littleguy_core::plural::counted;
 use littleguy_core::skill_gate::Check;
 
 use crate::protocol::{
@@ -86,14 +87,19 @@ pub fn render_improvements(skills: &[SkillImproveEntry], runs: &[PromptRunEntry]
         text.push_str("no kept skill\n");
     }
     for skill in skills {
+        let since = if skill.has_run {
+            " since the last run"
+        } else {
+            ""
+        };
         let _ = writeln!(
             text,
-            "{}: {} cases from your messages to learn from and {} to judge it, {} corrections \
-             since the last run. A run makes up to {} trials{}{}",
+            "{}: {} from your messages to learn from and {} to judge it, {}{since}. \
+             A run makes up to {} trials{}{}",
             skill.name,
-            skill.train,
+            counted(u64::from(skill.train), "case"),
             skill.held_out,
-            skill.new_corrections,
+            counted(u64::from(skill.new_corrections), "correction"),
             skill.trials,
             cost(skill.mean_trial_usd_micros, skill.trials),
             cap(skill.max_trials),
@@ -102,7 +108,12 @@ pub fn render_improvements(skills: &[SkillImproveEntry], runs: &[PromptRunEntry]
             let _ = writeln!(text, "  it cannot start yet: {blocked}");
         }
         for used in &skill.uses {
-            let _ = writeln!(text, "  case {} judged {} runs", used.case, used.runs);
+            let _ = writeln!(
+                text,
+                "  case {} judged {}",
+                used.case,
+                counted(u64::from(used.runs), "run")
+            );
         }
     }
     if !runs.is_empty() {
@@ -216,19 +227,17 @@ fn push_edits(text: &mut String, run: &PromptRunEntry, report: &serde_json::Valu
     {
         text.push_str("\n\nedits:");
         for edit in edits {
-            let mean = edit["train_mean"]
-                .as_u64()
-                .map_or_else(|| String::from("-"), |mean| mean.to_string());
+            let arm = edit["arm"].as_str().unwrap_or_default();
+            let Some(mean) = edit["train_mean"].as_u64() else {
+                let _ = write!(text, "\n- {arm}: not yet screened");
+                continue;
+            };
             let passed = if edit["passed"].as_bool() == Some(true) {
                 "went on"
             } else {
                 "screened out"
             };
-            let _ = write!(
-                text,
-                "\n- {}: train mean {mean}, {passed}",
-                edit["arm"].as_str().unwrap_or_default()
-            );
+            let _ = write!(text, "\n- {arm}: train mean {mean}, {passed}");
         }
     }
     if let Some(dropped) = report["dropped"].as_array() {

@@ -690,7 +690,7 @@ enum RefineCommand {
         /// The file with the whole new text of `system`.
         file: PathBuf,
     },
-    /// List the prompt runs, newest first, and the size of the next run.
+    /// List prompt and skill improvement runs, newest first, and size the next prompt run.
     Runs,
     /// Print one prompt run: its causes, edits, verdicts and trials.
     Run {

@@ -430,12 +430,26 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn prompt_runs(&self, limit: u32) -> Result<Vec<PromptRun>, AgentError> {
+        self.recent_runs(limit, false)
+    }
+
+    /// The newest runs for `lg refine runs`, including skill improvements.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn refine_runs(&self, limit: u32) -> Result<Vec<PromptRun>, AgentError> {
+        self.recent_runs(limit, true)
+    }
+
+    fn recent_runs(&self, limit: u32, include_skills: bool) -> Result<Vec<PromptRun>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM prompt_runs WHERE state <> 'superseded' \
-                 AND skill IS NULL ORDER BY id DESC LIMIT ?1 /* scan: the newest runs, at most the pruned log */"
+                 AND (?2 OR skill IS NULL) ORDER BY id DESC LIMIT ?1 \
+                 /* scan: the newest runs, at most the pruned log */"
             ))?;
-            let rows = statement.query_map(params![limit], run_of)?;
+            let rows = statement.query_map(params![limit, include_skills], run_of)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }

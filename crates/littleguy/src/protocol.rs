@@ -1438,6 +1438,9 @@ pub struct SkillImproveEntry {
     /// The corrections of the owner since the last run. They say when a run
     /// is worth its cost.
     pub new_corrections: u32,
+    /// Whether the correction count starts at a previous run of this skill.
+    #[serde(default)]
+    pub has_run: bool,
     /// The most trials of a run.
     pub trials: u64,
     /// The bound of `[skills.improve] max_trials`, if any.
@@ -4373,6 +4376,7 @@ mod tests {
                 train: 4,
                 held_out: 3,
                 new_corrections: 2,
+                has_run: true,
                 trials: 195,
                 max_trials: None,
                 mean_trial_usd_micros: Some(900),
@@ -4389,7 +4393,7 @@ mod tests {
             wire,
             serde_json::json!({"kind": "skill_improvements", "runs": [], "skills": [{
                 "name": "note", "train": 4, "held_out": 3, "new_corrections": 2,
-                "trials": 195, "mean_trial_usd_micros": 900,
+                "has_run": true, "trials": 195, "mean_trial_usd_micros": 900,
                 "uses": [{"case": 3, "runs": 1}],
             }]})
         );

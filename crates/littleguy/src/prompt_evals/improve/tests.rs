@@ -26,6 +26,7 @@ const CAUSE: &str = r#"[{"label": "too long", "cause": "The style asks for a lon
 #[derive(Default)]
 struct Fake {
     not_seen: bool,
+    unseen_description: Option<&'static str>,
     ran: Mutex<Vec<String>>,
 }
 
@@ -52,11 +53,14 @@ impl Trials for Fake {
                     String::from("no")
                 },
                 trajectory: spec.trajectory.then(|| String::from("{}")),
-                skill_load: Some(if self.not_seen {
-                    LoadObservation::NotSeen
-                } else {
-                    LoadObservation::Succeeded
-                }),
+                skill_load: Some(
+                    if self.not_seen || self.unseen_description == Some(skill.description.as_str())
+                    {
+                        LoadObservation::NotSeen
+                    } else {
+                        LoadObservation::Succeeded
+                    },
+                ),
                 ..TrialResult::default()
             }
         })
@@ -121,15 +125,21 @@ struct Home {
     stores: SqliteStores,
 }
 
+const DEFAULT_CHECKS: &str = r#"[{"contains": "fix-a1"}]"#;
+
 impl Home {
     fn new(real: usize) -> Self {
-        Self::with_checks(real, r#"[{"contains": "fix-a1"}]"#)
+        Self::with_checks(real, DEFAULT_CHECKS)
     }
 
     fn with_checks(real: usize, checks: &str) -> Self {
+        Self::with_stores(real, checks, SqliteStores::open_in_memory().unwrap())
+    }
+
+    fn with_stores(real: usize, checks: &str, stores: SqliteStores) -> Self {
         let home = Self {
             dir: tempfile::tempdir().unwrap(),
-            stores: SqliteStores::open_in_memory().unwrap(),
+            stores,
         };
         let evals = r#"[{"task": "a note a1", "checks": TRAIN_CHECKS},
             {"task": "do no harm", "checks": [{"contains": "fix-harm"}], "differs": "a poem"}]"#
@@ -464,9 +474,8 @@ async fn one_run_of_a_skill_is_open_at_a_time() {
     assert_eq!(home.stores.improve_runs(None, 9).unwrap().len(), 1);
 }
 
-#[test]
-fn the_kind_routing_comes_from_the_trials_and_not_from_the_model() {
-    let trial = |load: Option<LoadObservation>| PromptTrial {
+fn trial(load: Option<LoadObservation>) -> PromptTrial {
+    PromptTrial {
         case_id: String::from("k0"),
         arm: String::from("base"),
         side: String::from("train"),
@@ -480,7 +489,35 @@ fn the_kind_routing_comes_from_the_trials_and_not_from_the_model() {
         answer: None,
         trajectory: None,
         skill_load: load.map(|load| load.label().to_owned()),
-    };
+    }
+}
+
+#[test]
+fn only_successful_holdout_loads_on_either_compared_arm_count() {
+    use super::super::loaded_on_holdout;
+
+    let mut done = [
+        trial(Some(LoadObservation::NotSeen)),
+        trial(Some(LoadObservation::Succeeded)),
+    ];
+    done[0].side = Side::HeldOut.label().to_owned();
+    done[0].arm = String::from("edit");
+    assert!(!loaded_on_holdout(&done, "edit"), "training only");
+    done[0].skill_load = Some(LoadObservation::Requested.label().to_owned());
+    assert!(!loaded_on_holdout(&done, "edit"), "requested only");
+    done[1].side = Side::HeldOut.label().to_owned();
+    assert!(loaded_on_holdout(&done, "edit"), "base only");
+    done[0].arm = String::from("base");
+    done[1].arm = String::from("edit");
+    assert!(loaded_on_holdout(&done, "edit"), "candidate only");
+    done[1].status = 1;
+    assert!(!loaded_on_holdout(&done, "edit"), "failed trial");
+    done[1].status = 0;
+    assert!(!loaded_on_holdout(&done, "other"), "unrelated candidate");
+}
+
+#[test]
+fn the_kind_routing_comes_from_the_trials_and_not_from_the_model() {
     let (missed, loaded, unknown) = (
         trial(Some(LoadObservation::NotSeen)),
         trial(Some(LoadObservation::Succeeded)),
@@ -690,4 +727,61 @@ fn same_side_matches_count_toward_the_minimum() {
     assert_eq!(selected.len(), 8);
     assert!(!shared_check(&selected));
     assert_eq!(too_few(&selected), None);
+}
+
+#[tokio::test]
+async fn a_shorter_skill_that_loaded_can_still_win_on_a_tie() {
+    let home = Home::new(3);
+    let mind = Mind::new(&[CAUSE, r#"{"change":"remove","heading":"Style"}"#]);
+    let run = home.improve(&mind, &Fake::default()).await;
+    assert_eq!(run.state, "trim", "{run:?}");
+    assert_eq!(home.stores.skill_drafts().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_old_trim_without_load_evidence_needs_normal_evals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let home = Home::with_stores(3, DEFAULT_CHECKS, SqliteStores::open(&path).unwrap());
+    let mind = Mind::new(&[CAUSE, r#"{"change":"remove","heading":"Style"}"#]);
+    let trials = Fake::default();
+    let run = home.improve(&mind, &trials).await;
+    assert_eq!(run.state, "trim");
+    // Simulate a winner saved before trims required a successful load.
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE prompt_trials SET skill_load = NULL WHERE run = ?1",
+            [run.id],
+        )
+        .unwrap();
+    assert!(home.eval_pass("digest", &trials).await > 0);
+}
+
+#[tokio::test]
+async fn a_shorter_description_can_win_when_only_the_edit_loaded() {
+    let home = Home::new(3);
+    let mind = Mind::new(&[CAUSE, r#"{"change":"description","text":"Note"}"#]);
+    let trials = Fake {
+        unseen_description: Some("Writes notes."),
+        ..Fake::default()
+    };
+    let run = home.improve(&mind, &trials).await;
+    assert_eq!(run.state, "trim", "{run:?}");
+    assert_eq!(home.stores.skill_drafts().unwrap().len(), 1);
+    assert_eq!(home.eval_pass("digest", &trials).await, 0);
+}
+
+#[tokio::test]
+async fn a_shorter_description_alone_cannot_win_if_the_skill_never_loaded() {
+    let home = Home::new(3);
+    let mind = Mind::new(&[CAUSE, r#"{"change":"description","text":"Note"}"#]);
+    let trials = Fake {
+        not_seen: true,
+        ..Fake::default()
+    };
+    let run = home.improve(&mind, &trials).await;
+    assert_eq!(report_of(&run).held_out[0].verdict, "no_gain");
+    assert_eq!(run.state, "no_gain");
+    assert_eq!(home.stores.skill_drafts().unwrap(), Vec::new());
 }

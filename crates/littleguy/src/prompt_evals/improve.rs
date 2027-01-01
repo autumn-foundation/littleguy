@@ -559,6 +559,12 @@ pub fn proof(
         let judged = judged.find(|found| Some(found.arm.as_str()) == arm);
         let gained = |verdict: &str| Verdict::from_label(verdict).is_some_and(Verdict::adoptable);
         if let Some(judged) = judged.filter(|found| same && gained(&found.verdict)) {
+            // Older runs could award a trim even when neither arm loaded the skill.
+            if judged.verdict == Verdict::Trim.label()
+                && !super::loaded_on_holdout(&stores.prompt_trials(run.id)?, &judged.arm)
+            {
+                continue;
+            }
             return Ok(Some(Proof {
                 run: run.id,
                 with_mean: judged.candidate_mean,

@@ -2253,9 +2253,10 @@ mod jobs {
     #[cfg(feature = "followups")]
     impl crate::jobs::Waker for CheckBooking {
         fn book(&self, key: &str, job: &crate::jobs::JobId, about: &str) -> Option<i64> {
-            let reader = Jobs::new(None, 1, None, false);
-            reader.keep_in(Arc::clone(&self.0.stores));
-            assert_eq!(reader.status(job.as_str()).unwrap()["stdout"], "ok\n");
+            assert_eq!(
+                self.0.stores.job_result(job).unwrap().unwrap()["stdout"],
+                "ok\n"
+            );
             self.0.book(key, job, about)
         }
 
@@ -2306,9 +2307,9 @@ mod jobs {
 
         let running = stores.kept_jobs().unwrap().remove(0);
         let next = registry();
-        resume_at(&next, &projects, |_| Starter::default(), PACE);
+        resume_at(&next, Some(&projects), |_| Starter::default(), PACE);
         // A reload follows no job twice.
-        resume_at(&next, &projects, |_| Starter::default(), PACE);
+        resume_at(&next, Some(&projects), |_| Starter::default(), PACE);
         assert_eq!(next.list(None)["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(next.status(id.as_str()).unwrap()["state"], "running");
         // It still holds the project for the thread that started it.
@@ -2335,7 +2336,7 @@ mod jobs {
 
         // A restart after booking must not poll again or lose the output.
         let third = registry();
-        resume_at(&third, &projects, |_| Starter::default(), PACE);
+        resume_at(&third, Some(&projects), |_| Starter::default(), PACE);
         let view = third.status(id.as_str()).unwrap();
         assert_eq!(view["state"], "ended");
         assert_eq!(view["stdout"], "ok\n");
@@ -2354,7 +2355,7 @@ mod jobs {
             .unwrap();
         stores.keep_job(&running).unwrap();
         let fourth = registry();
-        resume_at(&fourth, &projects, |_| Starter::default(), PACE);
+        resume_at(&fourth, None, |_| Starter::default(), PACE);
         assert_eq!(stores.kept_jobs().unwrap(), Vec::new());
         let replay = stores.pending_wakes().unwrap();
         assert_eq!(replay.len(), 1);
@@ -2422,7 +2423,7 @@ mod jobs {
                 waker: Some(Arc::clone(&bell) as Arc<dyn crate::jobs::Waker>),
             }
         };
-        resume_at(&jobs, &projects, starter, PACE);
+        resume_at(&jobs, Some(&projects), starter, PACE);
         holds.take("app", 0).unwrap();
         for _ in 0..500 {
             if stores.kept_jobs().unwrap().is_empty() {

@@ -80,6 +80,16 @@ pub trait Waker: Send + Sync + fmt::Debug {
     /// hold text from outside.
     fn book(&self, key: &str, job: &JobId, about: &str) -> Option<i64>;
 
+    /// Whether a failed booking can succeed on reload.
+    #[cfg(feature = "project-sprite")]
+    fn retry_booking(&self) -> bool {
+        true
+    }
+
+    /// Refresh any cached plan after a stored wake changes.
+    #[cfg(feature = "project-sprite")]
+    fn refresh(&self) {}
+
     /// Cancels the wake `wake`.
     fn cancel(&self, wake: i64);
 }
@@ -507,7 +517,7 @@ impl Jobs {
                         &about,
                     )
                     .is_none()
-                    && bell.thread().is_none()
+                    && bell.retry_booking()
                 {
                     // Retry on reload. An archived side thread, by contrast,
                     // will never accept a wake.
@@ -769,6 +779,9 @@ impl Jobs {
                 if let Err(error) = stores.acknowledge_job(&key, now_ms()) {
                     tracing::warn!(%error, job = %id, "the wake of a job did not cancel");
                 }
+                if let Some(bell) = self.waker() {
+                    bell.refresh();
+                }
                 return Ok(result);
             }
             return Err(refuse(format!(
@@ -781,10 +794,16 @@ impl Jobs {
         // can see an end that the view does not show.
         let end = job.end.borrow().clone();
         let view = view(id, job, end.as_ref(), now_ms());
+        #[cfg(feature = "project-sprite")]
+        let retire = end.is_some() && job.project.is_some() && !job.seen;
         let wake = acknowledge(job, end.as_ref());
         drop(registry);
         if let Some(wake) = wake {
             wake.cancel();
+        }
+        #[cfg(feature = "project-sprite")]
+        if retire {
+            self.forget(&key);
         }
         Ok(view)
     }
@@ -1031,6 +1050,11 @@ pub struct StoredWaker {
 
 #[cfg(feature = "followups")]
 impl Waker for StoredWaker {
+    #[cfg(feature = "project-sprite")]
+    fn refresh(&self) {
+        self.links.changed.store(true, Ordering::SeqCst);
+    }
+
     fn book(&self, key: &str, _: &JobId, about: &str) -> Option<i64> {
         let now = now_ms();
         let at = now.saturating_add(littleguy_stores::wakes::MIN_AHEAD_MS + 1000);

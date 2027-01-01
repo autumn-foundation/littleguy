@@ -215,14 +215,18 @@ pub(super) async fn run_code_at(
 
 /// Follows each job that an older daemon left on a project Sprite.
 /// `starter_of` names the conversation at a seat.
-pub fn resume(jobs: &Arc<Jobs>, projects: &Arc<Projects>, starter_of: impl Fn(u64) -> Starter) {
+pub fn resume(
+    jobs: &Arc<Jobs>,
+    projects: Option<&Arc<Projects>>,
+    starter_of: impl Fn(u64) -> Starter,
+) {
     resume_at(jobs, projects, starter_of, PACE);
 }
 
 /// [`resume`] with the times of `pace`.
 pub(super) fn resume_at(
     jobs: &Arc<Jobs>,
-    projects: &Arc<Projects>,
+    projects: Option<&Arc<Projects>>,
     starter_of: impl Fn(u64) -> Starter,
     pace: Pace,
 ) {
@@ -242,6 +246,7 @@ pub(super) fn resume_at(
                 continue;
             }
         }
+        let Some(projects) = projects else { continue };
         let Ok(project) = projects.project(&kept.project).cloned() else {
             if now_ms().saturating_sub(kept.started_ms) > ORPHAN_MS {
                 jobs.forget(&kept.id);

@@ -79,6 +79,13 @@ impl crate::jobs::Waker for JobBell {
         booked
     }
 
+    #[cfg(feature = "project-sprite")]
+    fn retry_booking(&self) -> bool {
+        self.stores.subthread(self.thread).map_or(true, |thread| {
+            thread.is_some_and(|row| row.phase != littleguy_core::subthread::Phase::Archived)
+        })
+    }
+
     fn cancel(&self, wake: i64) {
         if let Err(error) = self.stores.drop_ask(wake) {
             tracing::warn!(%error, wake, "the wake of a job did not cancel");

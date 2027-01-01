@@ -98,6 +98,11 @@ impl SqliteStores {
                     super::encode(view)?
                 ],
             )?;
+            // Never leave an evicted result looking like a running job.
+            tx.execute(
+                "DELETE FROM kept_jobs WHERE id IN (SELECT job FROM job_results ORDER BY id DESC LIMIT -1 OFFSET ?1) /* scan: bounded result cache */",
+                params![i64::try_from(KEPT_ENDED).unwrap_or(i64::MAX)],
+            )?;
             tx.execute(
                 "DELETE FROM job_results WHERE id <= \
                  (SELECT id FROM job_results ORDER BY id DESC LIMIT 1 OFFSET ?1) \
@@ -105,6 +110,21 @@ impl SqliteStores {
                 params![i64::try_from(KEPT_ENDED).unwrap_or(i64::MAX)],
             )?;
             Ok(())
+        })
+    }
+
+    /// Whether job lookups still need the cache without a configured Sprite.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read.
+    pub fn has_job_results(&self) -> Result<bool, AgentError> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_results LIMIT 1)",
+                [],
+                |row| row.get(0),
+            )?)
         })
     }
 
@@ -133,6 +153,7 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn acknowledge_job(&self, id: &JobId, now_ms: i64) -> Result<(), AgentError> {
         self.write(|tx| {
+            tx.execute("DELETE FROM kept_jobs WHERE id = ?1 AND EXISTS (SELECT 1 FROM job_results WHERE job = ?1)", params![id.as_str()])?;
             tx.execute(
                 "UPDATE wakes SET status = 'cancelled' \
                  WHERE key = (SELECT wake_key FROM job_results WHERE job = ?1) \
@@ -217,12 +238,46 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "subthreads")]
+    fn a_read_retires_only_the_matching_thread_wake() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let thread = stores
+            .open_subthread("k", None, crate::subthreads::Opener::Owner, (None, None), 1)
+            .unwrap()
+            .id;
+        let id = JobId::new("job-1");
+        stores.save_job_result(&id, "call", &Value::Null).unwrap();
+        let first = stores
+            .wake_subthread(thread, &format!("{END_KEY}call"), "done", 2)
+            .unwrap()
+            .unwrap();
+        let other = stores
+            .wake_subthread(thread, "other", "unrelated", 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stores.next_ask(thread).unwrap().unwrap().id, first);
+        stores.acknowledge_job(&id, 4).unwrap();
+        assert_eq!(stores.next_ask(thread).unwrap().unwrap().id, other);
+    }
+
+    #[test]
     fn a_restart_keeps_only_the_latest_results() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lg.db");
         let stores = SqliteStores::open(&path).unwrap();
         let id = |n: usize| JobId::new(format!("job-{n}"));
         let view = serde_json::json!({"exit_code": 101, "stdout": "test failed"});
+        stores
+            .keep_job(&KeptJob {
+                id: id(0),
+                call: CallKey::new("call"),
+                run: RunKey::new("run"),
+                project: "app".to_owned(),
+                runtime: "bash".to_owned(),
+                seat: 0,
+                started_ms: 1,
+            })
+            .unwrap();
         for n in 0..=KEPT_ENDED {
             stores.save_job_result(&id(n), "call", &view).unwrap();
         }

@@ -1159,9 +1159,12 @@ impl Kit {
         not(feature = "project-sprite"),
         expect(clippy::unused_self, reason = "this build has no project Sprites")
     )]
-    const fn jobs_on_sprites(&self) -> bool {
+    fn jobs_on_sprites(&mut self) -> bool {
         #[cfg(feature = "project-sprite")]
-        let sprites = self.sprite_projects.is_some();
+        let sprites = self.sprite_projects.is_some()
+            || self
+                .stores()
+                .is_ok_and(|stores| stores.has_job_results().unwrap_or(false));
         #[cfg(not(feature = "project-sprite"))]
         let sprites = false;
         sprites
@@ -1217,7 +1220,7 @@ impl Kit {
     #[cfg(all(feature = "jobs", feature = "project-sprite"))]
     fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
         // The main chat keeps and follows the jobs of each side thread.
-        if self.sprite_projects.is_none() || self.is_seated() {
+        if self.is_seated() {
             return;
         }
         if !jobs.is_kept() {
@@ -1230,10 +1233,10 @@ impl Kit {
             }
         }
         // A command that opens the daemon with no async runtime runs no job.
-        if let Some(projects) = &self.sprite_projects
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            crate::projects::sprite_jobs::resume(jobs, projects, |seat| self.starter_of(seat));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::projects::sprite_jobs::resume(jobs, self.sprite_projects.as_ref(), |seat| {
+                self.starter_of(seat)
+            });
         }
     }
 

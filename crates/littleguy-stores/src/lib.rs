@@ -149,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 59;
+pub const SCHEMA_VERSION: i64 = 60;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -694,6 +694,14 @@ CREATE TABLE IF NOT EXISTS mutant_run_starts (
 CREATE TABLE IF NOT EXISTS mutant_progress (
     run_id     INTEGER PRIMARY KEY,
     progress   TEXT NOT NULL
+);
+-- Version 60 (ADR `mutants-run-in-shards`): the build that fits in the
+-- memory of the machine that builds the project.
+CREATE TABLE IF NOT EXISTS mutant_builds (
+    project    TEXT PRIMARY KEY,
+    frugal     INTEGER NOT NULL,
+    small      INTEGER NOT NULL,
+    learned_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

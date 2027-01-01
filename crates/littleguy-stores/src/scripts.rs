@@ -159,6 +159,17 @@ fn script_of(row: &Row<'_>) -> rusqlite::Result<Script> {
 const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage, purpose";
 const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms, usage";
 
+/// The text of `script` in the mirror: its name, its runtime and what it
+/// does. The code stays out: code embeds poorly, and `read_script` shows it.
+#[cfg(feature = "aletheia")]
+#[must_use]
+pub fn script_text(script: &Script) -> String {
+    format!(
+        "{} ({})\n\n{}",
+        script.name, script.runtime, script.description
+    )
+}
+
 impl SqliteStores {
     /// Stores a draft for the call `key`. Returns its id. A draft with the
     /// name of a waiting draft revises it, so one name waits once. The
@@ -359,6 +370,13 @@ impl SqliteStores {
                         script.usage
                     ],
                 )?;
+                #[cfg(feature = "aletheia")]
+                crate::aletheia::Mirrored::Script.enqueue(
+                    tx,
+                    &script.name,
+                    Some(&script_text(script)),
+                    script.accepted_ms,
+                )?;
             }
             Ok(closed)
         })
@@ -389,6 +407,13 @@ impl SqliteStores {
                     script.accepted_ms,
                     script.usage
                 ],
+            )?;
+            #[cfg(feature = "aletheia")]
+            crate::aletheia::Mirrored::Script.enqueue(
+                tx,
+                &script.name,
+                Some(&script_text(script)),
+                script.accepted_ms,
             )?;
             Ok(())
         })
@@ -490,7 +515,17 @@ impl SqliteStores {
     pub fn retire_script(&self, name: &str) -> Result<bool, AgentError> {
         self.write(|tx| {
             tx.execute("DELETE FROM script_exits WHERE name = ?1", params![name])?;
-            Ok(tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1)
+            let retired = tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1;
+            #[cfg(feature = "aletheia")]
+            if retired {
+                crate::aletheia::Mirrored::Script.enqueue(
+                    tx,
+                    name,
+                    None,
+                    crate::aletheia::now_ms(),
+                )?;
+            }
+            Ok(retired)
         })
     }
 

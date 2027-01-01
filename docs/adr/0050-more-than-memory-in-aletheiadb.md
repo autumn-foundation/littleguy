@@ -199,3 +199,12 @@ The order of the build:
   seeds from both. Two parts wait. `Finding -ASKED_IN-> Episode` needs the
   episode id of the op, and the transcript does not carry it.
   `[memory] keep_pages_days` waits until the store grows enough to need it.
+
+## Amendment: versions between searches (#861)
+
+A search must see a version even if another write replaced or ended it
+before the first search. Keep changes to the searchable text in SQLite at
+write time. Replay them in order before reconciling the current records,
+using the time of the change for both ends of a replacement. A search
+still picks up edits made outside littleguy, but cannot recover versions
+that came and went outside it or before this change.

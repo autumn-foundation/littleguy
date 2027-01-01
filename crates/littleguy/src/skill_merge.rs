@@ -537,6 +537,10 @@ pub fn absorb(dir: &Path, stores: &SqliteStores, merge: &MergeOf, into: &str) ->
         // A merge across agents may take the name of a source here. The
         // merged skill then replaces it, and keeps its own evals.
         crate::skills::retire_merged(dir, source, into)?;
+        #[cfg(feature = "aletheia")]
+        if source != into {
+            stores.record_skill_change(source, None)?;
+        }
         #[cfg(feature = "session-cases")]
         stores.merge_session_cases(source, into)?;
         stores.forget_skill_evals(source, now)?;

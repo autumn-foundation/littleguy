@@ -248,11 +248,19 @@ pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<
         if filled == text {
             continue;
         }
-        if let Err(reason) = crate::skills::parse(&filled, &skill.path) {
-            tracing::warn!(skill = %skill.name, script = %name, "the script section was not written: {reason}");
-            continue;
-        }
-        std::fs::write(&skill.path, filled)?;
+        let installed = match crate::skills::parse(&filled, &skill.path) {
+            Ok(installed) => installed,
+            Err(reason) => {
+                tracing::warn!(skill = %skill.name, script = %name, "the script section was not written: {reason}");
+                continue;
+            }
+        };
+        std::fs::write(&installed.path, filled)?;
+        #[cfg(feature = "aletheia")]
+        stores.record_skill_change(
+            &installed.name,
+            Some(&crate::mirror::skill_text(&installed)),
+        )?;
         changed.push(skill.name);
     }
     Ok(changed)

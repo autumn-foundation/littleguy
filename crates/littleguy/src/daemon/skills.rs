@@ -676,6 +676,14 @@ pub(super) fn write_draft(
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
     skills::write(dir, &found.name, &found.description, &body, author)?;
+    #[cfg(feature = "aletheia")]
+    if let Some(installed) = skills::load(dir)?
+        .skills
+        .iter()
+        .find(|s| s.name == found.name)
+    {
+        stores.record_skill_change(&found.name, Some(&crate::mirror::skill_text(installed)))?;
+    }
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
     Ok(None)
 }
@@ -938,6 +946,8 @@ fn add_owner_skill(
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         let installed = skills::parse(&text, &path).unwrap_or(candidate);
+        #[cfg(feature = "aletheia")]
+        stores.record_skill_change(name, Some(&crate::mirror::skill_text(&installed)))?;
         let subject = crate::skill_vet::Subject::of_skill(
             &installed.name,
             &installed.description,
@@ -1197,6 +1207,8 @@ fn retire_owner_skill(
     // A retired skill is never measured again, and a later draft is not
     // its variant.
     if let Some(stores) = stores {
+        #[cfg(feature = "aletheia")]
+        stores.record_skill_change(name, None)?;
         stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
         stores.forget_skill_record(name)?;
         #[cfg(feature = "session-cases")]
@@ -2014,6 +2026,57 @@ mod tests {
     use littleguy_core::config::SkillMode;
 
     use super::*;
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn versions_between_searches_survive_reopening_the_skill_store() -> Result<()> {
+        use littleguy_core::embed::HashingEmbedder;
+        use littleguy_stores::SqliteStores;
+        use littleguy_stores::aletheia::{AletheiaStores, Window};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("memory.db");
+        let record = SqliteStores::open(&db)?;
+        let add = |body, replace| {
+            add_owner_skill(
+                Some(&record),
+                dir.path(),
+                "boat",
+                "Dock the boat.",
+                body,
+                replace,
+            )
+        };
+        assert_eq!(add("Moor at the walrus pier.", false)?, None);
+        let between = jiff::Timestamp::now().as_millisecond();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(add("Moor at the heron pier.", true)?, None);
+        drop(record);
+
+        let record = Arc::new(SqliteStores::open(&db)?);
+        let stores = Arc::new(
+            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0).await?,
+        );
+        let folder = crate::plans::SkillsDir::default();
+        folder.set(Some(dir.path().to_owned()));
+        let mirror =
+            crate::mirror::KnowledgeMirror::new(&stores, &record, "mark").with_skills(&folder);
+        assert_eq!(mirror.sync_skills().await?, 2);
+        let mut query = crate::recall::parse(
+            &serde_json::json!({"query":"walrus", "kind":"skills"}),
+            &crate::recall::scope_of("mark"),
+        )?;
+        let hits = stores.recall(&query).await?;
+        assert!(
+            hits.iter()
+                .any(|hit| !hit.current && hit.text.contains("walrus"))
+        );
+        query.window = Window::Then(between);
+        assert!(stores.recall(&query).await?[0].text.contains("walrus"));
+        assert_eq!(mirror.sync().await?, 0);
+        Ok(())
+    }
 
     /// The vet of the kept text of `skill` alone.
     fn kept_skill_vet(

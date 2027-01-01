@@ -240,6 +240,14 @@ CREATE TABLE IF NOT EXISTS kept_answers (
     tries    INTEGER NOT NULL DEFAULT 0,
     next_ms  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mirror_changes (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind  TEXT NOT NULL,
+    name  TEXT NOT NULL,
+    text  TEXT,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mirror_changes_kind ON mirror_changes(kind, id);
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     title      TEXT NOT NULL,

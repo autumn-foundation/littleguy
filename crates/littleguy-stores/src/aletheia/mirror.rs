@@ -105,7 +105,76 @@ fn live(scope: &str, name: &str) -> String {
     join(&[scope, name])
 }
 
+impl Mirrored {
+    #[cfg(any(feature = "plans", feature = "scripts", feature = "skills"))]
+    pub(crate) fn enqueue(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        name: &str,
+        text: Option<&str>,
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO mirror_changes (kind, name, text, at_ms) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![self.label(), name, text, at],
+        )?;
+        Ok(())
+    }
+}
+
+impl crate::SqliteStores {
+    /// Records a skill as it loads after a write, or its retirement.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot save the change.
+    #[cfg(feature = "skills")]
+    pub fn record_skill_change(&self, name: &str, text: Option<&str>) -> Result<(), AgentError> {
+        self.write(|tx| Ok(Mirrored::Skill.enqueue(tx, name, text, now_ms())?))
+    }
+
+    fn next_change(&self, kind: Mirrored) -> Result<Option<(i64, NoteChange, i64)>, AgentError> {
+        use rusqlite::OptionalExtension as _;
+        self.read(|conn| Ok(conn.query_row(
+            "SELECT id, name, text, at_ms FROM mirror_changes WHERE kind = ?1 ORDER BY id LIMIT 1",
+            [kind.label()], |row| Ok((row.get(0)?, NoteChange {name: row.get(1)?, text: row.get(2)?}, row.get(3)?)),
+        ).optional()?))
+    }
+}
+
 impl AletheiaStores {
+    /// Replays committed versions before repairing drift from the current
+    /// record. Serialize the whole refresh, not just each graph write: two
+    /// readers must not replay an old change after its replacement.
+    ///
+    /// # Errors
+    /// Returns an error if either store fails. A retry of the last write
+    /// is harmless: the live text already matches, even for a retirement.
+    pub async fn refresh_docs(
+        &self,
+        record: &crate::SqliteStores,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        current: impl Fn() -> Result<BTreeMap<String, String>, AgentError>,
+    ) -> Result<usize, AgentError> {
+        let _turn = self.refresh.lock().await;
+        let mut wrote = 0;
+        loop {
+            while let Some((id, change, at)) = record.next_change(kind)? {
+                wrote += self.put_at(kind, scope, vec![change], Some(at)).await?;
+                record.write(|tx| {
+                    tx.execute("DELETE FROM mirror_changes WHERE id = ?1", [id])?;
+                    Ok(())
+                })?;
+            }
+            let docs = current()?;
+            // A write during the read must get its own date, not the
+            // time of the repair. Read again after replaying it.
+            if record.next_change(kind)?.is_none() {
+                return Ok(wrote + self.reconcile_docs(kind, scope, &docs).await?);
+            }
+        }
+    }
+
     /// Writes `changes` to the mirror of `scope`. A change to the text that
     /// the mirror already holds writes nothing. Returns how many changes
     /// wrote a version.
@@ -134,6 +203,16 @@ impl AletheiaStores {
         scope: &MemoryScope,
         changes: Vec<NoteChange>,
     ) -> Result<usize, AgentError> {
+        self.put_at(kind, scope, changes, None).await
+    }
+
+    async fn put_at(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        changes: Vec<NoteChange>,
+        at_ms: Option<i64>,
+    ) -> Result<usize, AgentError> {
         let label = kind.label();
         let inputs: Vec<String> = changes
             .iter()
@@ -160,7 +239,7 @@ impl AletheiaStores {
         let _writer = self.writer.lock().await;
         self.db
             .write(move |tx| {
-                let at = now_ms();
+                let at = at_ms.unwrap_or_else(now_ms);
                 let mut wrote = 0;
                 for (change, embedding) in &planned {
                     let key = live(&scope, &change.name);

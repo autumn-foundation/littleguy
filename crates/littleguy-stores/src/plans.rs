@@ -381,7 +381,96 @@ pub(crate) fn repair_goals(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite
     tx.commit()
 }
 
+#[cfg(feature = "aletheia")]
+/// The notes of a plan as a list under `heading`, or nothing.
+fn listed(heading: &str, notes: &[Note]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut text = format!("\n\n{heading}:");
+    for note in notes {
+        text.push_str("\n- ");
+        text.push_str(&note.text);
+    }
+    text
+}
+
+#[cfg(feature = "aletheia")]
+/// The text of `idea` in the mirror: its title, its body and its newest
+/// research notes.
+#[must_use]
+pub fn idea_text(idea: &Idea) -> String {
+    format!(
+        "{}\n\n{}{}",
+        idea.title,
+        idea.body,
+        listed("Research", &idea.notes)
+    )
+}
+
+#[cfg(feature = "aletheia")]
+/// The text of `goal` in the mirror: its title, why it matters, where it
+/// stands and its newest progress notes.
+#[must_use]
+pub fn goal_text(goal: &Goal) -> String {
+    format!(
+        "{}\n\n{}\n\nStatus: {}{}",
+        goal.title,
+        goal.why,
+        goal.status.as_str(),
+        listed("Progress", &goal.notes)
+    )
+}
+
+#[cfg(feature = "aletheia")]
+fn documents(
+    plans: &Plans,
+    kind: crate::aletheia::Mirrored,
+) -> std::collections::BTreeMap<String, String> {
+    if kind == crate::aletheia::Mirrored::Idea {
+        plans
+            .ideas
+            .iter()
+            .map(|idea| (idea.id.to_string(), idea_text(idea)))
+            .collect()
+    } else {
+        plans
+            .goals
+            .iter()
+            .map(|goal| (goal.id.to_string(), goal_text(goal)))
+            .collect()
+    }
+}
+
 impl SqliteStores {
+    // One action can change both kinds (accepting a goal closes its
+    // idea). Diff the bounded working set, not intermediate SQL steps.
+    fn write_plan<T>(
+        &self,
+        at: Option<i64>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+    ) -> Result<T, AgentError> {
+        #[cfg(not(feature = "aletheia"))]
+        {
+            let _ = at;
+            self.write(f)
+        }
+        #[cfg(feature = "aletheia")]
+        self.write(|tx| {
+            use crate::aletheia::{Mirrored, now_ms, plan_notes};
+            let before = listing(tx, Answered::Skip)?;
+            let result = f(tx)?;
+            let after = listing(tx, Answered::Skip)?;
+            let at = at.unwrap_or_else(now_ms);
+            for kind in [Mirrored::Idea, Mirrored::Goal] {
+                for change in plan_notes(&documents(&after, kind), &documents(&before, kind)) {
+                    kind.enqueue(tx, &change.name, change.text.as_deref(), at)?;
+                }
+            }
+            Ok(result)
+        })
+    }
+
     /// Files an idea for the call `key`. Returns its id.
     ///
     /// # Errors
@@ -397,7 +486,7 @@ impl SqliteStores {
     ) -> Result<i64, AgentError> {
         let title = checked("title", title)?;
         let body = checked("body", body)?;
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             if let Some(id) = keyed(tx, "ideas", key)? {
                 return Ok(Ok(id));
             }
@@ -429,7 +518,7 @@ impl SqliteStores {
         now_ms: i64,
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             // A retried call landed already, so it answers before the check.
             if keyed(tx, "idea_notes", key)?.is_some() {
                 return Ok(Ok(()));
@@ -459,7 +548,7 @@ impl SqliteStores {
         now_ms: i64,
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             // The note of this call exists: an earlier try concluded it.
             if keyed(tx, "idea_notes", key)?.is_some() {
                 return Ok(Ok(()));
@@ -501,7 +590,7 @@ impl SqliteStores {
     /// Returns a `Tool` error when [`MAX_OPEN_IDEAS`] are open. Returns an
     /// error when the store fails.
     pub fn reopen_idea(&self, id: i64) -> Result<bool, AgentError> {
-        self.write(|tx| {
+        self.write_plan(None, |tx| {
             if status(tx, "ideas", id)?.as_deref() != Some("answered") {
                 return Ok(Ok(false));
             }
@@ -526,7 +615,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn drop_idea(&self, id: i64) -> Result<bool, AgentError> {
-        self.write(|tx| {
+        self.write_plan(None, |tx| {
             let dropped = tx.execute(
                 "UPDATE ideas SET status = 'dropped' WHERE id = ?1 \
                  AND status IN ('open', 'answered')",
@@ -574,7 +663,7 @@ impl SqliteStores {
                 "a check interval is at most {MAX_CHECK_EVERY}"
             )));
         }
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             if let Some(id) = keyed(tx, "goals", key)? {
                 return Ok(Ok(id));
             }
@@ -618,7 +707,7 @@ impl SqliteStores {
     /// Returns a `Tool` error when [`MAX_ACTIVE_GOALS`] are active. Returns
     /// an error when the store fails.
     pub fn accept_goal(&self, id: i64, now_ms: i64) -> Result<bool, AgentError> {
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             if status(tx, "goals", id)?.as_deref() != Some(GoalStatus::Proposed.as_str()) {
                 return Ok(Ok(false));
             }
@@ -648,7 +737,9 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn decline_goal(&self, id: i64) -> Result<bool, AgentError> {
-        self.write(|tx| move_goal(tx, id, GoalStatus::Proposed, GoalStatus::Declined))
+        self.write_plan(None, |tx| {
+            move_goal(tx, id, GoalStatus::Proposed, GoalStatus::Declined)
+        })
     }
 
     /// Drops the active goal `id`. Returns whether it was active. Only the
@@ -658,7 +749,9 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn drop_goal(&self, id: i64) -> Result<bool, AgentError> {
-        self.write(|tx| move_goal(tx, id, GoalStatus::Active, GoalStatus::Dropped))
+        self.write_plan(None, |tx| {
+            move_goal(tx, id, GoalStatus::Active, GoalStatus::Dropped)
+        })
     }
 
     /// Adds a progress note to the active goal `id`, for the call `key`. A
@@ -678,7 +771,7 @@ impl SqliteStores {
         now_ms: i64,
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             // A retried call landed already, so it answers before the check.
             if keyed(tx, "goal_notes", key)?.is_some() {
                 return Ok(Ok(()));
@@ -712,7 +805,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn undo_idea(&self, key: &str, id: i64) -> Result<Step, AgentError> {
-        self.write(|tx| {
+        self.write_plan(None, |tx| {
             let filed = match status_of_call(tx, "ideas", id, key)?.as_deref() {
                 Some("open") => Filed::Waiting,
                 Some("dropped") | None => Filed::Withdrawn,
@@ -743,7 +836,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn undo_goal(&self, key: &str, id: i64) -> Result<Step, AgentError> {
-        self.write(|tx| {
+        self.write_plan(None, |tx| {
             let found = status_of_call(tx, "goals", id, key)?;
             let filed = match found.as_deref().map(GoalStatus::parse) {
                 Some(Some(GoalStatus::Proposed)) => Filed::Waiting,
@@ -768,7 +861,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn undo_idea_note(&self, key: &str, id: i64) -> Result<Step, AgentError> {
-        self.write(|tx| {
+        self.write_plan(None, |tx| {
             let note = note_of_call(tx, "idea_notes", id, key)?;
             let answered = status(tx, "ideas", id)?.as_deref() == Some("answered");
             let ended = note.is_some_and(|(note, newest)| ended_by(answered, note, newest));
@@ -799,7 +892,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn undo_goal_note(&self, key: &str, id: i64, now_ms: i64) -> Result<Step, AgentError> {
-        self.write(|tx| {
+        self.write_plan(Some(now_ms), |tx| {
             let note = note_of_call(tx, "goal_notes", id, key)?;
             let stands = status(tx, "goals", id)?.and_then(|text| GoalStatus::parse(&text));
             let done = stands == Some(GoalStatus::Done);

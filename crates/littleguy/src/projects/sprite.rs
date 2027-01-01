@@ -7,8 +7,9 @@
 //! proxy. The ref [`SYNCED`] in that folder names the commit that the
 //! project Sprite last checked out. It is the base of each `changes` call.
 //!
-//! - `project_sync` fetches into the git folder, bundles the target commit
-//!   and sends the bundle. zerg checks it out on the project Sprite.
+//! - `project_sync` fetches into the git folder, bundles the commits that
+//!   the project Sprite lacks and sends the bundle. zerg checks the target
+//!   out on the project Sprite.
 //! - `project_read` and `project_edit` read and write the files through
 //!   zerg. The edit kernel and the path rules stay in `lg`.
 //! - `project_status` and `propose_branch` ask zerg for the files that
@@ -24,6 +25,7 @@
 //! uses it, and the checks of `propose_branch` read each byte.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
@@ -308,13 +310,42 @@ pub async fn changed(
     Ok((names.lines().map(str::to_owned).collect(), diff))
 }
 
+/// Writes the bundle of [`SYNC_REF`] at `commit` to `file`. With `base`,
+/// the commit that the project Sprite has, it holds the commits after it
+/// only. A pack of the whole history reads every object of the repository,
+/// which takes a long time on a slow disk.
+async fn bundled(
+    git: &Git,
+    file: &Path,
+    commit: &str,
+    base: Option<&str>,
+) -> Result<(), AgentError> {
+    let path = file.to_string_lossy().into_owned();
+    let mut args = vec!["bundle", "create", "-q", &path, SYNC_REF];
+    let parents = format!("{commit}^@");
+    if let Some(base) = base {
+        // Git writes no empty bundle. When the base holds the target, the
+        // bundle holds the target commit alone.
+        let held = git
+            .ok(&["merge-base", "--is-ancestor", commit, base], false)
+            .await
+            .is_ok();
+        args.extend(["--not", if held { &parents } else { base }]);
+    }
+    git.ok(&args, false).await.map_err(refuse)?;
+    Ok(())
+}
+
 /// Fetches `project` into the git folder, then moves its project Sprite to
 /// `target` with a bundle. Without `discard`, a work tree with changes
 /// stays as it is. Returns where it moved, or `None` when it stayed.
 ///
-/// `refs` is the turn at the refs of the project. The bundle needs it. The
-/// send does not, when the Sprite belongs to one thread: a first send can take
-/// minutes, and another thread can sync in that time.
+/// The bundle holds the commits after the last sync only. When the Sprite
+/// refuses it, the whole history follows.
+///
+/// `refs` is the turn at the refs of the project. Each bundle needs it. The
+/// send of a whole history does not, when the Sprite belongs to one thread:
+/// it can take minutes, and another thread can sync in that time.
 ///
 /// # Errors
 ///
@@ -339,16 +370,29 @@ pub async fn sync(
         .await
         .map_err(refuse)?;
     let bundle = git.meta_dir.join("lg-sync.bundle");
-    let path = bundle.to_string_lossy().into_owned();
-    git.ok(&["bundle", "create", "-q", &path, SYNC_REF], false)
-        .await
-        .map_err(refuse)?;
+    let base = synced(git).await;
+    bundled(git, &bundle, &commit, base.as_deref()).await?;
+    // A send of the new commits is short, and a second bundle may follow it.
+    // So the turn at the refs ends here for a whole history only.
     #[cfg(feature = "subthreads")]
-    let refs = refs.filter(|_| !projects.owns(project));
-    let sent = projects
-        .zerg()?
-        .sync(&project.name, &commit, discard, &bundle)
-        .await;
+    let mut refs = refs.filter(|_| base.is_some() || !projects.owns(project));
+    let zerg = projects.zerg()?;
+    let mut sent = zerg.sync(&project.name, &commit, discard, &bundle).await;
+    // A Sprite that lost the base, as after a restore or a new Sprite,
+    // refuses the new commits alone. zerg answers 400 and checks nothing
+    // out, so the whole history can follow.
+    if base.is_some() && matches!(&sent, Err(ZergError::Refused { status: 400, .. })) {
+        tracing::info!(
+            project = %project.name,
+            "the project Sprite refused the new commits alone, so the whole history follows"
+        );
+        bundled(git, &bundle, &commit, None).await?;
+        #[cfg(feature = "subthreads")]
+        {
+            refs = refs.filter(|_| !projects.owns(project));
+        }
+        sent = zerg.sync(&project.name, &commit, discard, &bundle).await;
+    }
     std::fs::remove_file(&bundle).ok();
     match sent {
         Ok(head) => {

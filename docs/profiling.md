@@ -391,3 +391,23 @@ and no search reads it. The store now leaves it out (ADR
 
 What is left is spread out: the strings of the nodes, and the read of the
 skills folder, which each search does.
+
+### The look at the skills folder
+
+The run of 2027-01-01 gave the idle daemon skills, which no idle run had
+before. Each tick looks at the folder, to learn whether a skill changed. The
+look sorted the files by `Path`, and a compare of two paths walks each of
+their parts. That sort was two thirds of the look. It now compares the bytes.
+A read of a skill also split its body into lines and joined them again. It now
+copies the body whole. The numbers are for 30 skills.
+
+| Path | Before | After |
+|---|---|---|
+| One look at the folder | 142,841 | 56,242 (-61%) |
+| One idle second of the whole daemon | 320,793 | 232,168 (-27.6%) |
+| One search of the memory, 45 messages | 2,363,989 | 1,948,033 (-17.6%) |
+
+The idle second is the mean of 20 quiet seconds, between `callgrind_control
+-z` and `-d`. The tick of the harness also holds the busy ticks around the
+messages, so compare its `skills look` line. What is left of a look is one
+`statx` for each skill, over a quarter of the syscalls of an idle second.

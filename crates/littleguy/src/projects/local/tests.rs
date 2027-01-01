@@ -52,6 +52,8 @@ async fn imports_from_the_checkout(tool: &ProjectCode) {
                  echo 'export default 9' > near.mjs; mkdir -p node_modules/dep; \
                  echo 'module.exports = 10' > node_modules/dep/index.js";
     run(tool, files).await;
+    // One run of this test shows each runtime that fails.
+    let mut wrong = Vec::new();
     for (runtime, code, says) in [
         (
             "python3",
@@ -69,8 +71,11 @@ async fn imports_from_the_checkout(tool: &ProjectCode) {
             continue;
         }
         let ran = run_as(tool, runtime, code).await;
-        assert_eq!(ran["stdout"], says, "{code}: {ran}");
+        if ran["stdout"] != says {
+            wrong.push(format!("{code}: {ran}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     run(tool, "rm -r near.* node_modules").await;
 }
 
@@ -220,8 +225,14 @@ async fn sees_only_the_checkout(rig: &Rig, tool: &ProjectCode) {
 async fn seatbelt_runs_code_in_the_checkout_and_nowhere_else() {
     let rig = rig();
     let work = tempfile::tempdir().unwrap();
+    // The README names these for the tools of Homebrew.
+    let tools: Vec<&str> = ["/opt/homebrew", "/usr/local"]
+        .into_iter()
+        .filter(|dir| Path::new(dir).is_dir())
+        .collect();
     let text = format!(
-        "backend = \"seatbelt\"\nwork_dir = \"{}\"\napprove = \"local\"\n",
+        "backend = \"seatbelt\"\nwork_dir = \"{}\"\napprove = \"local\"\n\
+         read_only = {tools:?}\n",
         work.path().display()
     );
     let tool = code(&rig, sandbox(&text));

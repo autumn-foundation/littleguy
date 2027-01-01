@@ -2182,7 +2182,9 @@ only in the checkout:
 backend = "seatbelt"
 work_dir = "/Users/you/lg-work"     # for a call with no project
 approve = "local"
-# read_only = ["/opt/homebrew"]     # the tools that a build needs
+# The tools that a build needs. Python and Node of Homebrew do not start
+# without their folder. On an Intel Mac, it is /usr/local.
+# read_only = ["/opt/homebrew"]
 
 [sandbox.limits.max]
 timeout_secs = 1800        # the default is 300

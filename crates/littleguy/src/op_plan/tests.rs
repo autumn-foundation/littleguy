@@ -201,8 +201,10 @@ async fn the_tool_checks_the_plan() {
     let ctx = autumn_harvest_agent::ToolContext::new(autumn_harvest_agent::RunId::new("run"), "c1");
     let ok = tool.execute(steps("a", "todo"), &ctx).await.unwrap();
     assert_eq!(ok, json!({"ok": true, "steps": 1}));
-    let refused = tool.execute(json!({"steps": []}), &ctx).await;
-    assert!(refused.is_err());
+    for bad in [json!({}), json!({"steps": []}), steps("a", "pending")] {
+        let error = tool.execute(bad, &ctx).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
+    }
     assert_eq!(tool.effect(), ToolEffect::ReadOnly);
 }
 

@@ -160,6 +160,21 @@ fn list_notes(stores: &SqliteStores, input: &Value) -> Result<Value, AgentError>
     Ok(json!({"query": query, "more": more, "matches": matches.collect::<Vec<_>>()}))
 }
 
+fn read_note(stores: &SqliteStores, input: &Value) -> Result<Value, AgentError> {
+    let Some(name) = optional_text(input, "name")?.filter(|name| !name.trim().is_empty()) else {
+        return list_notes(stores, input);
+    };
+    let note = stores.note(name)?.ok_or_else(|| {
+        refuse(format!(
+            "there is no note named `{name}`. read_note with no name lists them"
+        ))
+    })?;
+    Ok(stamped(
+        json!({"note": note.name, "text": note.text}),
+        note.updated_ms,
+    ))
+}
+
 /// The two note tools over `stores`: `note` changes, `read_note` reads.
 /// Each change also goes to `mirror`.
 #[must_use]
@@ -186,22 +201,7 @@ pub fn tools(
             }),
             move |input| {
                 let stores = Arc::clone(&read);
-                async move {
-                    let Some(name) = optional_text(&input, "name")?
-                        .filter(|name| !name.trim().is_empty())
-                    else {
-                        return list_notes(&stores, &input);
-                    };
-                    let note = stores.note(name)?.ok_or_else(|| {
-                        refuse(format!(
-                            "there is no note named `{name}`. read_note with no name lists them"
-                        ))
-                    })?;
-                    Ok(stamped(
-                        json!({"note": note.name, "text": note.text}),
-                        note.updated_ms,
-                    ))
-                }
+                async move { read_note(&stores, &input).map_err(littleguy_core::refusal::as_refusal) }
             },
         )
         .effect(ToolEffect::ReadOnly)
@@ -362,6 +362,7 @@ mod tests {
             .execute(json!({"name": "drinks"}), &ctx)
             .await
             .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
         assert!(error.message().contains("lists them"), "{error}");
     }
 
@@ -381,6 +382,7 @@ mod tests {
             String::from("c"),
         );
         let error = read.execute(json!({"name": 7}), &ctx).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
         assert!(error.message().contains("`name`"), "{error}");
         let listed = read.execute(json!({"name": null}), &ctx).await.unwrap();
         assert!(!listed.to_string().contains("must be"), "{listed}");

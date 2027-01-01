@@ -14,6 +14,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::addr::is_public;
 use littleguy_core::fault::Fault;
+use littleguy_core::refusal::as_refusal;
 use reqwest::Url;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use serde_json::{Value, json};
@@ -317,8 +318,9 @@ impl Tool for FetchTool {
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
-            let offset = offset_field(&input)?;
-            self.fetch_from(text_field(&input, "url")?, offset).await
+            let offset = offset_field(&input).map_err(as_refusal)?;
+            let url = text_field(&input, "url").map_err(as_refusal)?;
+            self.fetch_from(url, offset).await.map_err(as_refusal)
         })
     }
 

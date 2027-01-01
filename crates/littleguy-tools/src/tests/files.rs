@@ -67,6 +67,7 @@ async fn the_file_tools_refuse_bad_paths_and_missing_files() {
         .execute(json!({"path": "nope.md"}), &call)
         .await
         .unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::Refused);
     assert!(missing.to_string().contains("no file at `nope.md`"));
     // A path of the machine, as a clone that the model made (Mark,
     // 2026-12-24): the answer says why it is not there and what to do.
@@ -109,6 +110,9 @@ async fn the_file_tools_need_a_workspace() {
             .execute(json!({"path": "a.md", "text": "x"}), &ctx(None))
             .await
             .unwrap_err();
+        if tool.effect() == ToolEffect::ReadOnly {
+            assert_eq!(error.kind(), ErrorKind::Refused);
+        }
         assert!(
             error.to_string().contains("no workspace"),
             "{}",
@@ -257,7 +261,7 @@ async fn search_notes_refuses_an_empty_query_and_no_workspace() {
         .execute(json!({"query": "a ?"}), &call)
         .await
         .unwrap_err();
-    assert_eq!(empty.kind(), ErrorKind::Tool);
+    assert_eq!(empty.kind(), ErrorKind::Refused);
     let alone = search
         .execute(json!({"query": "tea"}), &ctx(None))
         .await
@@ -337,7 +341,7 @@ async fn an_offset_past_the_end_reads_nothing_and_gives_the_length() {
         .execute(json!({"path": "long.txt", "offset": -1}), &call)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Tool);
+    assert_eq!(error.kind(), ErrorKind::Refused);
 }
 
 #[cfg(feature = "grep-files")]
@@ -428,5 +432,5 @@ async fn grep_files_finds_each_matching_line_with_its_path_and_number() {
         .execute(json!({"pattern": "fn ("}), &call)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Tool);
+    assert_eq!(error.kind(), ErrorKind::Refused);
 }

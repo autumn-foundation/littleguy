@@ -2453,10 +2453,7 @@ mod tests {
         assert!(text.contains("thread status"), "{text}");
     }
 
-    #[tokio::test]
-    async fn show_checks_the_thread_when_its_first_turn_waits_for_approval() {
-        let mut entry = working_thread();
-        entry.phase = crate::protocol::SubthreadPhase::Waiting;
+    async fn show_first_turn(entry: SubthreadEntry, completed: Option<Response>) -> (String, bool) {
         let thread = entry.id;
         let request = crate::threads_command::beside(Some(thread), Request::History);
         let history = Response::History { turns: vec![] };
@@ -2464,25 +2461,68 @@ mod tests {
         let socket = dir.path().join("lg.sock");
         let listener = local::bind(&socket).unwrap();
         let daemon = async {
-            let (read, mut write) =
-                tokio::time::timeout(Duration::from_secs(5), local::accept(&listener))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .into_split();
-            let mut line = String::new();
-            BufReader::new(read).read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Request>(&line).unwrap(),
-                Request::SubthreadShow { thread }
-            );
-            let mut answer = serde_json::to_vec(&Response::Subthread { entry }).unwrap();
-            answer.push(b'\n');
-            write.write_all(&answer).await.unwrap();
+            let status = Request::SubthreadShow { thread };
+            let mut replies = vec![(&status, Response::Subthread { entry })];
+            if let Some(turns) = completed {
+                replies.push((&request, turns));
+            }
+            for (expected, response) in replies {
+                let (read, mut write) = local::accept(&listener).await.unwrap().into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                assert_eq!(&serde_json::from_str::<Request>(&line).unwrap(), expected);
+                let mut answer = serde_json::to_vec(&response).unwrap();
+                answer.push(b'\n');
+                write.write_all(&answer).await.unwrap();
+            }
         };
-        let ((text, ok), ()) = tokio::join!(render_for(&socket, &request, &history), daemon);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(render_for(&socket, &request, &history), daemon)
+        })
+        .await
+        .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn show_checks_the_thread_when_its_first_turn_waits_for_approval() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Waiting;
+        let (text, ok) = show_first_turn(entry, None).await;
         assert!(ok);
         assert_eq!(text, "#3 waiting for you: Docs\nSee `lg approvals`.");
+    }
+
+    #[tokio::test]
+    async fn show_refreshes_history_when_the_first_turn_just_finished() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        let history = Response::History {
+            turns: vec![crate::protocol::Turn {
+                from: crate::protocol::Speaker::Person,
+                text: String::from("just finished"),
+            }],
+        };
+        let expected = render(&history);
+        assert_eq!(show_first_turn(entry, Some(history)).await, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn show_bounds_the_wait_for_a_silent_daemon() {
+        let request = crate::threads_command::beside(Some(working_thread().id), Request::History);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let listener = local::bind(&socket).unwrap();
+        let history = Response::History { turns: vec![] };
+        let ((text, ok), _stream) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(render_for(&socket, &request, &history), async {
+                local::accept(&listener).await.unwrap()
+            })
+        })
+        .await
+        .unwrap();
+        assert!(!ok, "{text}");
+        assert!(text.contains("timed out checking thread status"), "{text}");
     }
 
     #[test]

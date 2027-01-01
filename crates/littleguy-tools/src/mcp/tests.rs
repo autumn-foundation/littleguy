@@ -667,16 +667,22 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
 
     let tool: ListedTool =
         serde_json::from_value(json!({"name": "echo", "inputSchema": {"type": "object"}})).unwrap();
-    known.put(&server, vec![tool]);
-    let before = known.clone();
-    let start = tokio::time::Instant::now();
-    let found = connect_known(&[server], &vars(&[]), &none, &mut known).await;
-    assert_eq!(found.remembered.len(), 1);
-    assert_eq!(known, before);
-    assert_eq!(found.tools.len(), 1);
-    assert_eq!(found.tools[0].name(), "web__echo");
-    assert!(start.elapsed() >= REFRESH_TIMEOUT);
-    assert!(start.elapsed() < Duration::from_secs(3));
+    for saved in [Vec::new(), vec![tool]] {
+        let count = saved.len();
+        known.put(&server, saved);
+        let before = known.clone();
+        let start = tokio::time::Instant::now();
+        let found =
+            connect_known(std::slice::from_ref(&server), &vars(&[]), &none, &mut known).await;
+        assert_eq!(found.remembered.len(), 1);
+        assert_eq!(known, before);
+        assert_eq!(found.tools.len(), count);
+        for tool in &found.tools {
+            assert_eq!(tool.name(), "web__echo");
+        }
+        assert!(start.elapsed() >= REFRESH_TIMEOUT);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 }
 
 /// The servers open at once, so two that sleep cost the time of one.

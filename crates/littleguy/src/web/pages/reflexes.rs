@@ -66,6 +66,78 @@ pub(super) async fn set_reflex(
     reflexes_body(&ask(&web, Request::Reflexes).await, Some(&done)).into_response()
 }
 
+/// The form of a try.
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct Try {
+    name: String,
+}
+
+/// Runs one reflex over the past calls, and shows what it would have done.
+#[post("/reflexes/try")]
+pub(super) async fn try_reflex(
+    State(state): State<AppState>,
+    session: Session,
+    Form(form): Form<Try>,
+) -> Response {
+    tried(&state, &session, Request::TryReflex { name: form.name }).await
+}
+
+/// Runs the reflexes of a skill draft over the past calls.
+#[post("/reflexes/try-draft/{draft}")]
+pub(super) async fn try_draft(
+    State(state): State<AppState>,
+    session: Session,
+    Path(draft): Path<i64>,
+) -> Response {
+    tried(&state, &session, Request::TryDraftReflexes { draft }).await
+}
+
+/// The answer to the try `request`, in the place of its button.
+async fn tried(state: &AppState, session: &Session, request: Request) -> Response {
+    let web = match signed(state, session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    tries(&ask(&web, request).await).into_response()
+}
+
+/// What each tried reflex would have done on the past calls.
+fn tries(answer: &Answer) -> Markup {
+    let Answer::ReflexTries { tries } = answer else {
+        return note(answer);
+    };
+    html! {
+        div.reflex-tries {
+            @for tried in tries {
+                p { @if tries.len() > 1 { strong { (tried.name) } ": " } (tried.words()) }
+                @if !tried.calls.is_empty() {
+                    ul { @for call in &tried.calls { li { code { (call.line()) } } } }
+                }
+            }
+        }
+    }
+}
+
+/// The reflexes that the skill draft `draft` brings, and the button that runs
+/// them over the past calls. Nothing when it brings none.
+#[cfg(feature = "skills")]
+pub(super) fn of_draft(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    let rules = littleguy_core::reflex_skill::of_skill(&draft.name, &draft.body);
+    html! {
+        @if let Some(rules) = rules.ok().filter(|rules| !rules.is_empty()) {
+            h3 { "Reflexes" }
+            ul {
+                @for rule in &rules {
+                    li { "When the assistant " (rule.when.words()) ", the result also " (rule.then.words()) "." }
+                }
+            }
+            form hx-post={"/reflexes/try-draft/" (draft.id)} hx-swap="outerHTML" {
+                button { "Try on past calls" }
+            }
+        }
+    }
+}
+
 /// The body of the page, with the answer `done` to a press.
 fn reflexes_body(answer: &Answer, done: Option<&Markup>) -> Markup {
     html! {
@@ -122,6 +194,10 @@ fn one(reflex: &ReflexView) -> Markup {
                     }
                 }
             }
+            form hx-post="/reflexes/try" hx-swap="outerHTML" {
+                input type="hidden" name="name" value=(reflex.name);
+                button { "Try on past calls" }
+            }
         }
     }
 }
@@ -160,13 +236,50 @@ mod tests {
         assert!(works.contains("On. It works."), "{works}");
         assert!(works.contains("With the text: 45 of 60 tasks (75%)"));
         assert!(works.contains("Held back: no task yet"));
-        assert_eq!(works.matches("<button").count(), 3);
+        assert_eq!(works.matches("<button").count(), 4);
         assert!(html(Switch::On, Verdict::Quiet).contains("Silent."));
         assert!(html(Switch::On, Verdict::Measuring).contains("needs 20 tasks"));
         let off = html(Switch::Off, Verdict::Works);
         assert!(off.contains("<strong>Off.</strong>"));
         assert!(!off.contains("Turn off"));
         assert!(!html(Switch::Kept, Verdict::Quiet).contains("Always on</button>"));
+    }
+
+    #[test]
+    fn a_try_shows_its_numbers_and_its_calls() {
+        let one = |name: &str| crate::protocol::ReflexTry {
+            name: name.to_owned(),
+            spoke: 1,
+            tasks: 4,
+            whole: true,
+            calls: vec![crate::protocol::PastMatch {
+                at_ms: 0,
+                tool: String::from("run_code"),
+                text: String::from("grep '<b>' src"),
+            }],
+        };
+        let html = |tried| tries(&Answer::ReflexTries { tries: tried }).into_string();
+        let alone = html(vec![one("linker")]);
+        assert!(alone.contains("1 of the 4 past tasks"), "{alone}");
+        assert!(alone.contains("1970-01-01, run_code: grep '&lt;b&gt;' src"));
+        assert!(!alone.contains("linker"), "the page names it above");
+        assert!(html(vec![one("a"), one("b")]).contains("<strong>b</strong>"));
+    }
+
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_draft_offers_the_try_only_with_a_reflex() {
+        let html = |body: &str| {
+            let draft = serde_json::json!({
+                "id": 7, "name": "link", "description": "d", "body": body,
+                "created_ms": 0, "revises": false,
+            });
+            of_draft(&serde_json::from_value(draft).unwrap()).into_string()
+        };
+        let with = html("```reflexes\n[[reflex]]\nname = 'r'\nwhen = { move = 'fails' }\n```");
+        assert!(with.contains("hx-post=\"/reflexes/try-draft/7\""), "{with}");
+        assert!(with.contains("names the skill `link`"));
+        assert_eq!(html("Steps."), "");
     }
 
     #[test]

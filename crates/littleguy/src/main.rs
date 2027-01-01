@@ -358,6 +358,7 @@ enum Command {
     /// Show the reflexes: the short texts that `lg` adds to the result of a
     /// tool call, and whether each one changes what the assistant does (ADR
     /// `a-reflex-answers-a-move`). With `set`, turn the switch of one.
+    /// With `try`, run one over the past calls.
     Reflexes {
         /// Without a command, it shows the reflexes and changes nothing.
         #[command(subcommand)]
@@ -639,6 +640,30 @@ enum ReflexesCommand {
         #[arg(value_parser = reflex_switch)]
         switch: littleguy_core::reflex_verdict::Switch,
     },
+    /// Show in how many past tasks a reflex would have spoken. It changes
+    /// nothing and calls no model.
+    Try {
+        /// The reflex, from `lg reflexes`.
+        #[arg(required_unless_present = "draft", conflicts_with = "draft")]
+        name: Option<String>,
+        /// Try the reflexes of this skill draft, from `lg skills`.
+        #[arg(long)]
+        draft: Option<i64>,
+    },
+}
+
+/// The request of `lg reflexes` with `command`.
+fn reflexes_request(command: Option<ReflexesCommand>) -> Request {
+    match command {
+        None => Request::Reflexes,
+        Some(ReflexesCommand::Set { name, switch }) => Request::SetReflex { name, switch },
+        Some(ReflexesCommand::Try { name, draft }) => draft.map_or_else(
+            || Request::TryReflex {
+                name: name.unwrap_or_default(),
+            },
+            |draft| Request::TryDraftReflexes { draft },
+        ),
+    }
 }
 
 /// The switch position that `word` names.
@@ -3613,10 +3638,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
-        Command::Reflexes { command: None } => ask(&socket, &Request::Reflexes).await,
-        Command::Reflexes {
-            command: Some(ReflexesCommand::Set { name, switch }),
-        } => ask(&socket, &Request::SetReflex { name, switch }).await,
+        Command::Reflexes { command } => ask(&socket, &reflexes_request(command)).await,
         Command::Reversibility { command: None } => ask(&socket, &Request::Reversibility).await,
         Command::Reversibility {
             command: Some(ReversibilityCommand::Clear { tool }),
@@ -4019,6 +4041,15 @@ mod tests {
         ));
         assert!(command(&["lg", "reflexes", "set", "index", "on"]).is_err());
         assert!(command(&["lg", "reflexes", "set", "index"]).is_err());
+        assert!(matches!(
+            command(&["lg", "reflexes", "try", "index"]).unwrap(),
+            Command::Reflexes {
+                command: Some(ReflexesCommand::Try { name: Some(name), draft: None })
+            } if name == "index"
+        ));
+        assert!(command(&["lg", "reflexes", "try", "--draft", "3"]).is_ok());
+        assert!(command(&["lg", "reflexes", "try"]).is_err());
+        assert!(command(&["lg", "reflexes", "try", "index", "--draft", "3"]).is_err());
     }
 
     #[test]

@@ -2764,6 +2764,8 @@ impl Daemon {
             | Request::BriefWait { .. }
             | Request::Shelf { .. }
             | Request::Reflexes
+            | Request::TryReflex { .. }
+            | Request::TryDraftReflexes { .. }
             | Request::Sources { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
@@ -9713,6 +9715,50 @@ mod tests {
             said.contains("The skill plan-well is for this: Plans that hold."),
             "{said}"
         );
+    }
+
+    /// A new reflex runs over the calls of the real runtime: in the answer
+    /// of `propose_skill`, for the draft, and for a rule by its name.
+    #[cfg(all(feature = "skills", feature = "reflexes"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_reflex_runs_over_the_past_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.sync_skills().await;
+        for key in ["r-1", "r-2"] {
+            let list = request(key, "use list_plans {}");
+            daemon.handle_request(UID, list).await;
+        }
+        let body = "Steps.\\n\\n```reflexes\\n[[reflex]]\\nname = 'plans'\\n\
+            when = { move = 'calls', tool = 'list_plans' }\\n```";
+        daemon
+            .handle_request(UID, propose_ci("r-3", "plan-well", body))
+            .await;
+        let state = daemon.state().await.unwrap().unwrap();
+        let said = serde_json::to_string(&state.transcript).unwrap();
+        // The call that drafts runs now, so its task does not count yet.
+        let words = "It would have spoken in 2 of the 2 past tasks";
+        assert!(said.contains(words), "{said}");
+
+        let draft = waiting_drafts(&mut daemon).await[0].id;
+        let ask = Request::TryDraftReflexes { draft };
+        let Response::ReflexTries { tries } = daemon.handle_request(UID, ask).await else {
+            panic!("no try of the draft");
+        };
+        assert_eq!(tries[0].name, "plan-well/plans");
+        assert_eq!((tries[0].spoke, tries[0].tasks), (2, 3));
+        assert_eq!(tries[0].calls[0].text, "list_plans");
+
+        let gone = Request::TryReflex {
+            name: String::from("gone"),
+        };
+        let answer = daemon.handle_request(UID, gone.clone()).await;
+        assert!(matches!(answer, Response::Error { .. }));
+        let other = daemon.handle_request(UID + 1, gone).await;
+        assert!(matches!(
+            other,
+            Response::Error { message } if message.contains("only the owner")
+        ));
     }
 
     /// The reflexes on the page, without the one that is built in.

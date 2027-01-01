@@ -349,7 +349,15 @@ impl Daemon {
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
         #[cfg(feature = "reflexes")]
-        self.sync_reflexes();
+        {
+            self.sync_reflexes();
+            let past = crate::reflexes::past::Past::new(
+                &self.owner_reads,
+                self.assistant(),
+                &self.kit.config,
+            );
+            self.kit.skills_dir.set_past(past);
+        }
         // The main chat keeps the overlay, and a side thread reads it.
         if self.kit.is_seated() {
             return;

@@ -1516,17 +1516,11 @@ impl Kit {
             return Ok(None);
         }
         let measure = crate::reflexes::measure::Measure::new(Some(self.stores()?));
-        let repos = config
-            .projects
-            .iter()
-            .flat_map(|projects| &projects.projects)
-            .map(|project| (project.name.clone(), project.repo.clone()))
-            .collect();
         let book = crate::reflexes::Book::new(
             &config.reflex,
             of_skills,
             tools,
-            repos,
+            crate::reflexes::repos(config),
             measure,
             &self.untrusted,
         );

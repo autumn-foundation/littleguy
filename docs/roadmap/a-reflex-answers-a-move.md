@@ -12,6 +12,6 @@ changes what the agent does
 
 Built: `[[reflex]]` tables in the config and a `reflexes` block in a skill,
 each one measured, with a switch on the Reflexes page and in `lg reflexes`.
-Next: a try of a new reflex on past calls, and the page where the owner
-writes one. The index reflex that is built in goes away when zerg has its
+A button there and on a skill draft shows in how many past tasks a reflex
+would have spoken. Next: the page where the owner writes one. The index reflex that is built in goes away when zerg has its
 own.

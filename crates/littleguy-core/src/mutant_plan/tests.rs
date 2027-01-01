@@ -120,7 +120,7 @@ fn a_range_changes_tests_only_with_a_test_path() {
 #[test]
 fn a_sample_under_the_bound_keeps_every_name() {
     let names = vec!["b".to_owned(), "a".to_owned()];
-    let mut picked = sample("abc", names, 5);
+    let mut picked = sample("abc", names, &ChangedLines::default(), 5);
     picked.sort();
     assert_eq!(picked, vec!["a", "b"]);
 }
@@ -128,13 +128,79 @@ fn a_sample_under_the_bound_keeps_every_name() {
 #[test]
 fn a_sample_over_the_bound_is_fixed_by_the_head() {
     let names: Vec<String> = (0..50).map(|n| format!("m{n}")).collect();
-    let one = sample("head1", names.clone(), 10);
-    let again = sample("head1", names.clone(), 10);
-    let other = sample("head2", names.clone(), 10);
+    let one = sample("head1", names.clone(), &ChangedLines::default(), 10);
+    let again = sample("head1", names.clone(), &ChangedLines::default(), 10);
+    let other = sample("head2", names.clone(), &ChangedLines::default(), 10);
     assert_eq!(one.len(), 10);
     assert_eq!(one, again);
     assert_ne!(one, other);
     assert!(one.iter().all(|name| names.contains(name)));
+}
+
+/// A diff with no context: lines 100 and 101 are new, line 300 changed, and
+/// the lines after 500 went.
+const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n\
+    index 1..2 100644\n\
+    --- a/src/a.rs\n\
+    +++ b/src/a.rs\n\
+    @@ -99,0 +100,2 @@ fn f() {\n\
+    +let x = 1;\n\
+    +++ b/src/trap.rs\n\
+    @@ -298 +300 @@\n\
+    -old\n\
+    +new\n\
+    \\ No newline at end of file\n\
+    @@ -499,3 +500,0 @@\n\
+    -a\n\
+    -b\n\
+    -c\n\
+    diff --git a/src/gone.rs b/src/gone.rs\n\
+    --- a/src/gone.rs\n\
+    +++ /dev/null\n\
+    @@ -1 +0,0 @@\n\
+    -x\n";
+
+#[test]
+fn a_diff_gives_the_lines_near_a_change() {
+    let changed = ChangedLines::of_diff(DIFF);
+    let near = |at: &str| changed.near(&format!("src/{at}:5: replace f"));
+    for at in ["a.rs:100", "a.rs:101", "a.rs:300", "a.rs:500", "a.rs:501"] {
+        assert!(near(at), "{at}");
+    }
+    assert!(
+        near("a.rs:80") && near("a.rs:121"),
+        "the code around counts"
+    );
+    for at in [
+        "a.rs:79",
+        "a.rs:122",
+        "a.rs:1",
+        "b.rs:100",
+        "trap.rs:300",
+        "gone.rs:1",
+    ] {
+        assert!(!near(at), "{at}");
+    }
+    assert!(!changed.near("no place"));
+}
+
+/// A run often ends before its sample does. So the code of the branch goes
+/// first, and the rest fills the sample.
+#[test]
+fn a_sample_starts_near_the_changed_lines() {
+    let names: Vec<String> = (1..=2_000)
+        .map(|line| format!("src/a.rs:{line}:5: replace f"))
+        .collect();
+    let changed = ChangedLines::of_diff(DIFF);
+    let picked = sample("h", names.clone(), &changed, 200);
+    let near = names.iter().filter(|name| changed.near(name)).count();
+    assert!((1..200).contains(&near));
+    assert!(picked[..near].iter().all(|name| changed.near(name)));
+    assert!(!picked[near..].iter().any(|name| changed.near(name)));
+    assert_eq!(picked.len(), 200);
+    // The order still comes from the head, and not from the lines.
+    let other = sample("g", names, &changed, 200);
+    assert_ne!(picked[..near], other[..near]);
 }
 
 fn outcomes(baseline: &str, rows: &[(&str, &str)]) -> String {
@@ -257,15 +323,15 @@ proptest! {
     #[test]
     fn a_smaller_sample_starts_a_larger_one(n in 0usize..60, max in 1usize..40) {
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
-        let whole = sample("h", names.clone(), n);
-        let part = sample("h", names, max);
+        let whole = sample("h", names.clone(), &ChangedLines::default(), n);
+        let part = sample("h", names, &ChangedLines::default(), max);
         prop_assert_eq!(&whole[..part.len()], &part[..]);
     }
 
     #[test]
     fn a_sample_never_passes_the_bound(n in 0usize..80, max in 1usize..40, head in "[a-f0-9]{8}") {
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
-        let picked = sample(&head, names, max);
+        let picked = sample(&head, names, &ChangedLines::default(), max);
         prop_assert_eq!(picked.len(), n.min(max));
         let unique: BTreeSet<&String> = picked.iter().collect();
         prop_assert_eq!(unique.len(), picked.len());
@@ -346,7 +412,7 @@ fn only_files_in_a_folder_go_to_the_tool() {
 fn a_name_that_is_empty_or_too_long_is_left_out() {
     let long = "x".repeat(MAX_NAME_CHARS + 1);
     let names = vec![String::new(), long, String::from("ok")];
-    assert_eq!(sample("h", names, 5), vec!["ok"]);
+    assert_eq!(sample("h", names, &ChangedLines::default(), 5), vec!["ok"]);
     assert!(parse_outcomes("{}").is_err());
 }
 

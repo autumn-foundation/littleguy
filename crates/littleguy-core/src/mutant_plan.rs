@@ -119,6 +119,69 @@ pub fn mutate_set(changed: &[&str], files: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
+/// How far from a changed line a mutant still counts as near, in lines. The
+/// mutant that replaces a function names its first line, and the change is
+/// often some lines below.
+const NEAR: u32 = 20;
+
+/// The lines that a branch changed, by file, as the head counts them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedLines(BTreeMap<String, Vec<(u32, u32)>>);
+
+impl ChangedLines {
+    /// The lines of `diff`, the output of `git diff -U0`. A hunk that only
+    /// removes lines counts as the two lines beside it.
+    #[must_use]
+    pub fn of_diff(diff: &str) -> Self {
+        let mut found = Self::default();
+        let mut file = None;
+        // The lines of the hunk that are left. A changed line can look like
+        // the head of a file.
+        let mut body = 0_u32;
+        for line in diff.lines() {
+            if body > 0 && line.starts_with(['+', '-']) {
+                body -= 1;
+            } else if let Some(path) = line.strip_prefix("+++ ") {
+                file = path.strip_prefix("b/").map(str::to_owned);
+            } else if let Some((old, (start, count))) = hunk_of(line) {
+                body = old.saturating_add(count);
+                if let Some(file) = &file {
+                    let last =
+                        start.saturating_add(count.saturating_sub(1).max(u32::from(count == 0)));
+                    found.0.entry(file.clone()).or_default().push((start, last));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the mutant `name` is at most [`NEAR`] lines from a change.
+    #[must_use]
+    pub fn near(&self, name: &str) -> bool {
+        let Some((file, line)) = line_of(name) else {
+            return false;
+        };
+        self.0.get(&file).is_some_and(|hunks| {
+            hunks.iter().any(|&(first, last)| {
+                line >= first.saturating_sub(NEAR) && line <= last.saturating_add(NEAR)
+            })
+        })
+    }
+}
+
+/// How many old lines `@@ -a,b +c,d @@` has, and the start and the count of
+/// its new ones. A count that is not there is 1.
+fn hunk_of(line: &str) -> Option<(u32, (u32, u32))> {
+    let mut parts = line.strip_prefix("@@ -")?.split(' ');
+    let range = |text: &str| {
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let (_, old): (u32, u32) = range(parts.next()?)?;
+    let new = range(parts.next()?.strip_prefix('+')?)?;
+    Some((old, new))
+}
+
 /// The key of `name` in the sample of `head`.
 fn sample_key(head: &str, name: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -130,19 +193,26 @@ fn sample_key(head: &str, name: &str) -> [u8; 32] {
 
 /// At most `max` of `names`, with no copy, in the order of their shards.
 ///
-/// The names sort by the SHA-256 of `head` and the name, and the first `max`
-/// stay. So the same head always gives the same sample. The order also
-/// spreads the files over the shards, so a run that ends early still
-/// measured a fair part.
+/// The mutants near a line of `changed` come first. A run often ends before
+/// its sample does, and a changed integration test names each file of its
+/// crate, so a random order would hardly reach the code of the branch.
+///
+/// Each of the two parts sorts by the SHA-256 of `head` and the name, and the
+/// first `max` stay. So the same head always gives the same sample. The order
+/// also spreads the files over the shards.
 #[must_use]
-pub fn sample(head: &str, names: Vec<String>, max: usize) -> Vec<String> {
+pub fn sample(head: &str, names: Vec<String>, changed: &ChangedLines, max: usize) -> Vec<String> {
     let unique: BTreeSet<String> = names.into_iter().filter(|name| fits(name)).collect();
-    let mut keyed: Vec<([u8; 32], String)> = unique
+    let mut keyed: Vec<(bool, [u8; 32], String)> = unique
         .into_iter()
-        .map(|name| (sample_key(head, &name), name))
+        .map(|name| (false, sample_key(head, &name), name))
         .collect();
     keyed.sort();
-    keyed.into_iter().take(max).map(|(_, name)| name).collect()
+    keyed
+        .into_iter()
+        .take(max)
+        .map(|(_, _, name)| name)
+        .collect()
 }
 
 /// An output of `cargo mutants` that does not read.

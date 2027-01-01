@@ -173,6 +173,17 @@ async fn the_scripts_measure_a_branch_beside_the_work_tree() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_prepare_step_finds_the_lines_of_the_branch() {
+    let (rig, stores, _, fake) = branch(BIG_TEST, false).await;
+    let calc = CALC.replace("a > 10", "a > 9");
+    push(&rig, &fake, "calc", &[("src/calc.rs", &calc)]).await;
+    let run = stores.next_mutant_run().unwrap().unwrap();
+    let found = shards(&rig).prepare(&run, "k", &|| true).await.unwrap();
+    assert!(found.changed.near("src/calc.rs:6:7: replace > with =="));
+    assert!(!found.changed.near("src/lib.rs:1:1: replace f"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn broken_tests_name_what_failed() {
     let (run, _fake) = verdict("// broken\n", false).await;
     assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");

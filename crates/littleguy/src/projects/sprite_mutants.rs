@@ -21,7 +21,7 @@ use autumn_harvest_agent::BoxFuture;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use littleguy_core::Project;
-use littleguy_core::mutant_plan::{self, ArmReport};
+use littleguy_core::mutant_plan::{self, ArmReport, ChangedLines};
 use littleguy_stores::mutant_runs::MutantRun;
 use tokio::time::Instant;
 
@@ -498,7 +498,11 @@ impl SpriteShards {
             None => return Err(StepError::Failed(String::from("the prepare step was lost"))),
         }
         let names = self.names(&project.name, key).await?;
-        Ok(Prepared { names, old })
+        Ok(Prepared {
+            names,
+            changed: changed_lines(&git, run).await,
+            old,
+        })
     }
 
     async fn ran(
@@ -645,6 +649,32 @@ fn commit(text: &str) -> Result<&str, StepError> {
         Err(StepError::Refused(String::from(
             "the run names no commit of git",
         )))
+    }
+}
+
+/// The lines that `run` changed since its fork point. An error gives none,
+/// and the sample then has no order of its own: it is no reason to measure
+/// nothing.
+async fn changed_lines(git: &Git, run: &MutantRun) -> ChangedLines {
+    let args = [
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        &run.fork,
+        &run.head,
+        "--",
+        "*.rs",
+    ];
+    match git.bytes(&args).await {
+        Ok(diff) => ChangedLines::of_diff(&String::from_utf8_lossy(&diff)),
+        Err(error) => {
+            tracing::warn!(run = run.id, %error, "the changed lines of a mutant run do not read");
+            ChangedLines::default()
+        }
     }
 }
 

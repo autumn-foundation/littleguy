@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::Result;
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Verdict;
-use littleguy_core::mutant_plan::{self, ArmReport};
+use littleguy_core::mutant_plan::{self, ArmReport, ChangedLines};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::{MutantBuild, MutantEnding, MutantRun, RunState, Start};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,8 @@ const MIN_STEP_SECS: u64 = 600;
 pub struct Prepared {
     /// Each mutant of the changed code.
     pub names: Vec<String>,
+    /// The lines that the branch changed. Their mutants run first.
+    pub changed: ChangedLines,
     /// The commit of the old arm.
     pub old: String,
 }
@@ -690,7 +692,7 @@ impl Progress {
                 self.old = found.old;
                 // A second prepare keeps the shards that ended.
                 if self.picked == 0 {
-                    self.left = mutant_plan::sample(head, found.names, max);
+                    self.left = mutant_plan::sample(head, found.names, &found.changed, max);
                     self.picked = self.left.len();
                 }
                 return (self.picked == 0)

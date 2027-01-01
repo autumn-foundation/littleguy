@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Outcome;
-use littleguy_core::mutant_plan::ArmReport;
+use littleguy_core::mutant_plan::{ArmReport, ChangedLines};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::{MAX_TRIES, MutantRun, NewMutantRun, RunState, Start};
 use serde_json::json;
@@ -88,6 +88,7 @@ impl Shards for Fake {
                 || {
                     Ok(Prepared {
                         names,
+                        changed: ChangedLines::default(),
                         old: String::from("0ld"),
                     })
                 },

@@ -86,6 +86,8 @@ pub struct Prepared {
     pub written: Written,
     /// What the run builds for those tests.
     pub target: Target,
+    /// What the old arm builds. It does not have the files of the added tests.
+    pub old_target: Target,
     /// The commit of the old arm.
     pub old: String,
 }
@@ -462,8 +464,10 @@ struct Progress {
     /// The tests that the branch writes. `None` in the progress of an older
     /// version, whose run starts again.
     written: Option<Written>,
-    /// What the run builds.
+    /// What the new arm builds.
     target: Target,
+    /// What the old arm builds.
+    old_target: Target,
     /// The mutants of the sample.
     picked: usize,
     /// The mutants with no outcome yet, in the order of the shards.
@@ -805,6 +809,7 @@ impl Progress {
                 }
                 self.written = Some(found.written);
                 self.target = found.target;
+                self.old_target = found.old_target;
                 return (self.picked == 0).then(|| {
                     unmeasured(
                         "the mutant tool found no mutant in the code that the branch changes or \
@@ -1057,7 +1062,10 @@ async fn take_step(
         tree,
         names: &names,
         tests: &progress.tests(arm),
-        target: &progress.target,
+        target: match arm {
+            Arm::New => &progress.target,
+            Arm::Old => &progress.old_target,
+        },
         until_kill: arm == Arm::New && !progress.edits(),
         limit_secs,
         frugal: progress.frugal,

@@ -53,7 +53,16 @@ impl std::fmt::Debug for Fake {
 fn test(name: &str) -> TestName {
     TestName {
         module: None,
+        root: false,
         name: name.to_owned(),
+    }
+}
+
+/// What a fake arm builds.
+fn target(arg: &str) -> Target {
+    Target {
+        packages: vec![String::from("app")],
+        args: vec![arg.to_owned()],
     }
 }
 
@@ -123,7 +132,8 @@ impl Shards for Fake {
                         names,
                         changed: ChangedLines::of_diff("+++ b/src/calc.rs\n@@ -0,0 +1 @@\n+x\n"),
                         written,
-                        target: Target::default(),
+                        target: target("--lib"),
+                        old_target: target("--test=old"),
                         old: String::from("0ld"),
                     })
                 },
@@ -145,6 +155,13 @@ impl Shards for Fake {
             "0ld"
         };
         assert_eq!(step.tree, tree);
+        // The old arm does not have the files of the added tests.
+        let builds = if step.arm == Arm::New {
+            "--lib"
+        } else {
+            "--test=old"
+        };
+        assert_eq!(*step.target, target(builds));
         assert!((1..=SHARD).contains(&step.names.len()));
         let kind = format!("{} {}", step.arm.name(), step.names.len());
         self.calls.lock().unwrap().push((key.to_owned(), kind));

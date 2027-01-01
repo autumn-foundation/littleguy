@@ -156,10 +156,12 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 /// only those. Its words are the folder `$out`, 1 for a build without default
 /// features, and more words for the tool.
 ///
-/// The path of a test in its binary is not in its file: a `mod` line can give
-/// another one. So the list of the binary gives it. A test of the wanted
-/// module goes first, since two files can have a test of the same name. The
-/// build of the list is the build of the baseline, so it costs no second one.
+/// The path of a test in its binary is not in its file, so the list of the
+/// binary gives it. Only a test of the wanted module counts, with or without
+/// `_tests` at the end of its name, or one with no module when its file can be
+/// the root of a binary. Another file can have a test of the same name, and its
+/// outcome would say nothing of the branch. The build of the list is the build
+/// of the baseline, so it costs no second one.
 const FIND: &str = r#"set -u
 out=$1 small=$2
 shift 2
@@ -170,16 +172,15 @@ cargo test "${pick[@]}" -- --list >"$out/all" || exit 95
 awk '
   NR == FNR { if (sub(/: test$/, "")) path[++n] = $0; next }
   {
-    any = ""
-    good = ""
     for (i = 1; i <= n; i++) {
       count = split(path[i], part, "::")
       # A test with cases, such as one of rstest, is a module of them.
-      if (part[count] != $2 && part[count - 1] != $2) continue
-      any = any path[i] "\n"
-      for (j = 1; j < count; j++) if (part[j] == $1) { good = good path[i] "\n"; break }
+      at = part[count] == $3 ? count : (count > 1 && part[count - 1] == $3 ? count - 1 : 0)
+      if (!at) continue
+      good = $2 && (at == 1 || (at == 2 && part[1] == "tests"))
+      for (j = 1; j < at; j++) if (part[j] == $1 || part[j] == $1 "_tests") good = 1
+      if (good) print path[i]
     }
-    printf "%s", (good != "" ? good : any)
   }
 ' "$out/all" "$out/tests" | grep -E '^[A-Za-z0-9_:]+$' | sort -u >"$out/found"
 [ -s "$out/found" ] || { echo "no test of the branch is in this build" >&2; exit 96; }
@@ -533,7 +534,8 @@ impl SpriteShards {
         let project = self.project(run)?;
         let git = self.projects.shared_git(&project);
         commit(&run.head)?;
-        let (written, target) = tests_of(&git, run).await.map_err(StepError::Refused)?;
+        let (written, target, old_target) =
+            tests_of(&git, run).await.map_err(StepError::Refused)?;
         if written.is_empty() {
             return Err(StepError::Refused(String::from(
                 "the branch adds or edits no test function that runs",
@@ -574,6 +576,7 @@ impl SpriteShards {
             changed: changed_lines(&git, run).await,
             written,
             target,
+            old_target,
             old,
         })
     }
@@ -599,7 +602,7 @@ impl SpriteShards {
             });
         let tests = step.tests.iter().fold(String::new(), |mut text, test| {
             let module = test.module.as_deref().unwrap_or("-");
-            let _ = writeln!(text, "{module} {}", test.name);
+            let _ = writeln!(text, "{module} {} {}", u8::from(test.root), test.name);
             text
         });
         let target = step
@@ -785,9 +788,9 @@ async fn text_at(git: &Git, commit: &str, path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The tests that `run` adds or edits, and what they need to build. A bench is
-/// no test.
-async fn tests_of(git: &Git, run: &MutantRun) -> Result<(Written, Target), String> {
+/// The tests that `run` adds or edits, and what the new and the old arm need to
+/// build. A bench is no test.
+async fn tests_of(git: &Git, run: &MutantRun) -> Result<(Written, Target, Target), String> {
     if !git.is_made() {
         return Err(format!("{} is not checked out", run.project));
     }
@@ -805,18 +808,28 @@ async fn tests_of(git: &Git, run: &MutantRun) -> Result<(Written, Target), Strin
         .map(|(path, fork, head)| TestFile { path, fork, head })
         .collect();
     // A file with no such test builds nothing.
-    let with: Vec<&str> = files
-        .iter()
-        .filter(|file| !Written::of(&[**file]).is_empty())
-        .map(|file| file.path)
-        .collect();
+    let mut with = Vec::new();
+    let mut edited = Vec::new();
+    for file in &files {
+        let written = Written::of(&[*file]);
+        if !written.is_empty() {
+            with.push(file.path);
+        }
+        if !written.edited.is_empty() {
+            edited.push(file.path);
+        }
+    }
     let roots: BTreeSet<String> = with.iter().filter_map(|p| crate_of(p, &tree)).collect();
     let mut manifests = BTreeMap::new();
     for root in roots {
         let text = text_at(git, &run.head, &format!("{root}Cargo.toml")).await;
         manifests.insert(root, text);
     }
-    Ok((Written::of(&files), Target::of(&with, &tree, &manifests)))
+    Ok((
+        Written::of(&files),
+        Target::of(&with, &tree, &manifests),
+        Target::of(&edited, &tree, &manifests),
+    ))
 }
 
 /// The commit of the old arm of `run`, and a bundle of both arms less the

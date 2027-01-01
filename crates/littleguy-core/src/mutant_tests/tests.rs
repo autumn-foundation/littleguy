@@ -68,6 +68,34 @@ fn a_test_on_one_line_or_in_a_macro_is_found() {
     assert_eq!(found.added[0].module.as_deref(), Some("calc"));
 }
 
+/// The run looks for a test by this. Without it, a test of the same name in
+/// another file could stand in for it.
+#[test]
+fn a_test_knows_its_module() {
+    for (path, module, root) in [
+        ("src/calc/tests.rs", Some("calc"), false),
+        ("crates/a/src/calc/tests/mod.rs", Some("calc"), false),
+        ("src/calc/tests/case.rs", Some("case"), false),
+        ("src/calc_tests.rs", Some("calc"), false),
+        ("src/tests.rs", None, true),
+        ("tests/run.rs", Some("run"), true),
+        ("crates/a/tests/it/main.rs", Some("it"), true),
+        (
+            "crates/a/tests/it/claim_db_tests.rs",
+            Some("claim_db"),
+            false,
+        ),
+    ] {
+        let found = written(path, "", "#[test]\nfn one() {}\n");
+        let test = &found.added[0];
+        assert_eq!(
+            (test.module.as_deref(), test.root),
+            (module, root),
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn the_target_holds_only_the_binaries_of_the_tests() {
     let files: BTreeSet<String> = [

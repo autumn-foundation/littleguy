@@ -30,6 +30,9 @@ pub struct TestName {
     /// A module that the path of the test probably holds. Two files can have
     /// a test of the same name.
     pub module: Option<String>,
+    /// Whether the test can be at the root of its binary, in no module.
+    #[serde(default)]
+    pub root: bool,
     /// The name of the function.
     pub name: String,
 }
@@ -135,18 +138,31 @@ fn tests_in(text: &str) -> Vec<Found> {
     found
 }
 
-/// The module that the tests of the file `path` probably have in their path.
-fn module_of(path: &str) -> Option<String> {
+/// The module that the tests of the file `path` probably have in their path,
+/// and whether their path can have no module of the file.
+///
+/// The root file of a test binary, such as `tests/run.rs`, gives no module.
+fn module_of(path: &str) -> (Option<String>, bool) {
     let mut parts: Vec<&str> = path.split('/').collect();
-    let file = parts.pop()?;
-    let stem = file.strip_suffix(".rs")?;
+    let file = parts.pop().unwrap_or_default();
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    let in_src = parts.contains(&"src");
     let folder = parts
-        .last()
-        .filter(|f| !matches!(**f, "src" | "tests"))
+        .iter()
+        .rfind(|f| !matches!(**f, "src" | "tests"))
+        .filter(|_| parts.last() != Some(&"src"))
         .map(|f| (*f).to_owned());
     match stem {
-        "tests" | "mod" | "main" => folder,
-        _ => Some(stem.strip_suffix("_tests").unwrap_or(stem).to_owned()),
+        // `src/tests.rs`: the module `tests` of the crate itself.
+        "tests" | "mod" | "main" => {
+            let root = !in_src || folder.is_none();
+            (folder, root)
+        }
+        _ => {
+            let root = !in_src && parts.last() == Some(&"tests");
+            let module = stem.strip_suffix("_tests").unwrap_or(stem);
+            (Some(module.to_owned()), root)
+        }
     }
 }
 
@@ -179,8 +195,10 @@ impl Written {
                     *left -= 1;
                     continue;
                 }
+                let (module, root) = module_of(file.path);
                 let test = TestName {
-                    module: module_of(file.path),
+                    module,
+                    root,
                     name: found.name.clone(),
                 };
                 if old.iter().any(|old| old.name == found.name) {

@@ -218,6 +218,19 @@ async fn the_prepare_step_finds_the_lines_of_the_branch() {
     assert!(!found.changed.near("src/lib.rs:1:1: replace f"));
 }
 
+/// The old arm does not have the file of an added test, so cargo would refuse
+/// its target there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_arm_builds_only_the_edited_tests() {
+    let (rig, stores, _, fake) = branch(EDITED, false).await;
+    let case = "#[test]\nfn case() {\n    assert!(app::calc::big(11));\n}\n";
+    push(&rig, &fake, "calc", &[("tests/new_case.rs", case)]).await;
+    let run = stores.next_mutant_run().unwrap().unwrap();
+    let found = shards(&rig).prepare(&run, "k", &|| true).await.unwrap();
+    assert_eq!(found.target.args, ["--lib", "--test=new_case"]);
+    assert_eq!(found.old_target.args, ["--lib"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn broken_tests_name_what_failed() {
     let (run, _fake) = verdict(&format!("{BIG_TEST}// broken\n"), false).await;
@@ -476,13 +489,15 @@ async fn a_build_without_the_tests_of_the_branch_is_refused() {
     let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
     let steps = shards(&rig);
     let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
-    let of = |name: &str| {
+    let of = |module: &str, name: &str| {
         [littleguy_core::mutant_tests::TestName {
-            module: None,
+            module: Some(module.to_owned()),
+            root: false,
             name: name.to_owned(),
         }]
     };
-    let (hidden, many) = (of("behind_a_feature"), of("many"));
+    // The build has `adds`, in the module `other` alone.
+    let (hidden, many) = (of("gone", "adds"), of("calc", "many"));
     let step = |tests| ArmStep {
         arm: Arm::New,
         tree: &run.head,

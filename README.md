@@ -1724,8 +1724,24 @@ tools = ["search", "append"]            # keep only these
 timeout_secs = 60                       # the bound on one call
 ```
 
-A server that does not start costs only its own tools, and the log says
-why. You set the labels and the effect, not the server. Label a server
+`lg serve` asks all servers for their tools in parallel and saves the lists
+in `mcp-tools.json` beside the database. On restart it gives each server
+with a saved list at the same address two seconds to connect and list its
+tools. If that fails, the log says why and the assistant keeps the saved
+tools. After a timeout, the first call opens a new connection. A tool the
+server dropped can still appear until the next successful refresh.
+
+A server that always needs more than two seconds, including one that waits
+for the ten-second legacy handshake fallback, can keep an old list across
+restarts. To force a full refresh, stop the daemon, move `mcp-tools.json`
+aside and start again. This skips the saved lists for **all** servers.
+
+Without a saved list, a server gets up to three tries on timeout. Each try
+allows 30 seconds to connect and another 30 seconds to list tools. If all
+fail, that server gives no tools. An unset bearer token variable also
+leaves the server without tools, even with a saved list.
+
+You set the labels and the effect, not the server. Label a server
 `untrusted_input` when strangers can write what it returns, such as mail or
 issues. Label it `private_data` when it returns what only you should see.
 

@@ -397,6 +397,16 @@ pub fn fleet_template(dimensions: u32, history: usize) -> AletheiaDbConfig {
     db_config(String::new(), dimensions, history)
 }
 
+/// Finishes the fleet open after the engine restores the directory. As
+/// on a plain open, avoid reinserting every vector into a full index.
+///
+/// # Errors
+///
+/// Returns an error if the live or temporal index cannot be opened.
+pub async fn ready_on_fleet(db: &AletheiaDb) -> Result<(), AletheiaDbError> {
+    index::ready(db).await.map(drop)
+}
+
 /// Removes the record of the temporal vector index from the directory at
 /// `path`, so the next open does not turn it on with old settings.
 fn forget_history(path: &str) -> std::io::Result<()> {

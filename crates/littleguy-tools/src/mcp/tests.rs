@@ -665,10 +665,16 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
     ));
     assert_eq!(took(start), u64::from(LIST_TRIES));
 
-    known.put(&server, Vec::new());
+    let tool: ListedTool =
+        serde_json::from_value(json!({"name": "echo", "inputSchema": {"type": "object"}})).unwrap();
+    known.put(&server, vec![tool]);
+    let before = known.clone();
     let start = tokio::time::Instant::now();
     let found = connect_known(&[server], &vars(&[]), &none, &mut known).await;
     assert_eq!(found.remembered.len(), 1);
+    assert_eq!(known, before);
+    assert_eq!(found.tools.len(), 1);
+    assert_eq!(found.tools[0].name(), "web__echo");
     assert!(start.elapsed() >= REFRESH_TIMEOUT);
     assert!(start.elapsed() < Duration::from_secs(3));
 }

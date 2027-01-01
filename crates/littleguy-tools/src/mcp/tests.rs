@@ -511,6 +511,48 @@ async fn a_server_that_does_not_answer_keeps_its_known_tools() {
     assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
 }
 
+/// A server that initializes but never answers tools/list must not get
+/// the first call of a remembered tool.
+#[tokio::test(start_paused = true)]
+async fn a_list_timeout_leaves_the_next_call_to_open_a_new_connection() {
+    use rmcp::model::{ListToolsResult, PaginatedRequestParams};
+    use rmcp::service::{RequestContext, RoleServer};
+
+    struct Stuck;
+    impl rmcp::ServerHandler for Stuck {
+        fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            std::future::pending()
+        }
+    }
+
+    let connection = piped(
+        http("http://unused", None),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+    );
+    let listed = connection.list().await.unwrap();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(client), Stuck.serve(server));
+    let _server = server.unwrap();
+    *connection.client.lock().await = Some(Arc::new(client.unwrap()));
+    assert!(matches!(
+        connection.list_patiently(1).await,
+        Err(McpError::Timeout(_))
+    ));
+
+    let (tools, _) = connection.named(listed, &mut BTreeSet::new());
+    let echo = tools.iter().find(|t| t.name() == "web__echo").unwrap();
+    assert_eq!(
+        echo.execute(json!({"text": "hi"}), &ctx()).await.unwrap(),
+        json!("hi")
+    );
+}
+
 /// The call of a remembered tool opens the connection by itself.
 #[tokio::test]
 async fn a_remembered_tool_works_once_its_server_answers() {

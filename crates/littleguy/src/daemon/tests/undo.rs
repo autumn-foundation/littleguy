@@ -919,6 +919,83 @@ async fn a_missing_file_holds_no_read() {
     assert!(model.answered("buy tea"));
 }
 
+/// A read with a bad argument, then a good read of the same tool in the next
+/// message, with the catalog on or off. No call waits, and the model reads
+/// `says`.
+async fn a_bad_read_holds_nothing(
+    catalog: bool,
+    extras: Extras,
+    (tool, bad, good, says): (&str, Value, Value, &str),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.catalog = Some(catalog);
+    let model = Scripted::new([
+        call("r1", tool, bad),
+        done(),
+        call("r2", tool, good),
+        done(),
+    ]);
+    let brain = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let db = dir.path().join("lg.db");
+    let mut daemon = Daemon::open_with(&db, &config, brain, UID, false, extras).unwrap();
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered(says), "{tool}");
+    assert!(!model.answered("outcome_unknown"), "{tool}");
+    let next = daemon.handle_request(UID, request("u-2", "again")).await;
+    assert_eq!(reply_text(&next), "Done.", "{tool}");
+}
+
+/// A search of the memory changes nothing, so a time or a view that it does
+/// not know leaves the next search free (ADR `a-refused-call-holds-nothing`).
+#[cfg(all(feature = "explore", feature = "semantic-reasoning"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_search_of_the_memory_holds_no_search() {
+    for read in [
+        (
+            "recall",
+            json!({"query": "tea", "as_of": "last week"}),
+            json!({"query": "tea"}),
+            "`as_of` must be a time",
+        ),
+        (
+            "connect",
+            json!({"topics": ["tea"]}),
+            json!({"topics": ["tea", "milk"]}),
+            "topics",
+        ),
+        (
+            "explore",
+            json!({"view": "nope"}),
+            json!({"view": "stale"}),
+            "`view` is one of",
+        ),
+    ] {
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::default());
+        let memory = littleguy_stores::aletheia::AletheiaStores::open_in_memory(embedder, 0)
+            .await
+            .unwrap();
+        let extras = Extras {
+            aletheia: Some(Arc::new(memory)),
+            ..Extras::default()
+        };
+        Box::pin(a_bad_read_holds_nothing(false, extras, read)).await;
+    }
+}
+
+/// The same for the search of the catalog. A hold on it would hide each tool
+/// of the catalog until the owner looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_search_of_the_catalog_holds_no_search() {
+    let read = (
+        "discover_tools",
+        json!({"query": "notes", "limit": 1000}),
+        json!({"query": "notes"}),
+        "`limit` must be from 1",
+    );
+    Box::pin(a_bad_read_holds_nothing(true, Extras::default(), read)).await;
+}
+
 /// The answer must survive the checkpoint even when the held call is the
 /// last call of the op (#710).
 #[tokio::test(flavor = "multi_thread")]

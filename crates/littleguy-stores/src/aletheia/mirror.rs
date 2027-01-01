@@ -105,7 +105,155 @@ fn live(scope: &str, name: &str) -> String {
     join(&[scope, name])
 }
 
+impl Mirrored {
+    #[cfg(any(test, feature = "plans", feature = "scripts", feature = "skills"))]
+    pub(crate) fn enqueue(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        scope: &str,
+        name: &str,
+        text: Option<&str>,
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO mirror_changes (kind, name, text, at_ms, scope) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![self.label(), name, text, at, scope],
+        )?;
+        Ok(())
+    }
+}
+
+impl crate::SqliteStores {
+    /// Switch capture for all handles sharing this record on config reload.
+    pub fn set_mirror_scopes(&self, scopes: Option<(MemoryScope, MemoryScope)>) {
+        *self
+            .mirror_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            scopes.map(|(plans, skills)| (plans.as_str().to_owned(), skills.as_str().to_owned()));
+    }
+
+    #[cfg(any(feature = "plans", feature = "scripts", feature = "skills"))]
+    pub(crate) fn capture_scope(&self, kind: Mirrored) -> Option<String> {
+        self.mirror_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(plans, skills)| match kind {
+                Mirrored::Idea | Mirrored::Goal => Some(plans.clone()),
+                Mirrored::Skill | Mirrored::Script => Some(skills.clone()),
+                _ => None,
+            })
+    }
+
+    /// Record changes in the visible skills, including newly exposed files.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot save the changes.
+    #[cfg(feature = "skills")]
+    pub fn record_skill_changes(
+        &self,
+        before: &BTreeMap<String, String>,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(), AgentError> {
+        let Some(scope) = self.capture_scope(Mirrored::Skill) else {
+            return Ok(());
+        };
+        let at = now_ms();
+        let changes = plan(after, before);
+        self.write(|tx| {
+            for change in &changes {
+                Mirrored::Skill.enqueue(tx, &scope, &change.name, change.text.as_deref(), at)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn latest_change(&self, kind: Mirrored, scope: &MemoryScope) -> Result<i64, AgentError> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT coalesce(max(id), 0) FROM mirror_changes WHERE kind = ?1 AND scope = ?2",
+                [kind.label(), scope.as_str()],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    fn pending_changes(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        through: i64,
+    ) -> Result<Vec<(i64, NoteChange, i64)>, AgentError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id, name, text, at_ms FROM mirror_changes WHERE kind = ?1 AND scope = ?2 AND id <= ?3 ORDER BY id LIMIT 32")?;
+            let rows = stmt.query_map(rusqlite::params![kind.label(), scope.as_str(), through], |row| Ok((row.get(0)?, NoteChange {name: row.get(1)?, text: row.get(2)?}, row.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
 impl AletheiaStores {
+    /// Replays committed versions before repairing drift from the current
+    /// record. Serialize the whole refresh, not just each graph write: two
+    /// readers must not replay an old change after its replacement.
+    ///
+    /// # Errors
+    /// Returns an error if either store fails. A retry of the last write
+    /// is harmless: the live text already matches, even for a retirement.
+    pub async fn refresh_docs(
+        &self,
+        record: &crate::SqliteStores,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        current: impl Fn() -> Result<BTreeMap<String, String>, AgentError>,
+    ) -> Result<usize, AgentError> {
+        let _turn = self.refresh.lock().await;
+        let mut wrote = 0;
+        // Bound replay before awaiting any embeddings. If a writer raced
+        // the read, replay its dated change but defer drift repair: the
+        // snapshot could otherwise undo it or give it the refresh date.
+        let before = record.latest_change(kind, scope)?;
+        let observed = now_ms();
+        let docs = current()?;
+        let through = record.latest_change(kind, scope)?;
+        loop {
+            let batch = record.pending_changes(kind, scope, through)?;
+            if batch.is_empty() {
+                break;
+            }
+            // Embed together, but acknowledge each graph write individually:
+            // retrying a whole batch could replay a superseded version.
+            let inputs: Vec<_> = batch
+                .iter()
+                .filter_map(|(_, change, _)| {
+                    change
+                        .text
+                        .as_deref()
+                        .map(|text| kind.embed_input(&change.name, text))
+                })
+                .collect();
+            let mut vectors = self.embed_quietly(&inputs).await.into_iter();
+            for (id, change, at) in batch {
+                let vector = change.text.as_ref().and_then(|_| vectors.next().flatten());
+                wrote += self
+                    .apply_versions(kind, scope, vec![(change, vector)], Some(at))
+                    .await?;
+                record.write(|tx| {
+                    tx.execute("DELETE FROM mirror_changes WHERE id = ?1", [id])?;
+                    Ok(())
+                })?;
+            }
+        }
+        if before == through {
+            let changes = plan(&docs, &self.mirrored_docs(kind, scope).await?);
+            if !changes.is_empty() {
+                wrote += self.put_at(kind, scope, changes, Some(observed)).await?;
+            }
+        }
+        Ok(wrote)
+    }
+
     /// Writes `changes` to the mirror of `scope`. A change to the text that
     /// the mirror already holds writes nothing. Returns how many changes
     /// wrote a version.
@@ -134,7 +282,16 @@ impl AletheiaStores {
         scope: &MemoryScope,
         changes: Vec<NoteChange>,
     ) -> Result<usize, AgentError> {
-        let label = kind.label();
+        self.put_at(kind, scope, changes, None).await
+    }
+
+    async fn put_at(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        changes: Vec<NoteChange>,
+        at_ms: Option<i64>,
+    ) -> Result<usize, AgentError> {
         let inputs: Vec<String> = changes
             .iter()
             .filter_map(|change| {
@@ -156,11 +313,22 @@ impl AletheiaStores {
                 (change, embedding)
             })
             .collect();
+        self.apply_versions(kind, scope, planned, at_ms).await
+    }
+
+    async fn apply_versions(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        planned: Vec<(NoteChange, Option<Vec<f32>>)>,
+        at_ms: Option<i64>,
+    ) -> Result<usize, AgentError> {
+        let label = kind.label();
         let scope = scope.as_str().to_owned();
         let _writer = self.writer.lock().await;
         self.db
             .write(move |tx| {
-                let at = now_ms();
+                let at = at_ms.unwrap_or_else(now_ms);
                 let mut wrote = 0;
                 for (change, embedding) in &planned {
                     let key = live(&scope, &change.name);
@@ -404,6 +572,80 @@ mod tests {
             window: Window::of(as_of_ms),
             expand: true,
         }
+    }
+
+    #[test]
+    fn replay_batches_stop_at_the_snapshot_and_keep_other_scopes_pending() {
+        let record = crate::SqliteStores::open_in_memory().unwrap();
+        let kind = Mirrored::Note;
+        let other = MemoryScope::new("other:notes");
+        let enqueue = |owner: &MemoryScope, at| {
+            record
+                .write(|tx| {
+                    kind.enqueue(tx, owner.as_str(), "pier", Some("walrus"), at)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        enqueue(&other, 1);
+        enqueue(&scope(), 2);
+        let through = record.latest_change(kind, &scope()).unwrap();
+        enqueue(&scope(), 3);
+        let batch = |owner: &MemoryScope, bound| {
+            record
+                .pending_changes(kind, owner, bound)
+                .unwrap()
+                .into_iter()
+                .map(|(_, _, at)| at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(batch(&scope(), through), [2]);
+        assert_eq!(batch(&scope(), i64::MAX), [2, 3]);
+        assert_eq!(batch(&other, i64::MAX), [1]);
+    }
+
+    #[tokio::test]
+    async fn replay_respects_a_write_during_the_read_and_a_late_end() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 16)
+            .await
+            .unwrap();
+        let record = crate::SqliteStores::open_in_memory().unwrap();
+        let kind = Mirrored::Note;
+        stores
+            .refresh_docs(&record, kind, &scope(), || {
+                record.write(|tx| {
+                    Ok(kind.enqueue(tx, scope().as_str(), "pier", Some("walrus"), 5)?)
+                })?;
+                Ok(BTreeMap::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stores.recall(&recall("walrus", Some(5))).await.unwrap()[0].at_ms,
+            5
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(
+            stores.mirrored_notes(&scope()).await.unwrap()["pier"],
+            "walrus"
+        );
+        let end = now_ms();
+        record
+            .write(|tx| Ok(kind.enqueue(tx, scope().as_str(), "pier", None, end)?))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        stores
+            .refresh_docs(&record, kind, &scope(), || Ok(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stores
+                .recall(&recall("walrus", Some(end + 1)))
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[tokio::test]

@@ -329,6 +329,22 @@ bind = "127.0.0.1:3004"
 # at_least = 0                      ## always suggest this many of the best, even below the threshold
 # timeout_ms = 2000                 ## a late gate suggests nothing
 
+## A reflex notices what the assistant does in a tool call, and adds a short
+## text to the result (ADR a-reflex-answers-a-move). `move` is searches,
+## reads, edits, runs, fails or calls. `then` names a skill, says a fixed
+## text, or asks a tool that only reads. One task in four gets no text, so
+## the Reflexes page shows whether it changes anything.
+# [[reflex]]
+# name = "linker-fails"
+# when = { move = "fails", command = "cargo *", output = "linking with .* failed" }
+# then = { skill = "fix-linking" }
+## Ask the tool of an MCP server when it searches the code for a name:
+# [[reflex]]
+# name = "docs-first"
+# when = { move = "searches", symbol = true }
+# then = { ask = { tool = "docs__look_up", with = { names = "{symbols}" } } }
+# expect_none = { move = "searches", symbol = true }
+
 ## Profile overlays that the model proposes and you activate with
 ## `lg refine`.
 # [refine]

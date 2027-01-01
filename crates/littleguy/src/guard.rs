@@ -121,8 +121,9 @@ pub const ENGINE_TOOLS: [&str; 7] = [
 
 /// The key that a reflex adds to the result of a call (ADR
 /// `a-reflex-answers-a-move`). It holds a list with the source and the text
-/// of each one. The index reflex adds outside text, whichever tool the call
-/// names.
+/// of each answer of a tool. Such an answer is outside text, whichever tool
+/// the call names. The text of a skill or of the config goes under another
+/// key.
 pub const REFLEX_KEY: &str = "reflexes";
 
 /// The key of the rules of a repository in the result of a call (ADR
@@ -381,6 +382,9 @@ pub struct Guard {
     /// `a-reflex-answers-a-move`).
     #[cfg(feature = "index-reflex")]
     pub measure: crate::reflexes::measure::Measure,
+    /// The reflexes of the config, which can answer `run_code`.
+    #[cfg(feature = "reflexes")]
+    pub book: Option<Arc<crate::reflexes::Book>>,
     /// The live taps, which see each `run_code` call as they see the calls
     /// of the other tools.
     pub live: Arc<crate::daemon::live::Live>,
@@ -451,7 +455,7 @@ impl Guard {
             if let Some(index) = &self.index {
                 let projects = Arc::clone(projects);
                 let measure = self.measure.clone();
-                return Some(crate::reflexes::Reflexed::wrap(
+                return Some(crate::reflexes::code_search::Reflexed::wrap(
                     code,
                     projects,
                     Arc::clone(index),
@@ -477,7 +481,13 @@ impl Guard {
 
     /// The `run_code` tool as the harness gets it.
     pub fn run_code(&self) -> Option<Arc<dyn Tool>> {
-        self.code_tool().map(|tool| self.seen(tool))
+        let tool = self.code_tool()?;
+        #[cfg(feature = "reflexes")]
+        let tool = match &self.book {
+            Some(book) => book.wrap(tool),
+            None => tool,
+        };
+        Some(self.seen(tool))
     }
 
     /// Gives the harness the `run_code` tool and the flow rules, and the

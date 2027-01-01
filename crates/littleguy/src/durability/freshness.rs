@@ -14,7 +14,7 @@ use crate::telemetry::metrics;
 const WAL_HEADER: u64 = 32;
 
 /// `bytes` that wait, or zero when no write is in them.
-const fn waiting(bytes: u64) -> u64 {
+pub(super) const fn waiting(bytes: u64) -> u64 {
     if bytes <= WAL_HEADER { 0 } else { bytes }
 }
 

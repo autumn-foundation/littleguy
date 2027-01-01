@@ -136,7 +136,7 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
-#[cfg(feature = "index-reflex")]
+#[cfg(feature = "reflexes")]
 mod reflexes;
 mod request_parts;
 #[cfg(feature = "research")]

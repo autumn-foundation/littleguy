@@ -7,6 +7,9 @@
 //! again first, so the writes stay unsent through many wakes. The hold
 //! starts at the failure and lasts through the retry.
 //!
+//! A ship can also hang through many short wakes. It then counts as no
+//! failure, so a write that waits for over a minute holds the Sprite too.
+//!
 //! The hold counts awake time only, and ends at the cap of `lapse_holds`.
 //! A replica that is down then lets the Sprite pause.
 
@@ -19,6 +22,7 @@ use littleguy_core::sprite_hold::lapse_holds;
 use serde_json::Value;
 
 use super::WAKE_GAP;
+use super::freshness::waiting;
 use crate::sprite_task::{Busy, busy};
 
 /// How often the watch of a fleet looks for a failed ship. An idle Sprite
@@ -28,6 +32,10 @@ const LOOK: Duration = Duration::from_secs(1);
 /// The longest wait before the retry of a ship while the hold lasts. A
 /// longer interval of the replica would spend the whole hold on one wait.
 const RETRY: Duration = Duration::from_secs(5);
+
+/// How long a write may wait for a ship before it holds the Sprite. A ship
+/// on an awake Sprite ends well before that.
+const BEHIND: Duration = Duration::from_secs(60);
 
 /// The hold of the Sprite for the ships of one replica.
 #[derive(Debug, Default)]
@@ -47,7 +55,7 @@ struct Failing {
 }
 
 impl ShipHold {
-    /// Records at `now` whether the last ship failed.
+    /// Records at `now` whether the last ship failed, or is late.
     pub(super) fn note(&mut self, failed: bool, now: Instant) {
         if !failed {
             self.failing = None;
@@ -108,9 +116,18 @@ pub(super) fn failing(details: &HashMap<String, Value>) -> bool {
     count(details.get("failing")) > 0 || count(generations) > 0
 }
 
-/// Holds the Sprite while a ship of `replication` fails. autumn-web ships
-/// the tenant and the memory in loops of its own, so the watch reads its
-/// health indicator. It ends when the replication closes.
+/// Whether the `details` of the health indicator of a fleet tell of writes
+/// that wait since a ship longer ago than [`BEHIND`]. An idle file has a
+/// ship long ago too, but no bytes that wait.
+pub(super) fn behind(details: &HashMap<String, Value>) -> bool {
+    let count = |key| details.get(key).and_then(Value::as_u64).unwrap_or(0);
+    waiting(count("pending_bytes")) > 0 && count("worst_lag_seconds") >= BEHIND.as_secs()
+}
+
+/// Holds the Sprite while a ship of `replication` fails, or while its
+/// writes wait for too long. autumn-web ships the tenant and the memory in
+/// loops of its own, so the watch reads its health indicator. It ends when
+/// the replication closes.
 pub(super) fn watch(replication: &Arc<FleetReplication>) {
     let replication = Arc::downgrade(replication);
     tokio::spawn(async move {
@@ -126,7 +143,8 @@ pub(super) fn watch(replication: &Arc<FleetReplication>) {
             // The indicator holds the replication open. It goes before the
             // wait, so a close is not late.
             drop(indicator);
-            hold.note(failing(&health.details), Instant::now());
+            let late = failing(&health.details) || behind(&health.details);
+            hold.note(late, Instant::now());
         }
     });
 }

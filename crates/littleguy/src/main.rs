@@ -3292,7 +3292,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
-    let _telemetry = start_telemetry(&config)?;
+    let _telemetry = start_telemetry(&config, false)?;
     set_slow_sql()?;
     let db = match args.db.clone() {
         Some(db) => db,
@@ -3680,7 +3680,7 @@ static LATE: std::sync::OnceLock<std::sync::Arc<telemetry::Late>> = std::sync::O
 /// Returns an error when the token of the section is not set, or an
 /// exporter does not build.
 #[cfg(feature = "otel")]
-fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
+fn start_telemetry(config: &Config, trial: bool) -> Result<Option<telemetry::Guard>> {
     let Some(section) = &config.telemetry else {
         return Ok(None);
     };
@@ -3688,7 +3688,7 @@ fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
         tracing::warn!("no OpenTelemetry layer is installed, so [telemetry] sends nothing");
         return Ok(None);
     };
-    telemetry::start(late, section, config.owner.as_str(), |name| {
+    telemetry::start(late, section, config.owner.as_str(), trial, |name| {
         std::env::var(name).ok()
     })
     .map(Some)
@@ -3698,7 +3698,7 @@ fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
 /// it starts nothing.
 #[cfg(not(feature = "otel"))]
 #[expect(clippy::unnecessary_wraps, reason = "the build with otel can fail")]
-const fn start_telemetry(_: &Config) -> Result<Option<telemetry::Guard>> {
+const fn start_telemetry(_: &Config, _: bool) -> Result<Option<telemetry::Guard>> {
     Ok(None)
 }
 

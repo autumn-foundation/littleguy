@@ -2265,7 +2265,14 @@ pub async fn render_for(socket: &Path, request: &Request, response: &Response) -
             return Ok((note, true));
         }
         // The turn may have finished between history and the phase check.
-        Ok(render(&send_within(socket, request, Duration::ZERO).await?))
+        let refreshed = send_within(socket, request, Duration::ZERO).await?;
+        if entry.last_turn_failed
+            && entry.phase == crate::protocol::SubthreadPhase::Idle
+            && matches!(&refreshed, Response::History { turns } if turns.is_empty())
+        {
+            return Ok((subthread_line(&entry), true));
+        }
+        Ok(render(&refreshed))
     };
     match tokio::time::timeout(Duration::from_secs(5), check).await {
         Ok(Ok(output)) => output,
@@ -2507,15 +2514,43 @@ mod tests {
         assert_eq!(show_first_turn(entry, Some(history)).await, expected);
     }
 
+    #[tokio::test]
+    async fn show_reports_a_failed_first_turn_without_history() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        entry.last_turn_failed = true;
+        let history = Response::History { turns: vec![] };
+        let (text, ok) = show_first_turn(entry, Some(history)).await;
+        assert!(ok);
+        assert_eq!(text, "#3 idle (last turn failed): Docs");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn show_bounds_the_wait_for_a_silent_daemon() {
-        let request = crate::threads_command::beside(Some(working_thread().id), Request::History);
+        for stall_on_refresh in [false, true] {
+            check_thread_deadline(stall_on_refresh).await;
+        }
+    }
+
+    async fn check_thread_deadline(stall_on_refresh: bool) {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        let request = crate::threads_command::beside(Some(entry.id), Request::History);
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
         let listener = local::bind(&socket).unwrap();
         let history = Response::History { turns: vec![] };
         let ((text, ok), _stream) = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(render_for(&socket, &request, &history), async {
+                if stall_on_refresh {
+                    let (read, mut write) = local::accept(&listener).await.unwrap().into_split();
+                    let mut line = String::new();
+                    BufReader::new(read).read_line(&mut line).await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let mut answer = serde_json::to_vec(&Response::Subthread { entry }).unwrap();
+                    answer.push(b'\n');
+                    write.write_all(&answer).await.unwrap();
+                }
                 local::accept(&listener).await.unwrap()
             })
         })

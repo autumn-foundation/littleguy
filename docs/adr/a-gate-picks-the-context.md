@@ -73,7 +73,8 @@ prefix at each op and cost more than it saves.
   replaces, so the ADR does not recommend it.
 - **Coarse to fine.** Each request also asks coarse questions. One per
   kind: does this message need a skill (a tool) at all? And one per skill
-  category: a skill may say `category: <word>` in its frontmatter. A piece
+  category: a skill may say `category: <word>` in its frontmatter.
+  A revision keeps the category of the skill with the same name. A piece
   passes only when its kind passes and its category, if it has one,
   passes. Past `at_least`, a kind that fails names nothing. All questions
   go in the same request, so the coarse step adds no round trip.

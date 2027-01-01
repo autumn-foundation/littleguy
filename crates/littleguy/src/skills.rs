@@ -220,14 +220,35 @@ pub fn check(skill: &Skill) -> Result<(), String> {
     .map_err(|reason| format!("the engine refuses it: {reason}"))
 }
 
-/// The `SKILL.md` text of a skill.
+/// The `SKILL.md` text of a skill without a category.
+#[cfg(test)]
 #[must_use]
 pub fn render(name: &str, description: &str, body: &str, author: Option<&str>) -> String {
+    render_with_category(name, description, body, author, None)
+}
+
+fn render_with_category(
+    name: &str,
+    description: &str,
+    body: &str,
+    author: Option<&str>,
+    category: Option<&str>,
+) -> String {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\\\""));
     let mut text = format!("---\nname: {name}\ndescription: {}\n", quoted(description));
     if let Some(author) = author {
         // A write to a `String` cannot fail.
         let _ = writeln!(text, "author: {author}");
+    }
+    if let Some(category) = category {
+        if category.contains('\n') {
+            text.push_str("category: |\n");
+            for line in category.lines() {
+                let _ = writeln!(text, "  {line}");
+            }
+        } else {
+            let _ = writeln!(text, "category: '{}'", category.replace('\'', "''"));
+        }
     }
     text.push_str("---\n\n");
     text.push_str(body.trim());
@@ -317,7 +338,7 @@ pub fn write(
     }
     // The skill of the name can live in a folder of another name. Retire
     // it wherever it is, so the new file is the only one of the name.
-    retire(dir, name)?;
+    let category = retire_skill(dir, name)?.and_then(|old| old.category);
     // The folder of the name can hold a file that loads under another
     // name, or one that does not load. Shelve it too, so no file is lost.
     if path.exists() {
@@ -325,8 +346,11 @@ pub fn write(
     }
     std::fs::create_dir_all(dir.join(name))
         .with_context(|| format!("creating {}", dir.join(name).display()))?;
-    std::fs::write(&path, render(name, description, body, Some(author)))
-        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(
+        &path,
+        render_with_category(name, description, body, Some(author), category.as_deref()),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -337,15 +361,19 @@ pub fn write(
 ///
 /// Returns an error when the folder cannot be moved.
 pub fn retire(dir: &Path, name: &str) -> Result<bool> {
+    Ok(retire_skill(dir, name)?.is_some())
+}
+
+fn retire_skill(dir: &Path, name: &str) -> Result<Option<Skill>> {
     let shelf = load(dir)?;
-    let Some(skill) = shelf.skills.iter().find(|skill| skill.name == name) else {
-        return Ok(false);
+    let Some(skill) = shelf.skills.into_iter().find(|skill| skill.name == name) else {
+        return Ok(None);
     };
     let Some(folder) = skill.path.parent() else {
-        return Ok(false);
+        return Ok(None);
     };
     shelve(dir, folder, name)?;
-    Ok(true)
+    Ok(Some(skill))
 }
 
 /// The file in a retired folder that names the skill that absorbed it.
@@ -573,10 +601,11 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("alpha")).unwrap();
         std::fs::write(
             dir.path().join("alpha").join(SKILL_FILE),
-            render("legacy", "Old.", "v0", None),
+            "---\nname: legacy\ndescription: Old.\ncategory: Ops\n---\nv0",
         )
         .unwrap();
         write(dir.path(), "alpha", "New.", "v1", "owner").unwrap();
+        assert_eq!(load(dir.path()).unwrap().skills[0].category, None);
         std::fs::write(dir.path().join("alpha").join(SKILL_FILE), "not a skill").unwrap();
         write(dir.path(), "alpha", "Newer.", "v2", "owner").unwrap();
         let names: Vec<String> = load(dir.path())
@@ -598,7 +627,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("aaa")).unwrap();
         std::fs::write(
             dir.path().join("aaa").join(SKILL_FILE),
-            render("deploy", "Old.", "v0", None),
+            "---\nname: deploy\ndescription: Old.\ncategory: '|Ops''''\\qa'\n---\nv0",
         )
         .unwrap();
         write(dir.path(), "deploy", "New.", "v1", "owner").unwrap();
@@ -606,6 +635,7 @@ mod tests {
         assert_eq!(shelf.invalid, []);
         assert_eq!(shelf.skills.len(), 1);
         assert_eq!(shelf.skills[0].body, "v1");
+        assert_eq!(shelf.skills[0].category.as_deref(), Some(r"|ops''\qa"));
         assert!(!dir.path().join("aaa").exists());
     }
 
@@ -618,6 +648,25 @@ mod tests {
         }
         let kept = std::fs::read_dir(dir.path().join(RETIRED)).unwrap().count();
         assert_eq!(kept, 5);
+    }
+
+    #[test]
+    fn a_revision_keeps_a_block_category_inside_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "note", "Notes.", "v0", "owner").unwrap();
+        std::fs::write(
+            path,
+            "---\nname: note\ndescription: Notes.\ncategory: |\n  Notes\n  name: other\n---\nv0",
+        )
+        .unwrap();
+        write(dir.path(), "note", "Notes.", "v1", "littleguy").unwrap();
+        let shelf = load(dir.path()).unwrap();
+        assert_eq!(shelf.skills[0].name, "note");
+        assert_eq!(shelf.skills[0].body, "v1");
+        assert_eq!(
+            shelf.skills[0].category.as_deref(),
+            Some("notes\nname: other")
+        );
     }
 
     #[test]

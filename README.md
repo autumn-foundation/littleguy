@@ -2242,7 +2242,7 @@ thread off the list and keeps its turns.
 lg threads new "Sort the docs"   # opens a thread and prints its number
 lg chat --thread 1 "Start with the README"
 lg threads                       # each thread and what it does now
-lg threads show 1                # its turns
+lg threads show 1                # finished turns or first-turn status
 lg threads archive 1             # lg threads restore 1 brings it back
 ```
 

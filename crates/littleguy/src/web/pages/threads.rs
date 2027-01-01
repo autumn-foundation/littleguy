@@ -517,6 +517,9 @@ pub(super) async fn ended(
     }
     let answer = ask(&web, within(id, Request::Thread)).await;
     html! {
+        // An out-of-band append alone leaves no replacement for #working
+        // to bubble htmx:afterSettle to the chat script.
+        div #joined-end hidden {}
         div hx-swap-oob="beforeend:#thread" {
             @match &answer {
                 Answer::Thread { turns, .. } => @for each in after(turns, query.before, &query.key) {

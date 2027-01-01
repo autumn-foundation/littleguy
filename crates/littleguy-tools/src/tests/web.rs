@@ -433,11 +433,11 @@ async fn search_failures_map_to_their_kinds() {
         tool.search("tea", 3).await.unwrap_err().kind(),
         ErrorKind::Transport
     );
-    let empty = tool
-        .execute(json!({"query": "  "}), &ctx(None))
-        .await
-        .unwrap_err();
-    assert!(empty.to_string().contains("empty"));
+    for (input, says) in [(json!({"query": "  "}), "empty"), (json!({}), "query")] {
+        let error = tool.execute(input, &ctx(None)).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
+        assert!(error.to_string().contains(says), "{error}");
+    }
 }
 
 #[test]

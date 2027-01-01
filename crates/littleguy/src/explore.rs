@@ -47,6 +47,7 @@ use autumn_harvest_agent::memory::{MemoryOp, MemoryScope, MemoryStore};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_core::explore::bound;
 use littleguy_core::held::{guarded, tagged};
+use littleguy_core::refusal::as_refusal;
 #[cfg(feature = "entity-graph")]
 use littleguy_stores::aletheia::explore::{About, Known, Role};
 use littleguy_stores::aletheia::explore::{
@@ -1117,11 +1118,11 @@ pub fn tool(
         let scope = scope.clone();
         let refresh = refresh.clone();
         async move {
-            let view = parse(&input, &scope, now_ms())?;
+            let view = parse(&input, &scope, now_ms()).map_err(as_refusal)?;
             if let Some(refresh) = &refresh {
                 refresh.refresh().await;
             }
-            run(&stores, &view).await
+            run(&stores, &view).await.map_err(as_refusal)
         }
     })
     .effect(ToolEffect::ReadOnly)

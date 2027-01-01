@@ -154,6 +154,14 @@ fn undo_key(exec: &str, round: u32, place: Place) -> String {
     format!("undo:{exec}:{round}:{place}")
 }
 
+/// The next run and the checkpoint it starts from.
+fn continuation(events: &[WorkflowEvent]) -> Option<(ExecutionId, AgentState)> {
+    let last @ WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. } = events.last()? else {
+        return None;
+    };
+    Some((*new_exec_id, super::one_shot::state_in(last)?))
+}
+
 /// The sent-report key of an answer on the signal `signal` of `exec`.
 fn answer_key(exec: &str, signal: &str) -> String {
     format!("reconcile:{exec}:{signal}")
@@ -414,35 +422,44 @@ impl Daemon {
             return Ok(());
         }
         let events = self.rt.load_history(previous.parse()?)?;
-        let Some(last @ WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. }) = events.last()
-        else {
+        let Some((mut next, state)) = continuation(&events) else {
             return Ok(());
         };
-        if new_exec_id.to_string() != current {
-            return Ok(());
-        }
-        let Some(state) = super::one_shot::state_in(last) else {
-            return Ok(());
-        };
-        for pending in state.unresolved.values() {
+        let mut entries = Vec::new();
+        for (tool, pending) in &state.unresolved {
             for entry in pending.entries.iter().chain(&pending.overflow_signal) {
-                let key = answer_key(previous, &entry.signal);
-                if stores.was_sent(&key)?
-                    && let Some(payload) = events.iter().find_map(|event| match event {
-                        WorkflowEvent::SignalReceived {
-                            signal_name,
-                            payload,
-                        } if *signal_name == entry.signal => Some(payload),
-                        _ => None,
-                    })
-                {
-                    self.rt.send_signal_idempotent(
-                        *new_exec_id,
-                        &entry.signal,
-                        payload.clone(),
-                        Some(&key),
-                    )?;
-                }
+                entries.push((tool, entry));
+            }
+        }
+        // Startup can queue a timer change behind a held call (#837).
+        // Follow the checkpoints it and other queued ops leave. Never
+        // revive an answer once its entry disappears.
+        while next.to_string() != current && !entries.is_empty() {
+            let history = self.rt.load_history(next)?;
+            let Some((successor, checkpoint)) = continuation(&history) else {
+                return Ok(());
+            };
+            entries.retain(|(tool, entry)| {
+                checkpoint.unresolved.get(*tool).is_some_and(|pending| {
+                    pending.entries.contains(entry)
+                        || pending.overflow_signal.as_ref() == Some(*entry)
+                })
+            });
+            next = successor;
+        }
+        for (_, entry) in entries {
+            let key = answer_key(previous, &entry.signal);
+            if stores.was_sent(&key)?
+                && let Some(payload) = events.iter().find_map(|event| match event {
+                    WorkflowEvent::SignalReceived {
+                        signal_name,
+                        payload,
+                    } if *signal_name == entry.signal => Some(payload),
+                    _ => None,
+                })
+            {
+                self.rt
+                    .send_signal_idempotent(next, &entry.signal, payload.clone(), Some(&key))?;
             }
         }
         Ok(())

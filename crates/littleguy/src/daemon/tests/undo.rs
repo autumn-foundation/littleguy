@@ -923,6 +923,15 @@ async fn a_missing_file_holds_no_read() {
 /// last call of the op (#710).
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciliation_survives_the_checkpoint() {
+    Box::pin(reconcile_probe(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciliation_survives_a_restart_before_approval() {
+    Box::pin(reconcile_probe(true)).await;
+}
+
+async fn reconcile_probe(restart: bool) {
     let dir = tempfile::tempdir().unwrap();
     let config = undo_config(ReversibilityMode::Enforce);
     // A test tool returns an unknown outcome once. No other rule asks.
@@ -947,19 +956,22 @@ async fn reconciliation_survives_the_checkpoint() {
         call("p3", "probe", json!({})),
         done(),
     ]);
-    let extras = Extras {
-        mcp: vec![probe],
-        ..Extras::default()
+    let open = || {
+        let extras = Extras {
+            mcp: vec![Arc::clone(&probe)],
+            ..Extras::default()
+        };
+        Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            extras,
+        )
+        .unwrap()
     };
-    let mut daemon = Daemon::open_with(
-        &dir.path().join("lg.db"),
-        &config,
-        Arc::clone(&model) as Arc<dyn AgentModel>,
-        UID,
-        false,
-        extras,
-    )
-    .unwrap();
+    let mut daemon = open();
     daemon.handle_request(UID, request("u-1", "go")).await;
     assert!(model.answered("outcome_unknown"));
     daemon.handle_request(UID, request("u-2", "read")).await;
@@ -972,6 +984,14 @@ async fn reconciliation_survives_the_checkpoint() {
         daemon.handle_request(UID, answer).await,
         Response::Noted { .. }
     ));
+    if restart {
+        drop(daemon);
+        daemon = open();
+        // Startup queues a timer control behind the held call (#837).
+        let id = daemon.routing.assistant().clone();
+        let arm = crate::wake::off((daemon.clock)());
+        daemon.apply_arm(&id, arm).await.unwrap().unwrap();
+    }
     let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(reply_text(&end), "Done.");
     let next = daemon
@@ -979,7 +999,7 @@ async fn reconciliation_survives_the_checkpoint() {
         .await;
     assert!(
         reply_text(&next) == "Done.",
-        "expected completion after approval"
+        "expected completion after approval, got {next:?}"
     );
     assert!(model.answered("reached"));
 }

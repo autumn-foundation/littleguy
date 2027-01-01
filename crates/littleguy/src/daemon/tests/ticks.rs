@@ -233,6 +233,47 @@ async fn an_op_just_before_a_tick_keeps_every_tool() {
     assert_eq!(reply_text(&later), "got: done");
 }
 
+#[cfg(all(feature = "self-debug", feature = "subthreads"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_workspace_denials_name_the_workspace_grant() {
+    for (prompt, workspace) in [
+        (r#"use delete_file {"path":"probe.md"}"#, true),
+        (r#"use take_thread_files {"thread":1}"#, true),
+        ("use send {}", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tick_config(TickWrites::None, prompt);
+        let clock = HandClock::at("2026-11-14T12:00:00Z");
+        let hand = clock.clone();
+        let extras = Extras {
+            mcp: Outside::default().tools(),
+            hosts_threads: true,
+            ..Extras::default()
+        };
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+            extras,
+        )
+        .unwrap()
+        .with_clock(move || hand.now());
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        stores.add_idea("k", "Docs", "Links rot.", 1).unwrap();
+        daemon.tick().await.unwrap();
+        run_the_tick(&mut daemon, &clock).await;
+        let outcome = &stores.recent_ticks(1).unwrap()[0].outcome;
+        assert!(outcome.contains("denied by policy"), "{prompt}: {outcome}");
+        assert_eq!(
+            outcome.contains("[permissions] unattended"),
+            workspace,
+            "{prompt}: {outcome}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ticks_stay_read_only_by_default() {
     let dir = tempfile::tempdir().unwrap();

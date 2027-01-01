@@ -57,6 +57,7 @@ impl AgentModel for Provider {
 /// `Debug` shows it. The stack below turns each of them on.
 fn wrappers() -> Vec<&'static str> {
     [
+        ("TickHints", true),
         ("SameTools", true),
         ("WithProfile", true),
         ("Planned", cfg!(feature = "op-plan")),

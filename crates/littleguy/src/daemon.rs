@@ -187,7 +187,7 @@ fn stacked(
         provider
     };
     let provider = planned(provider, config, plan_budget);
-    skilled(
+    let model = skilled(
         recapped(
             masked(
                 // The cap sits outside the steady head, so that wrapper reads
@@ -211,7 +211,12 @@ fn stacked(
             config,
         ),
         config,
-    )
+    );
+    if config.unattended_acts() {
+        model
+    } else {
+        crate::ticks::refusals::wrap(model, tools.all())
+    }
 }
 
 /// `provider` without the task skills of finished messages (ADR
@@ -12393,7 +12398,10 @@ mod tests {
             outcome.starts_with("ran; was refused write_file; answered: "),
             "{outcome}"
         );
-        assert!(outcome.contains("may only read data"), "{outcome}");
+        assert!(
+            outcome.contains("workspace") && outcome.contains("[permissions] unattended"),
+            "{outcome}"
+        );
         assert!(!outcome.contains("noted"), "{outcome}");
         let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await
         else {

@@ -2251,6 +2251,22 @@ mod jobs {
     async fn a_restart_goes_on_with_a_job_and_wakes_at_its_end() {
         use super::super::super::sprite_jobs::{Starter, resume_at};
 
+        #[derive(Debug)]
+        struct CheckBooking(crate::jobs::StoredWaker);
+
+        impl crate::jobs::Waker for CheckBooking {
+            fn book(&self, key: &str, job: &crate::jobs::JobId, about: &str) -> Option<i64> {
+                let reader = Jobs::new(None, 1, None, false);
+                reader.keep_in(Arc::clone(&self.0.stores));
+                assert_eq!(reader.status(job.as_str()).unwrap()["stdout"], "ok\n");
+                self.0.book(key, job, about)
+            }
+
+            fn cancel(&self, wake: i64) {
+                self.0.cancel(wake);
+            }
+        }
+
         let (rig, fake) = sprite_rig(false).await;
         let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
         let registry = || {
@@ -2258,7 +2274,7 @@ mod jobs {
                 stores: Arc::clone(&stores),
                 links: crate::plans::WakeLinks::default(),
             };
-            let jobs = Jobs::new(None, 1, Some(Arc::new(waker)), false);
+            let jobs = Jobs::new(None, 1, Some(Arc::new(CheckBooking(waker))), false);
             jobs.keep_in(Arc::clone(&stores));
             Arc::new(jobs)
         };
@@ -2286,6 +2302,7 @@ mod jobs {
             .unwrap();
         assert_eq!(stores.kept_jobs().unwrap().len(), 1);
 
+        let running = stores.kept_jobs().unwrap().remove(0);
         let next = registry();
         resume_at(&next, &projects, |_| Starter::default(), PACE);
         // A reload follows no job twice.
@@ -2323,6 +2340,14 @@ mod jobs {
         assert_eq!(view["exit_code"], 0);
         assert_eq!(view["log"], "/home/sprite/.lg-runs/ab.log");
         assert_eq!(third.wait(id.as_str(), Duration::ZERO).await.unwrap(), view);
+
+        // A stop before cleanup leaves both rows. Only replay the keyed wake.
+        stores.keep_job(&running).unwrap();
+        let fourth = registry();
+        resume_at(&fourth, &projects, |_| Starter::default(), PACE);
+        assert_eq!(fourth.status(id.as_str()).unwrap(), view);
+        assert_eq!(stores.kept_jobs().unwrap(), Vec::new());
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
     }
 
     /// The bell of a side thread, which records each end.

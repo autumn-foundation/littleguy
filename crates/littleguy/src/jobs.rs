@@ -483,7 +483,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// None today: the bound is the one refusal of a new job.
+    /// Returns an error if the saved result cannot be read.
     #[cfg(feature = "project-sprite")]
     pub fn resume<F, Fut>(
         self: &Arc<Self>,
@@ -495,6 +495,28 @@ impl Jobs {
         F: FnOnce(Work) -> Fut,
         Fut: Future<Output = Option<Ended>> + Send + 'static,
     {
+        // A stop between saving the result and forgetting the running row
+        // leaves both. Replay only the keyed wake, never the remote poll.
+        if let Some(stores) = self.stores.get()
+            && let Some(result) = stores.job_result(&kept.id)?
+        {
+            let note = end_note(&entry);
+            if let Some(bell) = entry.waker.or_else(|| self.waker()) {
+                let about = end_message(
+                    &kept.id,
+                    &note,
+                    result["outcome"].as_str().unwrap_or("ended"),
+                    result["log"].as_str(),
+                );
+                let _ = bell.book(
+                    &format!("{}{}", littleguy_stores::kept_jobs::END_KEY, kept.call),
+                    &kept.id,
+                    &about,
+                );
+            }
+            self.forget(&kept.id);
+            return Ok(kept.id.clone());
+        }
         let resumed = Resumed {
             id: kept.id.clone(),
             started_ms: kept.started_ms,
@@ -654,14 +676,20 @@ impl Jobs {
             return;
         };
         tracing::info!(job = %id, outcome = %ended.outcome, "a job ended");
-        let log = ended.log.as_ref().map_or_else(String::new, |log| {
-            format!(" The project Sprite keeps the whole output in {log}.")
-        });
-        let about = format!(
-            "Background job {id}{note} ended: {}. Call job_status with this id to see its \
-             output.{log}",
-            ended.outcome
-        );
+        let about = end_message(&id, &note, &ended.outcome, ended.log.as_deref());
+        #[cfg(feature = "project-sprite")]
+        if let Some(stores) = self.stores.get() {
+            let result = lock(&self.registry)
+                .jobs
+                .get(&id)
+                .filter(|job| job.project.is_some())
+                .map(|job| view(id.as_str(), job, Some(&ended), now_ms()));
+            if let Some(result) = result
+                && let Err(error) = stores.save_job_result(&id, &result)
+            {
+                tracing::warn!(%error, job = %id, "a restart will lose this result");
+            }
+        }
         sender.send_replace(Some(ended));
         self.tell(&id, &key, waker, &about);
         // The wake is booked first. So a stop between the two tells twice at
@@ -676,26 +704,8 @@ impl Jobs {
         let Some(bell) = bell.or_else(|| self.waker()) else {
             return;
         };
-        let registry = lock(&self.registry);
-        let Some(job) = registry.jobs.get(id) else {
+        if lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen) {
             return;
-        };
-        if job.seen {
-            return;
-        }
-        // A side thread can run as soon as book sends the message. Save the
-        // result first, but never hold the registry lock across a store call.
-        #[cfg(feature = "project-sprite")]
-        let result = job
-            .project
-            .as_ref()
-            .map(|_| view(id.as_str(), job, job.end.borrow().as_ref(), now_ms()));
-        drop(registry);
-        #[cfg(feature = "project-sprite")]
-        if let (Some(stores), Some(result)) = (self.stores.get(), result)
-            && let Err(error) = stores.save_job_result(id, &result)
-        {
-            tracing::warn!(%error, job = %id, "a restart will lose this result");
         }
         let wake = bell
             .book(
@@ -916,6 +926,17 @@ fn view(id: &str, job: &Job, end: Option<&Ended>, now: i64) -> Value {
         }
     }
     view
+}
+
+/// The same wake message for a new or a recovered result.
+fn end_message(id: &JobId, note: &str, outcome: &str, log: Option<&str>) -> String {
+    let log = log.map_or_else(String::new, |log| {
+        format!(" The project Sprite keeps the whole output in {log}.")
+    });
+    format!(
+        "Background job {id}{note} ended: {outcome}. Call job_status with this id to see its \
+             output.{log}",
+    )
 }
 
 /// `value` in base 36, lower case.

@@ -148,6 +148,47 @@ fn a_rule_names_the_tools_that_it_can_meet() {
     }
 }
 
+/// The reader of calls and the check of a tool are two lists. A tool in only
+/// the first one would never get its reflex.
+#[test]
+fn each_call_that_makes_a_move_can_meet_its_rule() {
+    use serde_json::json;
+    let edits = json!({"edits": [{"path": "a"}]});
+    let script = json!({"runtime": "bash", "code": "rg route_gate"});
+    for (tool, input) in [
+        ("grep_files", json!({"pattern": "a"})),
+        ("read_file", json!({"path": "a"})),
+        ("project_read", json!({"path": "a"})),
+        ("editor_read", json!({"path": "a"})),
+        ("write_file", json!({"path": "a"})),
+        ("delete_file", json!({"path": "a"})),
+        ("project_edit", edits.clone()),
+        ("editor_edit", edits),
+        ("run_code", script.clone()),
+        ("start_job", script),
+        (
+            "editor_run",
+            json!({"command": "rg", "args": ["route_gate"]}),
+        ),
+    ] {
+        let moves = crate::moves::of_call(tool, &input);
+        assert!(moves.len() > 1, "{tool}");
+        for made in &moves[1..] {
+            let kind = match made {
+                Move::Searches(_) => "searches",
+                Move::Reads(_) => "reads",
+                Move::Edits(_) => "edits",
+                Move::Runs(_) => "runs",
+                Move::Calls(_) => "calls",
+            };
+            let when = one(&format!("move = '{kind}'"), "say = 'x'").when;
+            assert!(when.can_meet(tool), "{tool} {kind}");
+        }
+    }
+    let fails = one("move = 'fails'", "say = 'x'").when;
+    assert!(fails.can_meet("editor_run"));
+}
+
 #[test]
 fn an_ask_takes_its_arguments_from_the_call() {
     let reflex = one(

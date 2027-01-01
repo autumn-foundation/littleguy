@@ -268,7 +268,7 @@ impl When {
     /// search, so a reflex on searches never answers them.
     #[must_use]
     pub fn can_meet(&self, tool: &str) -> bool {
-        let script = matches!(tool, "run_code" | "start_job");
+        let script = matches!(tool, "run_code" | "start_job" | "editor_run");
         match self.kind {
             Kind::Searches => script || tool == "grep_files",
             Kind::Reads => matches!(tool, "read_file" | "project_read" | "editor_read"),

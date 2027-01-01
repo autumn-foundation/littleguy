@@ -627,7 +627,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("aaa")).unwrap();
         std::fs::write(
             dir.path().join("aaa").join(SKILL_FILE),
-            "---\nname: deploy\ndescription: Old.\ncategory: '|Ops''\\qa'\n---\nv0",
+            "---\nname: deploy\ndescription: Old.\ncategory: '|Ops''''\\qa'\n---\nv0",
         )
         .unwrap();
         write(dir.path(), "deploy", "New.", "v1", "owner").unwrap();
@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(shelf.invalid, []);
         assert_eq!(shelf.skills.len(), 1);
         assert_eq!(shelf.skills[0].body, "v1");
-        assert_eq!(shelf.skills[0].category.as_deref(), Some(r"|ops'\qa"));
+        assert_eq!(shelf.skills[0].category.as_deref(), Some(r"|ops''\qa"));
         assert!(!dir.path().join("aaa").exists());
     }
 

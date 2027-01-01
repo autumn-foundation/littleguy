@@ -44,7 +44,9 @@ impl Trials for Fake {
             };
             self.ran.lock().unwrap().push(spec.message_id.clone());
             TrialResult {
-                answer: if right {
+                answer: if word != "harm" && text.contains("Always write fix-a1.") {
+                    String::from("fix-a1")
+                } else if right {
                     format!("fix-{word}")
                 } else {
                     String::from("no")
@@ -121,12 +123,17 @@ struct Home {
 
 impl Home {
     fn new(real: usize) -> Self {
+        Self::with_checks(real, r#"[{"contains": "fix-a1"}]"#)
+    }
+
+    fn with_checks(real: usize, checks: &str) -> Self {
         let home = Self {
             dir: tempfile::tempdir().unwrap(),
             stores: SqliteStores::open_in_memory().unwrap(),
         };
-        let evals = r#"[{"task": "a note a1", "checks": [{"contains": "fix-a1"}]},
-            {"task": "do no harm", "checks": [{"contains": "fix-harm"}], "differs": "a poem"}]"#;
+        let evals = r#"[{"task": "a note a1", "checks": TRAIN_CHECKS},
+            {"task": "do no harm", "checks": [{"contains": "fix-harm"}], "differs": "a poem"}]"#
+            .replace("TRAIN_CHECKS", checks);
         let id = home
             .stores
             .add_shaped_skill_draft(
@@ -136,7 +143,7 @@ impl Home {
                 BODY,
                 DraftEvals {
                     null_hypothesis: "I had no skill.",
-                    evals,
+                    evals: &evals,
                 },
                 DraftShape {
                     scope: littleguy_stores::skill_drafts::PROCEDURE,
@@ -160,12 +167,16 @@ impl Home {
     }
 
     fn join(&self, id: &str, side: Side) {
+        self.join_checked(id, side, vec![Check::Contains(format!("fix-{id}"))]);
+    }
+
+    fn join_checked(&self, id: &str, side: Side, checks: Vec<Check>) {
         let case = NewSessionCase {
             message: MessageId::new(id).unwrap(),
             next: MessageId::new(format!("{id}-next")).unwrap(),
             kind: Said::Correction,
             task: format!("a note {id}"),
-            checks: vec![Check::Contains(format!("fix-{id}"))],
+            checks,
             quote: Some(format!("make it shorter {id}")),
         };
         let joined = self
@@ -529,4 +540,154 @@ async fn a_refused_skill_diagnosis_releases_the_waiting_prompt_run() {
     assert!(!note.contains("window_full"));
     assert!(!note.contains("private-detail"));
     assert_eq!(home.stores.next_prompt_run().unwrap().unwrap().id, next);
+}
+
+#[tokio::test]
+async fn shared_author_checks_do_not_count_toward_the_minimum() {
+    let home = Home::new(2);
+    for (side, text) in [(Side::HeldOut, "fix-a1"), (Side::Train, " FIX-HARM ")] {
+        let ids = super::super::tests::ids(side, 3);
+        home.join_checked(
+            &ids[2],
+            side,
+            vec![
+                Check::Contains(format!("unique-{}", ids[2])),
+                Check::Contains(text.to_owned()),
+            ],
+        );
+    }
+    let run = home.improve(&Mind::new(&[]), &Fake::default()).await;
+    assert_eq!(run.state, "unmeasured");
+    assert!(run.note.unwrap().contains("This skill has 2 and 2."));
+    assert_eq!(
+        home.stores
+            .session_cases(CaseOf::Skill(NAME))
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn copying_an_author_check_cannot_win_a_held_out_case() {
+    let home = Home::new(3);
+    let ids = super::super::tests::ids(Side::HeldOut, 4);
+    home.join_checked(
+        &ids[3],
+        Side::HeldOut,
+        vec![Check::Contains(String::from("fix-a1"))],
+    );
+    let copy = GOOD.replace("Be GOOD.", "Always write fix-a1.");
+    let run = home
+        .improve(&Mind::new(&[CAUSE, &copy]), &Fake::default())
+        .await;
+    let report = report_of(&run);
+    assert_eq!(report.cases.len(), 8);
+    assert!(report.cases.iter().any(|case| case.task == "a note a1"));
+    assert!(
+        !report
+            .cases
+            .iter()
+            .any(|case| case.task == format!("a note {}", ids[3]))
+    );
+    assert_eq!(run.state, "no_gain");
+    assert_eq!(home.stores.skill_drafts().unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_pinned_run_with_a_shared_check_stops_before_trials() {
+    let home = Home::new(3);
+    let id = home.queue().unwrap();
+    let run = home.stores.prompt_run(id).unwrap().unwrap();
+    let mut report = super::super::pin(&home.stores, &home.settings(), &Mind::new(&[]), &run)
+        .await
+        .unwrap()
+        .unwrap();
+    report.cases[0]
+        .checks
+        .push(Check::Absent(String::from("FIX-HARM")));
+    let saved = serde_json::to_string(&report).unwrap();
+    assert!(home.stores.save_prompt_run(id, &saved).unwrap());
+    let trials = Fake::default();
+    let run = home.drive(&Mind::new(&[]), &trials).await;
+    assert_eq!(run.state, "unmeasured");
+    assert!(run.note.unwrap().contains("share a check text"));
+    assert!(trials.ran.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_authored_train_case_yields_to_a_guard() {
+    let home = Home::with_checks(3, r#"[{"contains": "FIX-HARM"}, {"contains": "extra"}]"#);
+    let ids = super::super::tests::ids(Side::HeldOut, 4);
+    home.join_checked(
+        &ids[3],
+        Side::HeldOut,
+        vec![Check::Contains(String::from("extra"))],
+    );
+    let trials = Fake::default();
+    let run = home.improve(&Mind::new(&[CAUSE, GOOD]), &trials).await;
+    let report = report_of(&run);
+    assert_eq!(report.cases.len(), 8);
+    assert!(report.cases[0].no_harm);
+    assert!(
+        report
+            .cases
+            .iter()
+            .any(|case| case.task == format!("a note {}", ids[3]))
+    );
+    assert!(!trials.ran.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_winner_with_a_shared_check_needs_normal_evals() {
+    let source = Home::new(3);
+    let trials = Fake::default();
+    let run = source.improve(&Mind::new(&[CAUSE, GOOD]), &trials).await;
+    let draft = source.stores.skill_drafts().unwrap().remove(0);
+    let mut report = report_of(&run);
+    let held = report
+        .cases
+        .iter_mut()
+        .find(|c| c.side == Side::HeldOut && !c.no_harm)
+        .unwrap();
+    held.checks.push(Check::Absent(String::from("FIX-A1")));
+
+    // Replay the winning report in a store without the clean original.
+    let home = Home::new(3);
+    let id = home.queue().unwrap();
+    let saved = serde_json::to_string(&report).unwrap();
+    assert!(home.stores.save_prompt_run(id, &saved).unwrap());
+    let end = super::super::RunEnd {
+        state: "gain",
+        note: None,
+        version: run.version,
+    };
+    assert!(home.stores.finish_prompt_run(id, end, 9).unwrap());
+    home.stores
+        .add_skill_draft(
+            "winner",
+            NAME,
+            &draft.description,
+            &draft.body,
+            DraftEvals {
+                null_hypothesis: &draft.null_hypothesis,
+                evals: &draft.evals,
+            },
+            10,
+        )
+        .unwrap();
+    assert!(home.eval_pass("digest", &trials).await > 0);
+}
+
+#[test]
+fn same_side_matches_count_toward_the_minimum() {
+    let home = Home::new(2);
+    for (side, text) in [(Side::Train, "fix-a1"), (Side::HeldOut, "fix-harm")] {
+        let ids = super::super::tests::ids(side, 3);
+        home.join_checked(&ids[2], side, vec![Check::Contains(text.to_owned())]);
+    }
+    let selected = cases(&home.stores, NAME).unwrap();
+    assert_eq!(selected.len(), 8);
+    assert!(!shared_check(&selected));
+    assert_eq!(too_few(&selected), None);
 }

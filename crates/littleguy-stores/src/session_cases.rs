@@ -12,6 +12,8 @@
 //! A case that the owner drops leaves its message id and no words, so the
 //! same message never gives that skill another case.
 
+use std::collections::HashMap;
+
 use autumn_harvest_agent::AgentError;
 use littleguy_core::prompt_gate::Side;
 use littleguy_core::session_case::{Kind, MAX_KEPT, keeps_side, side};
@@ -319,6 +321,21 @@ impl SqliteStores {
                     |row| row.get(0),
                 )
                 .optional()?)
+        })
+    }
+
+    /// When the last look for cases of each kept skill ran, by the name of
+    /// the skill. A skill with no look has no entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_looks(&self) -> Result<HashMap<String, i64>, AgentError> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT skill, at_ms FROM session_looks WHERE draft = 0")?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 

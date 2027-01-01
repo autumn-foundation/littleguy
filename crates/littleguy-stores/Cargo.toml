@@ -160,6 +160,10 @@ name = "logs_fixture"
 required-features = ["self-debug"]
 
 [[example]]
+name = "looks_fixture"
+required-features = ["session-cases"]
+
+[[example]]
 name = "subthreads_fixture"
 required-features = ["subthreads"]
 
@@ -170,6 +174,10 @@ required-features = ["skills"]
 [[test]]
 name = "fetch_log_walks_once"
 required-features = ["self-debug"]
+
+[[test]]
+name = "skill_loads_walk_once"
+required-features = ["session-cases"]
 
 [[test]]
 name = "conversation_open"

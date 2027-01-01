@@ -392,6 +392,10 @@ impl Daemon {
             let Some(record) = self.claim(&stores, wait.take(), requester).await? else {
                 // No op waits, so no op is in flight.
                 self.op_words = None;
+                if matches!(self.workspace_check, super::WorkspaceCheck::AfterApproval) {
+                    let state = Box::pin(sqlite::state(&self.rt, self.assistant())).await?;
+                    Box::pin(self.check_workspace(state.as_ref())).await;
+                }
                 return Ok(None);
             };
             let id = record.id;

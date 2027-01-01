@@ -122,6 +122,7 @@ async fn the_background_flush_moves_versions_with_no_call() {
     span.insert("nanos".into(), 50_000_000.into());
     historical.insert("flush_interval".into(), span.into());
     let db = AletheiaDb::open(config).await.unwrap();
+    crate::aletheia::ready_on_fleet(&db).await.unwrap();
     let store = AletheiaStores::on_fleet(db, dir.path(), embedder(), TEST_HISTORY, 0)
         .await
         .unwrap();

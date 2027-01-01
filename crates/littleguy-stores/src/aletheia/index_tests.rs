@@ -488,3 +488,82 @@ fn only_a_save_that_ended_keeps_its_vector_files() {
     );
     assert!(!stay(1, 2, None), "no manifest covers the vectors");
 }
+
+#[tokio::test]
+async fn equal_episodes_do_not_hide_facts_after_a_restart() {
+    use super::tests::{add, remove, scope};
+    use autumn_harvest_agent::memory::MemoryStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let mut query = recall("box", vec![RecallKind::Fact]);
+    query.limit = 10;
+    let facts: Vec<_> = (0..8)
+        .map(|i| format!("fact {i} is of box {}", i % 3))
+        .collect();
+    for start in 0..=8 {
+        let mut config = fleet_template(256, TEST_HISTORY);
+        config.path = path.to_string_lossy().into_owned();
+        let db = AletheiaDb::open(config).await.unwrap();
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::new(256));
+        crate::aletheia::ready_on_fleet(&db).await.unwrap();
+        let store = AletheiaStores::on_fleet(db, &path, embedder, TEST_HISTORY, 0)
+            .await
+            .unwrap();
+        if start == 0 {
+            let edits = [add("Ada likes tea"), remove("Ada likes tea")]
+                .into_iter()
+                .chain(facts.iter().map(|fact| add(fact)));
+            for (n, edit) in edits.enumerate() {
+                store
+                    .apply(&scope(), edit, &EditKey::new(format!("f{n}")))
+                    .await
+                    .unwrap();
+            }
+            for n in 0..60 {
+                let id = format!("e{n}");
+                store
+                    .append(&log_scope(), &EditKey::new(&id), episode(&id, "ok"), 200)
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut found: Vec<_> = store
+            .recall(&query)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.text)
+            .collect();
+        found.sort();
+        assert_eq!(found, facts, "restart {start}");
+    }
+}
+
+/// Even without a fleet, restoring the temporal index can change the
+/// links between live vectors. Equal scores must not shuffle the hits.
+#[tokio::test]
+async fn a_plain_reopen_keeps_all_matching_episodes_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let mut query = recall("box", vec![RecallKind::Episode]);
+    query.limit = 50;
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    for n in 0..48 {
+        let id = format!("e{n}");
+        let entry = episode(&id, &format!("box {n}"));
+        store
+            .append(&log_scope(), &EditKey::new(id), entry, 200)
+            .await
+            .unwrap();
+    }
+    let before = store.recall(&query).await.unwrap();
+    assert_eq!(before.len(), 48);
+    drop(store);
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    assert_eq!(store.recall(&query).await.unwrap(), before);
+}

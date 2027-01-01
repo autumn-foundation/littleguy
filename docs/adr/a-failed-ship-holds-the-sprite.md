@@ -34,6 +34,14 @@ The hold uses the cap of `lapse_holds`: two minutes of awake time. A
 replica that is down then lets the Sprite pause, and the next wake holds
 again. The Verus proof of that kernel covers the cap.
 
+**A write that waits holds too** (2027-01-01). A ship can hang through
+several short wakes and count as no failure. On `harvest`, 12 KB of the
+tenant then waited for 110 minutes, with the decision above in place. So the
+watch also holds while bytes wait and the last complete ship is over a
+minute ago. The same cap applies. An idle file has no bytes that wait, so it
+holds nothing. The ships of a memory count no bytes, so there only a failure
+holds.
+
 ## Consequences
 
 - One failed ship costs some seconds of awake time, not a gap of hours.

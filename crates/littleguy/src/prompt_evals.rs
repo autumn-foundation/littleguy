@@ -633,6 +633,13 @@ pub async fn pass(
             "the skills changed during the run: start it again",
         );
     }
+    #[cfg(feature = "skill-improve")]
+    if run.kind == IMPROVE && improve::shared_check(&report.cases) {
+        return end(
+            unmeasured,
+            "train and held-out cases share a check text: start the run again",
+        );
+    }
     let subject = subject_of(stores, settings, brain, &run, &report)?;
     let mut step = Step {
         stores,
@@ -880,6 +887,16 @@ struct Step<'a> {
     now: fn() -> i64,
     done: Vec<PromptTrial>,
     report: Report,
+}
+
+/// A shorter skill cannot win on length alone if neither arm loaded it.
+fn loaded_on_holdout(done: &[PromptTrial], arm: &str) -> bool {
+    done.iter().any(|trial| {
+        (trial.arm == BASE || trial.arm == arm)
+            && trial.side == Side::HeldOut.label()
+            && trial.status == 0
+            && trial.skill_load.as_deref() == Some(LoadObservation::Succeeded.label())
+    })
 }
 
 impl Step<'_> {
@@ -1257,7 +1274,7 @@ impl Step<'_> {
                     no_harm: *no_harm,
                 })
                 .collect();
-            let judgement = if silent(&candidate.arm) {
+            let mut judgement = if silent(&candidate.arm) {
                 prompt_gate::judge(&[], self.run.trials, self.run.margin, 0, 0)
             } else {
                 prompt_gate::judge(
@@ -1268,6 +1285,12 @@ impl Step<'_> {
                     base.chars,
                 )
             };
+            if judgement.verdict == Verdict::Trim
+                && self.run.skill.is_some()
+                && !loaded_on_holdout(&self.done, &candidate.arm)
+            {
+                judgement.verdict = Verdict::NoGain;
+            }
             self.report.held_out.push(HeldOut {
                 arm: candidate.arm.clone(),
                 verdict: judgement.verdict.label().to_owned(),

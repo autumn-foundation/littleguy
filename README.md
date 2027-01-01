@@ -959,6 +959,14 @@ backend runs each call in a new microVM. The `process` backend runs code as
 a host process, so use it only for development.
 [ADR 0008](docs/adr/0008-sandbox-and-approvals.md) explains the design.
 
+The code finds the workspace files beside it, and its changes to them come
+back. A call takes 16 of them at most, and 1 MiB. In a larger workspace, the
+assistant names the files and folders that the code needs in `workspace`.
+Without it, the code runs with no workspace file, and the answer says so
+([ADR](docs/adr/a-run-brings-the-files-it-needs.md)). `start_job` takes
+`workspace` too, for 63 files at most. The `host` and `seatbelt` backends
+give `run_code` no workspace file.
+
 To stop approving code that only your own words led to:
 
 ```toml
@@ -2242,7 +2250,7 @@ thread off the list and keeps its turns.
 lg threads new "Sort the docs"   # opens a thread and prints its number
 lg chat --thread 1 "Start with the README"
 lg threads                       # each thread and what it does now
-lg threads show 1                # its turns
+lg threads show 1                # finished turns or first-turn status
 lg threads archive 1             # lg threads restore 1 brings it back
 ```
 

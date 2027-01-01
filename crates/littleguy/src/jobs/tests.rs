@@ -148,6 +148,7 @@ fn job(code: &str) -> StartJob {
         stdin: None,
         files: Vec::new(),
         env: BTreeMap::new(),
+        workspace: None,
         timeout_secs: None,
     }
 }
@@ -489,7 +490,7 @@ fn a_wait_ends_before_the_tool_timeout() {
 }
 
 #[test]
-fn ids_carry_the_start_in_base_36() {
+fn ids_carry_the_prefix_in_base_36() {
     assert_eq!(base36(0), "0");
     assert_eq!(base36(35), "z");
     assert_eq!(base36(36), "10");
@@ -674,4 +675,68 @@ async fn only_the_owner_listing_an_end_before_tell_prevents_the_wake() {
         f.jobs.tell(&id, "call-1", None, "done");
         assert_eq!(f.waker.booked.lock().unwrap().is_empty(), owner);
     }
+}
+
+#[cfg(feature = "project-sprite")]
+#[tokio::test]
+async fn sandbox_output_stays_out_of_the_sprite_result_cache() {
+    let f = fixture(1);
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    f.jobs.keep_in(Arc::clone(&stores));
+    let id = f.jobs.start("sandbox", job("a"), &[], None).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    assert_eq!(stores.job_result(&id).unwrap(), None);
+    let next = fixture(1);
+    next.jobs.keep_in(stores);
+    assert!(next.jobs.status(id.as_str()).is_err());
+}
+
+/// Regression: a workspace over the file limit of the sandbox made each job
+/// fail after its start, in the background.
+#[tokio::test]
+async fn a_job_starts_when_the_workspace_outgrew_the_sandbox() {
+    use autumn_harvest_agent::{RunId, Workspace, WorkspaceHandle};
+    let f = fixture(4);
+    f.gate.add_permits(8);
+    let mut workspace = Workspace::default();
+    for n in 0..835 {
+        workspace
+            .write(&format!("notes/{n}.md"), format!("note-{n};"))
+            .unwrap();
+    }
+    let start = Arc::clone(&tools(&f.jobs, &in_sandbox())[0]);
+    let call = async |id: &str, input: Value| {
+        let mut ctx = ToolContext::new(RunId::new("r"), id);
+        ctx.workspace = Some(WorkspaceHandle::new(workspace.clone()));
+        start.execute(input, &ctx).await
+    };
+
+    let started = call("c-1", json!({"runtime": "sh", "code": "main"}))
+        .await
+        .unwrap();
+    let note = started["note"].as_str().unwrap();
+    assert!(note.contains("no workspace file"), "{note}");
+    let view = f
+        .jobs
+        .wait(started["job"].as_str().unwrap(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(view["stdout"].as_str().unwrap().contains("main"), "{view}");
+
+    let named = json!({"runtime": "sh", "code": "main", "workspace": ["notes/7.md"]});
+    let started = call("c-2", named).await.unwrap();
+    assert!(started["note"].is_null(), "{started}");
+    let view = f
+        .jobs
+        .wait(started["job"].as_str().unwrap(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let stdout = view["stdout"].as_str().unwrap();
+    assert!(stdout.contains("note-7;"), "{stdout}");
+    assert!(!stdout.contains("note-8;"), "{stdout}");
+
+    let folder = json!({"runtime": "sh", "code": "main", "workspace": ["notes"]});
+    let refused = call("c-3", folder).await.unwrap_err();
+    assert!(refused.message().contains("do not fit"), "{refused}");
 }

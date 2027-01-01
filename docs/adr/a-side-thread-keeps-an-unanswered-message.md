@@ -68,7 +68,7 @@ without it says only that the last turn failed.
 
 - `SubthreadEntry` has two new fields, `queued` and `unanswered`. They are left
   out at zero, so an older client reads the list as before. zerg can show them.
-- Schema 59 adds the key of the last turn to a thread, and the error to a
+- Schema 61 adds the key of the last turn to a thread, and the error to a
   message. A message that got lost before the upgrade does not come back.
 - A message that the owner types in a thread shows its error at once, as
   before. It is not a row of the queue, so it does not stay.

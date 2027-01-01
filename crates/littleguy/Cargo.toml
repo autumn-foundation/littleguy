@@ -50,7 +50,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.11", optional = true }
 similar = { version = "2", optional = true }
-# The index reflex waits for a few answers at once.
+# A reflex waits for a few answers at once.
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -58,6 +58,8 @@ tower = { version = "0.5", optional = true, default-features = false, features =
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio-util = { version = "0.7", optional = true }
+# Select the gzip backend for autumn-web WAL segments even without Camel.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 base64 = { version = "0.23", optional = true }
 autumn-plugin-markstream = "0.5"
 opentelemetry = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "logs"] }
@@ -139,7 +141,7 @@ notes = ["search-notes", "littleguy-stores/notes"]
 # `grep_files`: the assistant finds the lines of its workspace that match a pattern.
 grep-files = ["littleguy-tools/grep-files"]
 # The `run_code` tool and `[sandbox]`.
-sandbox = ["autumn-harvest/sandbox-activities", "autumn-harvest-agent/sandbox", "dep:tokio-util"]
+sandbox = ["autumn-harvest/sandbox-activities", "autumn-harvest-agent/sandbox", "dep:tokio-util", "dep:base64"]
 # `[scripts]`: `propose_script`, `run_script` and the Scripts tab. The owner
 # accepts a script once, and a tick may run it (ADR 0046). Needs `sandbox`.
 scripts = ["sandbox", "littleguy-stores/scripts", "dep:sha2", "dep:tokio-util"]
@@ -356,11 +358,13 @@ shelf = ["gate"]
 # `mode = "enforce"` turns the gate on, and the owner undoes a step from
 # an approval card or with `lg undo` (ADR `the-owner-undoes-a-step`).
 reversibility = []
-# `lg reflexes` and the Reflexes page: each reflex, which adds a short text
-# to the result of a tool call, with its switch and whether the text
-# changes what the assistant does. One task in four is held back to see
-# that (ADR `a-reflex-answers-a-move`). `index-reflex` is the first one.
-reflexes = ["littleguy-stores/reflexes"]
+# `[[reflex]]`, `lg reflexes` and the Reflexes page: a reflex notices what
+# the assistant does, such as a search of the code for a name, and adds a
+# short text to the result: the name of a skill, a fixed text, or the
+# answer of a tool that only reads. Each one has a switch, and one task in
+# four is held back to see whether the text changes anything (ADR
+# `a-reflex-answers-a-move`).
+reflexes = ["littleguy-stores/reflexes", "dep:futures-util"]
 # `lg sources` and the Sources page: the hosts that `web_fetch` read in a
 # window, from the fetch log, the most pages first, with the pages that
 # came back thin, and whether a browser would help (ADR
@@ -517,9 +521,10 @@ project-sprite = ["projects", "dep:reqwest_13", "reqwest_13/json", "reqwest_13/s
 # A `grep` or an `rg` for a symbol in `run_code` with `project` gets what
 # the shared index knows about that symbol: its place, its callers, its
 # tests and its past failures. The index is the `index-read` server of
-# `[[mcp.server]]` (ADR `a-code-search-asks-the-index`). Needs
-# `reflexes`, `project-sprite` and `mcp`.
-index-reflex = ["reflexes", "project-sprite", "mcp", "dep:futures-util"]
+# `[[mcp.server]]` (ADR `a-code-search-asks-the-index`). A `[[reflex]]`
+# with the name `index` takes its place. Needs `reflexes`,
+# `project-sprite` and `mcp`.
+index-reflex = ["reflexes", "project-sprite", "mcp"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships
 # with the runtime to a directory or an S3-compatible store, and comes
@@ -528,7 +533,7 @@ index-reflex = ["reflexes", "project-sprite", "mcp", "dep:futures-util"]
 # It needs the `sqlite` backend of autumn-web. The plugin of `camel` then
 # needs it too. With `aletheia`, the memory directory ships as generations
 # on the fleet of the AletheiaDB plugin (ADR `aletheiadb-memory-is-durable`).
-durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "autumn-plugin-aletheiadb?/fleet", "dep:tokio-util"]
+durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "autumn-plugin-aletheiadb?/fleet", "dep:flate2", "dep:tokio-util"]
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }

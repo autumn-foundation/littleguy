@@ -638,6 +638,7 @@ fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "skill-catalog",
         ),
         (config.gate.is_some(), "[gate]", "gate"),
+        (!config.reflex.is_empty(), "[[reflex]]", "reflexes"),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -915,6 +916,11 @@ mod tests {
             "owner = \"mark\"\n[gate]\nbackend = \"words\"",
             "[gate]",
             "gate",
+        ),
+        (
+            "owner = \"mark\"\n[[reflex]]\nname = \"a\"\nwhen = { move = \"fails\" }\nthen = { skill = \"b\" }",
+            "[[reflex]]",
+            "reflexes",
         ),
         (
             "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",

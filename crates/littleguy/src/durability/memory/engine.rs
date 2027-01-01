@@ -3,8 +3,8 @@
 //! The fleet asks for a snapshot of the memory every `rpo_secs`.
 //! [`AletheiaDbEngine`] makes a backup of the whole memory for each one, and
 //! drops it when the log did not move. [`MemoryEngine`] reads the position
-//! of the log first, and gives the kept backup again. Each other call goes
-//! to the inner engine.
+//! of the log first, and gives the kept backup again. On open it checks the restored vector index
+//! before returning the handle.
 
 use std::path::{Path, PathBuf};
 
@@ -72,7 +72,16 @@ impl FleetEngine for MemoryEngine {
         path: &Path,
         epoch: Option<FencingToken>,
     ) -> Result<AletheiaDb, FleetError> {
-        self.0.open(key, path, epoch).await
+        let db = self.0.open(key, path, epoch).await?;
+        // Fail before the fleet caches the handle: the caller can then
+        // set damaged index files aside and retry the open.
+        littleguy_stores::aletheia::ready_on_fleet(&db)
+            .await
+            .map_err(|error| FleetError::Io {
+                op: "open the memory vector index",
+                detail: error.to_string(),
+            })?;
+        Ok(db)
     }
 
     fn close(&self, handle: &AletheiaDb) {

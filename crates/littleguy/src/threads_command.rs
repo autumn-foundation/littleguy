@@ -21,7 +21,7 @@ pub enum ThreadsCommand {
         #[command(flatten)]
         model: crate::thread_picker::ModelFlags,
     },
-    /// Print the conversation of a side thread.
+    /// Print the status, model choice and conversation of a side thread.
     Show {
         /// The number of the thread, from `lg threads`.
         thread: SubthreadId,

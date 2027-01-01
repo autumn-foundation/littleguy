@@ -1,0 +1,127 @@
+# Every part of littleguy on one laptop, with no fleet and no control plane
+# (ADR `everything-runs-on-a-laptop`). `cargo xtask laptop` builds lg with
+# all features and starts it on this file, on Linux and on a Mac.
+#
+# A new section of `lg.toml` goes here. A test fails until it does. A part
+# that cannot start here belongs in the project that it serves, behind a
+# general extension point of littleguy.
+#
+# Each value is a stand-in. Copy `lg.toml.example`, not this file.
+owner = "laptop"
+window = 40
+clock = true
+steady_window = true
+mask_tool_results_over = 1000
+max_request_bytes = 600000
+max_steps = 50
+system = "You are an assistant on a laptop."
+
+[user]
+about = "I work on a laptop."
+
+[model]
+provider = "offline"
+
+[runs]
+keep_days = 30
+
+[memory]
+enabled = true
+
+[brief]
+schedule = "0 7 * * 1-5"
+
+[heartbeat]
+every_minutes = 60
+
+[tools]
+
+[permissions]
+unattended = ["workspace"]
+
+[approvals]
+
+[flow]
+
+[plan]
+
+[compaction]
+
+[research]
+
+[refine]
+
+[council]
+
+[gate]
+
+[skills]
+
+[[reflex]]
+name = "build-fails"
+when = { move = "fails", command = "make *" }
+then = { say = "Read the first error, not the last one." }
+expect = { move = "edits" }
+
+[reversibility]
+mode = "shadow"
+
+[sandbox]
+backend = "host"
+network = true
+
+[jobs]
+
+[disk]
+
+[editor]
+
+[ui]
+
+[hooks]
+bind = "127.0.0.1:0"
+token_env = "LG_HOOK_TOKEN"
+owner_token_env = "LG_OWNER_HOOK_TOKEN"
+
+[discord]
+
+[slack]
+
+[san_mateo]
+
+[[san_mateo.integration]]
+key = "google"
+provider = "google"
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[[san_mateo.integration]]
+key = "patches"
+provider = "github"
+
+[google]
+integration = "google"
+
+[api]
+integrations = ["github"]
+
+[patches]
+integration = "patches"
+repo = "example/repo"
+
+[[camel.route]]
+id = "inbox"
+from = "timer:inbox?period=900000"
+prompt = "Look at the inbox."
+
+[mcp]
+
+[durability]
+
+[durability.replica]
+path = "/tmp/lg-laptop-replica"
+
+[telemetry]
+endpoint = "http://127.0.0.1:9/otlp"

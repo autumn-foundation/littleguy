@@ -181,6 +181,39 @@ async fn a_project_sprite_gives_jobs_and_a_wake_with_no_jobs_section() {
     assert!(daemon.kit.job_waker(&config).unwrap().is_some());
 }
 
+#[cfg(feature = "project-sprite")]
+#[tokio::test]
+async fn saved_results_need_no_configured_sprite_or_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lg.db");
+    let mut config = config();
+    config.tools.plans = true;
+    let open = || {
+        Daemon::open_with(
+            &path,
+            &config,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+            Extras::default(),
+        )
+        .unwrap()
+    };
+    let id = crate::jobs::JobId::new("older-1");
+    let result = serde_json::json!({"state":"ended", "stdout":"ok"});
+    open()
+        .kit
+        .stores()
+        .unwrap()
+        .save_job_result(&id, "call", &result)
+        .unwrap();
+    let mut daemon = open();
+    #[cfg(feature = "followups")]
+    assert!(daemon.kit.job_waker(&config).unwrap().is_some());
+    let jobs = daemon.kit.jobs_of(&config, None).unwrap();
+    assert_eq!(jobs.status(id.as_str()).unwrap(), result);
+}
+
 /// The daemon gives `run_code` the index of the owner (ADR
 /// `a-code-search-asks-the-index`): the search runs on the project Sprite,
 /// its result stays, and the answer comes beside it.
@@ -228,7 +261,9 @@ async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
     );
     let code = guard.run_code().unwrap();
     // The first op that is not held back.
-    let run = crate::reflexes::measure::tests::runs(1, 0).0.remove(0);
+    let run = crate::reflexes::measure::tests::runs("index", 1, 0)
+        .0
+        .remove(0);
     let run = &run;
     let search = |script: &'static str, call: &'static str| {
         let code = &code;

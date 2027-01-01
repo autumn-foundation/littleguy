@@ -4563,6 +4563,7 @@ dependencies = [
  "camel-core",
  "chrono",
  "clap",
+ "flate2",
  "form_urlencoded",
  "fs4",
  "futures-util",

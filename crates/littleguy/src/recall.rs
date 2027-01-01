@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use littleguy_core::config::GateConfig;
 use littleguy_core::gate::{self, Gate, Kind, Question};
+use littleguy_core::refusal::as_refusal;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::gate_log::Load;
 
@@ -685,11 +686,11 @@ pub fn tool(
             let refresh = refresh.clone();
             let filter = filter.clone();
             async move {
-                let recall = parse(&input, &scope)?;
+                let recall = parse(&input, &scope).map_err(as_refusal)?;
                 if let Some(refresh) = &refresh {
                     refresh.refresh().await;
                 }
-                let hits = stores.recall(&recall).await?;
+                let hits = stores.recall(&recall).await.map_err(as_refusal)?;
                 let filtered = filter.apply(&recall.query, hits).await;
                 Ok(filtered_reply(&filtered))
             }

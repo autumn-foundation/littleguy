@@ -28,7 +28,7 @@ use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Verdict;
 use littleguy_core::mutant_plan::{self, ArmReport};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::mutant_runs::{MutantEnding, MutantRun, RunState, Start};
+use littleguy_stores::mutant_runs::{MutantBuild, MutantEnding, MutantRun, RunState, Start};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
@@ -469,6 +469,23 @@ struct Progress {
 }
 
 impl Progress {
+    /// The start of a new run that builds as `build`.
+    fn starting(build: MutantBuild) -> Self {
+        Self {
+            frugal: build.frugal,
+            small: build.small,
+            ..Self::default()
+        }
+    }
+
+    /// How the next step builds.
+    const fn build(&self) -> MutantBuild {
+        MutantBuild {
+            frugal: self.frugal,
+            small: self.small,
+        }
+    }
+
     /// What the status says of the run.
     fn note(&self) -> String {
         if self.picked == 0 {
@@ -734,6 +751,10 @@ impl Progress {
                 self.prepared = false;
                 String::from("the project Sprite lost the mutant folder")
             }
+            StepError::Memory(why) if !begun.first => format!(
+                "the machine of the project ran out of memory, though this build fitted before. \
+                 Another build probably ran beside it: {why}"
+            ),
             StepError::Memory(why) => format!(
                 "the build needs more memory than the project Sprite has, even with one compiler: \
                  {why}"
@@ -752,7 +773,7 @@ impl Progress {
 /// Runs the steps of `run` from its saved progress, and judges it. A run of
 /// the small build says so first, since a long reason is cut at its end.
 async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) -> Result<Measured> {
-    let mut progress = saved(stores, run.id)?;
+    let mut progress = saved(stores, run)?;
     let measured = walk(stores, settings, run, &mut progress).await?;
     Ok(match measured {
         Measured::Ended(mut ending) if progress.small => {
@@ -760,7 +781,15 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
             ending.reason = format!("{SMALL}{gap}{}", ending.reason);
             Measured::Ended(ending)
         }
-        measured => measured,
+        Measured::Superseded => {
+            tracing::info!(
+                run = run.id,
+                progress = %progress.note(),
+                "a new commit superseded a mutant run"
+            );
+            Measured::Superseded
+        }
+        measured @ Measured::Ended(_) => measured,
     })
 }
 
@@ -825,13 +854,22 @@ async fn walk(
             Err(StepError::Away(why)) => {
                 anyhow::bail!("{}", settings.projects.redact_text(&why));
             }
-            Err(error) => match progress.fail(error, begun) {
-                Ok(why) => {
-                    let why = settings.projects.redact_text(&why);
-                    tracing::warn!(run = run.id, %why, "a mutant step failed");
+            Err(error) => {
+                let build = progress.build();
+                let failed = progress.fail(error, begun);
+                // Each push starts a new run. It must not take the memory of
+                // the machine again to learn the same.
+                if progress.build() != build {
+                    stores.keep_mutant_build(&run.project, progress.build(), now_ms())?;
                 }
-                Err(end) => return Ok(end),
-            },
+                match failed {
+                    Ok(why) => {
+                        let why = settings.projects.redact_text(&why);
+                        tracing::warn!(run = run.id, %why, "a mutant step failed");
+                    }
+                    Err(end) => return Ok(end),
+                }
+            }
         }
         if !save(progress, advanced)? {
             return Ok(Measured::Superseded);
@@ -849,13 +887,15 @@ fn stopped(progress: &Progress, why: &str) -> Measured {
     }
 }
 
-/// The saved progress of the run `id`. Text that does not read starts again.
-fn saved(stores: &SqliteStores, id: i64) -> Result<Progress> {
-    let Some(text) = stores.mutant_progress(id)? else {
-        return Ok(Progress::default());
+/// The saved progress of `run`. Text that does not read starts again. A run
+/// with no progress starts with the build that fitted in an earlier run.
+fn saved(stores: &SqliteStores, run: &MutantRun) -> Result<Progress> {
+    let Some(text) = stores.mutant_progress(run.id)? else {
+        let build = stores.mutant_build(&run.project, now_ms())?;
+        return Ok(Progress::starting(build));
     };
     Ok(serde_json::from_str(&text).unwrap_or_else(|error| {
-        tracing::warn!(%error, run = id, "the progress of a mutant run does not read");
+        tracing::warn!(%error, run = run.id, "the progress of a mutant run does not read");
         Progress::default()
     }))
 }

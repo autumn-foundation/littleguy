@@ -209,6 +209,46 @@ pub(crate) struct Search {
     pub as_of: Option<AletheiaTime>,
 }
 
+const fn small_memory(total_nodes: usize) -> bool {
+    total_nodes <= super::recall::MAX_SEARCH
+}
+
+/// A restored HNSW graph can miss hits even when asked for every vector
+/// (#836). Bound the scan by the total node count, an O(1) check. Sort
+/// before projecting nodes so only the best k need their JSON fields.
+fn exact(
+    engine: &aletheiadb::AletheiaDB,
+    search: &Search,
+) -> Result<Vec<SimilarityHit>, aletheiadb::Error> {
+    use aletheiadb::core::vector::cosine_similarity;
+
+    let mut scored = Vec::new();
+    for label in super::reembed::EMBEDDED {
+        if search.label.is_some_and(|only| only != label) {
+            continue;
+        }
+        for node in engine.get_nodes_by_label(label) {
+            if let Some(vector) = node
+                .properties
+                .get(EMBEDDING)
+                .and_then(PropertyValue::as_vector)
+            {
+                let score = cosine_similarity(&search.embedding, vector)?;
+                scored.push((node, score));
+            }
+        }
+    }
+    scored.sort_unstable_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.id.cmp(&b.id)));
+    Ok(scored
+        .into_iter()
+        .take(search.k)
+        .map(|(node, score)| SimilarityHit {
+            node: plain(&node),
+            score,
+        })
+        .collect())
+}
+
 /// The client of AletheiaDB, with each call counted.
 #[derive(Debug)]
 pub(crate) struct Db {
@@ -275,7 +315,20 @@ impl Db {
     /// The nodes closest to `search`, closest first, counted. It answers as
     /// [`AletheiaDb::semantic_search`] does, but each node is [`plain`].
     pub(crate) async fn semantic_search(&self, search: Search) -> DbResult<Vec<SimilarityHit>> {
+        self.search(search, false).await
+    }
+
+    /// Search live vectors exactly in small memories, including those
+    /// whose index was already incomplete before this open.
+    pub(super) async fn recall_search(&self, search: Search) -> DbResult<Vec<SimilarityHit>> {
+        self.search(search, true).await
+    }
+
+    async fn search(&self, search: Search, exact_if_small: bool) -> DbResult<Vec<SimilarityHit>> {
         let run = self.inner.with_engine("semantic_search", move |engine| {
+            if exact_if_small && search.as_of.is_none() && small_memory(engine.node_count()) {
+                return exact(engine, &search);
+            }
             let mut query = SimilarityQuery::from_embedding(search.embedding)
                 .k(search.k)
                 .property(EMBEDDING);
@@ -702,6 +755,12 @@ mod tests {
     use super::super::graph::find_all;
     use super::super::tests::{add, embedder, replace, scope, store};
     use super::*;
+
+    #[test]
+    fn exact_search_has_a_total_node_budget() {
+        assert!(small_memory(4_096));
+        assert!(!small_memory(4_097));
+    }
 
     /// The guards of the test holder that are alive.
     static LIVE: AtomicU64 = AtomicU64::new(0);

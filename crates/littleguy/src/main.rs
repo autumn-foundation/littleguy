@@ -136,7 +136,7 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
-#[cfg(feature = "index-reflex")]
+#[cfg(feature = "reflexes")]
 mod reflexes;
 mod request_parts;
 #[cfg(feature = "research")]
@@ -690,7 +690,7 @@ enum RefineCommand {
         /// The file with the whole new text of `system`.
         file: PathBuf,
     },
-    /// List the prompt runs, newest first, and the size of the next run.
+    /// List prompt and skill improvement runs, newest first, and size the next prompt run.
     Runs,
     /// Print one prompt run: its causes, edits, verdicts and trials.
     Run {
@@ -3281,6 +3281,13 @@ async fn close_files<F: Clone + Send + Sync>(durable: Arc<OpenFiles<F>>) -> Opti
 }
 
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(&socket).with_context(|| {
+        format!(
+            "invalid --socket path {}: choose a shorter Unix socket path",
+            socket.display()
+        )
+    })?;
     let folder = config_folder(args.config.as_deref(), env);
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
@@ -3408,7 +3415,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
 /// Sends one request and prints the answer.
 async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     let response = client::send(socket, request).await?;
-    let (text, ok) = client::render(&response);
+    let (text, ok) = client::render_for(socket, request, &response).await;
     out::line(&text)?;
     Ok(ok)
 }
@@ -4542,6 +4549,21 @@ mod tests {
         assert_eq!(
             tick_window_note(None, Some("vendor/small"), Some(&listed)),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_rejects_a_long_socket_before_loading_the_config() {
+        let args = serve_args(&["lg", "serve", "--config", "/missing/lg.toml"]);
+        let socket = PathBuf::from("x".repeat(256));
+        let error = serve(socket.clone(), args, &Env::default())
+            .await
+            .unwrap_err();
+        let note = error.to_string();
+        assert!(
+            note.contains("--socket") && note.contains(&socket.display().to_string()),
+            "{note}"
         );
     }
 

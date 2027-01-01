@@ -149,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 59;
+pub const SCHEMA_VERSION: i64 = 61;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -242,6 +242,15 @@ CREATE TABLE IF NOT EXISTS kept_answers (
     tries    INTEGER NOT NULL DEFAULT 0,
     next_ms  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mirror_changes (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    kind  TEXT NOT NULL,
+    name  TEXT NOT NULL,
+    text  TEXT,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mirror_changes_kind ON mirror_changes(scope, kind, id);
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     title      TEXT NOT NULL,
@@ -621,6 +630,13 @@ CREATE TABLE IF NOT EXISTS kept_jobs (
     seat       INTEGER NOT NULL,
     started_ms INTEGER NOT NULL
 );
+-- Version 59 (ADR `background-jobs`): the results that wakes can read.
+CREATE TABLE IF NOT EXISTS job_results (
+    id INTEGER PRIMARY KEY,
+    job TEXT NOT NULL UNIQUE,
+    wake_key TEXT NOT NULL,
+    result TEXT NOT NULL
+);
 -- Version 55 (ADR `fresh-eyes-before-a-pr`): the reviews of the pushed
 -- branches, with what `eg risk` measured.
 CREATE TABLE IF NOT EXISTS change_reviews (
@@ -680,6 +696,14 @@ CREATE TABLE IF NOT EXISTS mutant_run_starts (
 CREATE TABLE IF NOT EXISTS mutant_progress (
     run_id     INTEGER PRIMARY KEY,
     progress   TEXT NOT NULL
+);
+-- Version 60 (ADR `mutants-run-in-shards`): the build that fits in the
+-- memory of the machine that builds the project.
+CREATE TABLE IF NOT EXISTS mutant_builds (
+    project    TEXT PRIMARY KEY,
+    frugal     INTEGER NOT NULL,
+    small      INTEGER NOT NULL,
+    learned_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -931,8 +955,8 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-/// `kept_jobs` is not copied for that reason too. A move then loses the
-/// alert of a job that runs at that moment.
+/// `kept_jobs` and `job_results` stay behind for that reason too. A move
+/// loses the alert of a running job and the results of ended jobs.
 /// `reflex_log` and `reflex_switches` are not copied. Each search changes a
 /// row after the copy. A reflex is then measured again from zero.
 /// `note_marks` and `note_priors` are not copied. A prior only serves the
@@ -942,6 +966,7 @@ impl From<rusqlite::Error> for StoreError {
 const TABLES: &[&str] = &[
     "memory_scopes",
     "memory_edits",
+    "mirror_changes",
     "episode_logs",
     "sent_reports",
     "episode_clears",
@@ -1014,6 +1039,8 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
+    #[cfg(feature = "aletheia")]
+    mirror_scopes: Arc<std::sync::Mutex<Option<(String, String)>>>,
     source: Arc<Source>,
     /// The side thread that uses these stores, or none for the main chat.
     /// It only scopes the approvals ([`approvals`]).
@@ -1077,6 +1104,8 @@ impl SqliteStores {
                 path,
                 kept: KeptConnection::default(),
             }),
+            #[cfg(feature = "aletheia")]
+            mirror_scopes: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -1132,6 +1161,8 @@ impl SqliteStores {
         prepare(&conn)?;
         Ok(Self {
             source: Arc::new(Source::Held(Mutex::new(conn))),
+            #[cfg(feature = "aletheia")]
+            mirror_scopes: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -2052,7 +2083,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "last_turn_failed",
         "INTEGER NOT NULL DEFAULT 0",
     ),
-    // Version 59 (ADR `a-side-thread-keeps-an-unanswered-message`): the
+    // Version 61 (ADR `a-side-thread-keeps-an-unanswered-message`): the
     // message of the last turn, and why a message got no answer.
     ("subthreads", "turn_key", "TEXT"),
     ("subthread_asks", "error", "TEXT"),

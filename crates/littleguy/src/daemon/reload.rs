@@ -445,12 +445,29 @@ impl Kit {
         merge
     }
 
+    #[cfg(feature = "aletheia")]
+    fn configure_capture(&self, record: &SqliteStores) {
+        if !self.is_seated() {
+            let owner = self.config.owner.as_str();
+            let enabled = self.config.memory.enabled
+                && (self.aletheia.is_some() || self.memory_down.is_some());
+            record.set_mirror_scopes(enabled.then(|| {
+                (
+                    crate::mirror::plans_scope(owner),
+                    crate::mirror::skills_scope(owner),
+                )
+            }));
+        }
+    }
+
     /// The memory store. It opens at the first call.
     pub(super) fn stores(&mut self) -> Result<Arc<SqliteStores>> {
         if let Some(stores) = &self.stores {
             return Ok(Arc::clone(stores));
         }
         let stores = crate::memory::open(&self.db, self.tenant.as_deref())?;
+        #[cfg(feature = "aletheia")]
+        self.configure_capture(&stores);
         self.stores = Some(Arc::clone(&stores));
         Ok(stores)
     }
@@ -1152,19 +1169,24 @@ impl Kit {
         self.is_seated() || (cfg!(feature = "followups") && config.tools.plans)
     }
 
-    /// Whether a project has a project Sprite, where a job runs with no
-    /// `[jobs]` section.
-    #[cfg(feature = "jobs")]
-    #[cfg_attr(
-        not(feature = "project-sprite"),
-        expect(clippy::unused_self, reason = "this build has no project Sprites")
-    )]
+    /// A configured Sprite can run jobs. Saved results remain readable
+    /// even after the last Sprite is removed.
+    #[cfg(all(feature = "jobs", feature = "project-sprite"))]
+    fn jobs_on_sprites(&mut self) -> bool {
+        // Probing for old results must not create a fresh memory file.
+        self.sprite_projects.is_some()
+            || ((self.stores.is_some()
+                || self.tenant.is_some()
+                || crate::memory::path_for(&self.db).is_file())
+                && self
+                    .stores()
+                    .is_ok_and(|stores| stores.has_job_results().unwrap_or(false)))
+    }
+
+    #[cfg(all(feature = "jobs", not(feature = "project-sprite")))]
+    #[expect(clippy::unused_self, reason = "this build has no project Sprites")]
     const fn jobs_on_sprites(&self) -> bool {
-        #[cfg(feature = "project-sprite")]
-        let sprites = self.sprite_projects.is_some();
-        #[cfg(not(feature = "project-sprite"))]
-        let sprites = false;
-        sprites
+        false
     }
 
     /// The background jobs of `config`, when it has a `[jobs]` section and
@@ -1217,7 +1239,7 @@ impl Kit {
     #[cfg(all(feature = "jobs", feature = "project-sprite"))]
     fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
         // The main chat keeps and follows the jobs of each side thread.
-        if self.sprite_projects.is_none() || self.is_seated() {
+        if self.is_seated() {
             return;
         }
         if !jobs.is_kept() {
@@ -1230,10 +1252,10 @@ impl Kit {
             }
         }
         // A command that opens the daemon with no async runtime runs no job.
-        if let Some(projects) = &self.sprite_projects
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            crate::projects::sprite_jobs::resume(jobs, projects, |seat| self.starter_of(seat));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::projects::sprite_jobs::resume(jobs, self.sprite_projects.as_ref(), |seat| {
+                self.starter_of(seat)
+            });
         }
     }
 
@@ -1424,11 +1446,45 @@ impl Kit {
                     waker: self.thread_bell(),
                 }),
             #[cfg(feature = "index-reflex")]
-            index: crate::reflexes::index::Index::of(tools, &self.untrusted).map(Arc::new),
+            index: crate::reflexes::index::Index::of(tools, &self.untrusted)
+                .filter(|_| super::reflexes::index_is_built_in(&config.reflex))
+                .map(Arc::new),
             #[cfg(feature = "index-reflex")]
             measure: crate::reflexes::measure::Measure::new(self.stores.clone()),
+            #[cfg(feature = "reflexes")]
+            book: None,
             live: Arc::clone(&self.live),
         }
+    }
+
+    /// The reflexes of `config` over `tools`, before the catalog hides any
+    /// (ADR `a-reflex-answers-a-move`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store, which holds their switches,
+    /// does not open.
+    #[cfg(feature = "reflexes")]
+    fn reflexes(
+        &mut self,
+        config: &Config,
+        tools: &[Arc<dyn autumn_harvest_agent::Tool>],
+    ) -> Result<Option<Arc<crate::reflexes::Book>>> {
+        if config.reflex.is_empty() {
+            return Ok(None);
+        }
+        let measure = crate::reflexes::measure::Measure::new(Some(self.stores()?));
+        let repos = config
+            .projects
+            .iter()
+            .flat_map(|projects| &projects.projects)
+            .map(|project| (project.name.clone(), project.repo.clone()))
+            .collect();
+        let book =
+            crate::reflexes::Book::new(&config.reflex, tools, repos, measure, &self.untrusted);
+        #[cfg(feature = "skills")]
+        let book = book.map(|book| book.with_skills(&self.skills_dir));
+        Ok(book.map(Arc::new))
     }
 
     /// Sets the configured block sizes, for new scopes and the stored ones.
@@ -1551,9 +1607,21 @@ impl Kit {
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
+        #[cfg(feature = "reflexes")]
+        let book = self.reflexes(config, tools.all())?;
         let guard = approvals
             .is_some()
             .then(|| self.guard(config, flow, runtime, always, tools.all()));
+        // The guard adds `run_code` after the other tools.
+        #[cfg(feature = "reflexes")]
+        let guard = guard.map(|guard| crate::guard::Guard {
+            book: book.clone(),
+            ..guard
+        });
+        // The reflexes wrap the tools before the catalog, so a call through
+        // a meta tool gets them too.
+        #[cfg(feature = "reflexes")]
+        let tools = tools.reflexed(book.as_ref());
         let approver = config.approvals.approver.clone();
         // The main chat warns once for the threads too.
         if !self.is_seated() {
@@ -2092,6 +2160,10 @@ impl Daemon {
             self.refine = built.refine;
         }
         let old = std::mem::replace(&mut self.kit.config, config);
+        #[cfg(feature = "aletheia")]
+        if let Some(record) = &self.kit.stores {
+            self.kit.configure_capture(record);
+        }
         // Two reloads can come before the engine reads the profile again.
         // The engine then still runs on the first config.
         self.profile_read.get_or_insert_with(|| Box::new(old));

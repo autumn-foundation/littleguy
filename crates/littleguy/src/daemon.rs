@@ -630,11 +630,9 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
-    // The tools whose table cell the waivers lower.
-    #[cfg(feature = "reversibility")]
-    let waived = reversibility::waived_tools(config, tools.all());
-    #[cfg(not(feature = "reversibility"))]
-    let waived = std::collections::BTreeMap::new();
+    let waived = waived_tools(config, &tools);
+    #[cfg(feature = "reflexes")]
+    let book = tools.reflexes();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -651,15 +649,8 @@ pub fn harness(
         (harness, profile, policy) = guard.apply(harness, profile);
     } else {
         #[cfg(feature = "council")]
-        if config.council.is_some() {
-            // The council reads the taint of a run, and only flow rules
-            // record it. No tool here can complete a rule that asks, or the
-            // guard would be on, so the rules only keep the labels (ADR
-            // 0027).
-            let flow = config.flow.rules();
-            if !flow.is_empty() {
-                harness = harness.flow_rules(flow);
-            }
+        {
+            harness = council_labels(harness, config);
         }
     }
     // A tick runs with actions, and this rule takes them away again, save
@@ -680,7 +671,12 @@ pub fn harness(
     // or no gate. A memory write later in the op then waits.
     // A side thread takes the mark of the chat that opens it.
     let marks = held.is_some() || cfg!(feature = "subthreads");
-    harness = harness.policy(Arc::new(outer.marking_if(marks, &holds.mark)));
+    let policy: Arc<dyn autumn_harvest_agent::ToolPolicy> =
+        Arc::new(outer.marking_if(marks, &holds.mark));
+    // A reflex that names a skill learns whether the run loads it.
+    #[cfg(feature = "reflexes")]
+    let policy = crate::reflexes::Loads::wrap(policy, book);
+    harness = harness.policy(policy);
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
@@ -692,6 +688,39 @@ pub fn harness(
         harness = harness.delivery(Arc::new(delivery));
     }
     opted_in(harness, profile, config, runtime, waived)
+}
+
+/// The tools whose table cell the waivers of `config` lower.
+#[cfg(feature = "reversibility")]
+fn waived_tools(
+    config: &Config,
+    tools: &crate::tools::Tools,
+) -> std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect> {
+    reversibility::waived_tools(config, tools.all())
+}
+
+/// A build without reversibility waives nothing.
+#[cfg(not(feature = "reversibility"))]
+const fn waived_tools(
+    _config: &Config,
+    _tools: &crate::tools::Tools,
+) -> std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect> {
+    std::collections::BTreeMap::new()
+}
+
+/// `harness` with the flow rules that the council needs, in a build with no
+/// guard. The council reads the taint of a run, and only flow rules record
+/// it. No tool can complete a rule that asks, or the guard would be on, so
+/// the rules only keep the labels (ADR 0027).
+#[cfg(feature = "council")]
+fn council_labels(harness: AgentHarness, config: &Config) -> AgentHarness {
+    if config.council.is_some() {
+        let flow = config.flow.rules();
+        if !flow.is_empty() {
+            return harness.flow_rules(flow);
+        }
+    }
+    harness
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
@@ -788,11 +817,11 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     profile.heartbeat(beat)
 }
 
-/// The reflexes of the build with the numbers of `stores` (ADR
-/// `a-reflex-answers-a-move`).
+/// The reflexes of `config` and of the build, with the numbers of `stores`
+/// (ADR `a-reflex-answers-a-move`).
 #[cfg(feature = "reflexes")]
-fn reflex_list(stores: Option<&SqliteStores>) -> Result<Response> {
-    reflexes::list(stores)
+fn reflex_list(config: &Config, stores: Option<&SqliteStores>) -> Result<Response> {
+    reflexes::list(&config.reflex, stores)
 }
 
 /// A build without reflexes has no list.
@@ -801,7 +830,7 @@ fn reflex_list(stores: Option<&SqliteStores>) -> Result<Response> {
     clippy::unnecessary_wraps,
     reason = "the build with reflexes reads the stores, which can fail"
 )]
-fn reflex_list(_stores: Option<&SqliteStores>) -> Result<Response> {
+fn reflex_list(_config: &Config, _stores: Option<&SqliteStores>) -> Result<Response> {
     Ok(Response::Off {
         message: crate::features::missing("the reflexes", "reflexes"),
     })
@@ -3502,21 +3531,17 @@ impl Daemon {
         switch: littleguy_core::reflex_verdict::Switch,
     ) -> Result<Response> {
         let stores = self.kit.stores()?;
-        reflexes::set(&stores, name, switch)
+        reflexes::set(&self.kit.config.reflex, &stores, name, switch)
     }
 
     /// No reflex has a switch in a build without them.
     #[cfg(not(feature = "reflexes"))]
-    #[expect(
-        clippy::unused_self,
-        reason = "the build with reflexes opens the stores of the daemon"
-    )]
     fn set_reflex(
         &self,
         _name: &str,
         _switch: littleguy_core::reflex_verdict::Switch,
     ) -> Result<Response> {
-        reflex_list(None)
+        reflex_list(&self.kit.config, None)
     }
 
     /// Reversibility is off in a build without it.

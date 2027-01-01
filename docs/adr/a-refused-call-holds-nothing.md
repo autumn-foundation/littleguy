@@ -30,7 +30,8 @@ a question about a call that did nothing.
   follow a call that ran, so they are `Tool`.
 - **A failed built-in read is `Refused`.** The engine also holds a read
   that returns `Tool`. A missing workspace file must explain where the
-  tool looked and leave the next read free (#711).
+  tool looked and leave the next read free (#711). A search of
+  the memory or of the catalog with a bad argument is such a read too.
 - **A read inside a write tool is `Refused`.** Its failure changed
   nothing, whatever the reason.
 - **When in doubt, the kind is `Tool`.** A wrong `Tool` costs the owner

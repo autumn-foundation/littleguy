@@ -1,8 +1,9 @@
 //! Recall: find facts and episodes by meaning, at every time, now or as
 //! of a time.
 //!
-//! [`AletheiaStores::recall`] embeds the query and asks the vector index
-//! for the closest nodes. The index holds every fact and episode that has
+//! [`AletheiaStores::recall`] embeds the query and searches the stored vectors
+//! for the closest nodes, directly in small memories and through the index
+//! in larger ones. The index holds every fact and episode that has
 //! an embedding, the ended facts too. The search asks for more hits than
 //! it needs, then keeps those of the right scope, kind and time. When the
 //! filter leaves too few, it asks again for twice as many.
@@ -256,11 +257,7 @@ impl AletheiaStores {
                 label,
                 as_of: None,
             };
-            let hits = self
-                .db
-                .semantic_search(search)
-                .await
-                .map_err(|e| agent(&e))?;
+            let hits = self.db.recall_search(search).await.map_err(|e| agent(&e))?;
             let mut exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let mut found: Vec<(u64, Recalled)> = hits
                 .into_iter()
@@ -335,20 +332,24 @@ impl AletheiaStores {
             .read(move |tx| {
                 ids.into_iter()
                     .map(|id| match tx.get_node(id) {
-                        Ok(node) => Ok(node.properties.get("ended_ms").is_none_or(Value::is_null)),
-                        Err(error) if error.kind() == DbErrorKind::NotFound => Ok(false),
+                        Ok(node) => Ok(Some(
+                            node.properties.get("ended_ms").and_then(Value::as_i64),
+                        )),
+                        Err(error) if error.kind() == DbErrorKind::NotFound => Ok(None),
                         Err(error) => Err(error),
                     })
-                    .collect::<Result<Vec<bool>, _>>()
+                    .collect::<Result<Vec<_>, _>>()
             })
             .await
             .map_err(|e| agent(&e))?;
         let kept = kept
             .into_iter()
             .zip(current)
-            .map(|((id, mut hit), now)| {
-                hit.current = now;
-                (id, hit)
+            .filter_map(|((id, mut hit), now)| {
+                // Replay may have learned the end after the snapshot.
+                let ended = now.flatten();
+                hit.current = now == Some(None);
+                fits(Window::Then(then), hit.at_ms, hit.undated, ended).then_some((id, hit))
             })
             .collect();
         Ok((kept, exhausted))
@@ -378,11 +379,7 @@ impl AletheiaStores {
                 label,
                 as_of: None,
             };
-            let hits = self
-                .db
-                .semantic_search(search)
-                .await
-                .map_err(|e| agent(&e))?;
+            let hits = self.db.recall_search(search).await.map_err(|e| agent(&e))?;
             let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()

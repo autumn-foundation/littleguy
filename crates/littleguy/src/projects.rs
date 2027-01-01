@@ -19,10 +19,14 @@
 //! folder. The kernel [`littleguy_core::project_sprite::route`] picks where
 //! each call runs.
 
+#[cfg(feature = "change-review")]
+pub mod change_review;
 pub mod files;
 #[cfg(feature = "mutants")]
 pub mod gate;
 pub mod git;
+#[cfg(feature = "house-rules")]
+pub mod house_rules;
 pub mod issues;
 pub mod no_change;
 pub mod reviews;
@@ -44,10 +48,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
 pub use littleguy_core::branch_topic::{MAX_TOPIC, is_topic};
 use littleguy_core::project_sprite::Route;
 use littleguy_core::ref_clash::refs_clash;
+use littleguy_core::refusal::{answered, as_refusal, as_unsure, unsure};
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
@@ -134,6 +139,9 @@ pub struct Projects {
     /// The mutant gate of a branch that changes tests, when it is on.
     #[cfg(feature = "mutants")]
     gate: Option<gate::Gate>,
+    /// The review of a branch before its PR, when the daemon gave one.
+    #[cfg(feature = "change-review")]
+    reviews: Option<change_review::Reviews>,
     /// The client of the project Sprites, when a project has one.
     #[cfg(feature = "project-sprite")]
     zerg: Option<Arc<zerg::Zerg>>,
@@ -141,6 +149,9 @@ pub struct Projects {
     /// switch of its project. `None` takes each run as watched: the tick
     /// rule is then off, and the engine keeps each tick read-only.
     attended: Option<Arc<crate::ticks::Attended>>,
+    /// The rules of the repositories, for the results of the tools.
+    #[cfg(feature = "house-rules")]
+    pub house_rules: Option<Arc<house_rules::HouseRules>>,
     /// The store of the no-change verdicts (ADR `no-change-is-a-pass`).
     /// Without it, `no_change_needed` is not offered.
     verdicts: Option<Arc<littleguy_stores::SqliteStores>>,
@@ -159,8 +170,10 @@ impl std::fmt::Debug for Projects {
     }
 }
 
+/// A refusal of a call that changed nothing outside the git folder of `lg`.
+/// A failure after an effect is an [`unsure`] one.
 fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 /// The agent that an MCP token of zerg names: `zmcp.<agent>.<mac>`.
@@ -208,9 +221,13 @@ impl Projects {
             secrets: Arc::new(secrets),
             #[cfg(feature = "mutants")]
             gate: None,
+            #[cfg(feature = "change-review")]
+            reviews: None,
             #[cfg(feature = "project-sprite")]
             zerg,
             attended: None,
+            #[cfg(feature = "house-rules")]
+            house_rules: None,
             verdicts: None,
             #[cfg(feature = "subthreads")]
             conversation: None,
@@ -231,6 +248,32 @@ impl Projects {
     pub fn with_attended(mut self, attended: Arc<crate::ticks::Attended>) -> Self {
         self.attended = Some(attended);
         self
+    }
+
+    /// The tools, with the rules of each repository in their results (ADR
+    /// `a-repository-brings-its-rules`).
+    #[cfg(feature = "house-rules")]
+    #[must_use]
+    pub fn with_house_rules(mut self, rules: Arc<house_rules::HouseRules>) -> Self {
+        self.house_rules = Some(rules);
+        self
+    }
+
+    /// `text`, the description of a tool where work on a project starts,
+    /// with what `lg` says about the rules of a repository.
+    #[cfg(feature = "house-rules")]
+    fn told_rules(&self, text: String) -> String {
+        match self.house_rules {
+            Some(_) => format!("{text} {}", house_rules::TOLD),
+            None => text,
+        }
+    }
+
+    /// `text` as it is: this build has no rules of a repository.
+    #[cfg(not(feature = "house-rules"))]
+    const fn told_rules(&self, text: String) -> String {
+        let _ = self;
+        text
     }
 
     /// Whether a person watches the run `run`.
@@ -876,10 +919,10 @@ fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::with_context(
         "project_sync",
-        told(projects, "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
+        projects.told_rules(told(projects, "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
          checkout then moves to the head of the base. Name `topic` to go on with a branch that \
          you pushed before (`lg/<you>/<topic>`). A checkout with changes keeps them and only \
-         fetches, unless you set `discard` to throw them away."),
+         fetches, unless you set `discard` to throw them away.")),
         json!({
             "type": "object",
             "properties": {
@@ -988,8 +1031,9 @@ async fn sync(
         let moved = sprite::sync(projects, project, &git, &target, discard, refs).await?;
         #[cfg(not(feature = "subthreads"))]
         let moved = sprite::sync(projects, project, &git, &target, discard, None).await?;
+        let found = state(projects, project).await;
         return Ok(moved_to(
-            state(projects, project).await?,
+            after(moved.is_some(), found)?,
             moved.map(|_| target),
             note,
         ));
@@ -1025,25 +1069,33 @@ async fn sync(
         Err(e) => return Err(refuse(format!("{e}. The checkout stays as it is"))),
     };
     let moved = if clean || discard || !has_head {
+        // From here a command that fails may have changed files.
         git.ok(&["checkout", "-q", "--force", "--detach", &target], false)
             .await
-            .map_err(refuse)?;
+            .map_err(unsure)?;
         git.ok(&["reset", "-q", "--hard", &target], false)
             .await
-            .map_err(refuse)?;
+            .map_err(unsure)?;
         // Ignored files, such as a build cache, stay.
         git.ok(&["clean", "-q", "-f", "-d"], false)
             .await
-            .map_err(refuse)?;
+            .map_err(unsure)?;
         true
     } else {
         false
     };
+    let found = state(projects, project).await;
     Ok(moved_to(
-        state(projects, project).await?,
+        after(moved, found)?,
         moved.then_some(target),
         note,
     ))
+}
+
+/// The `result` of a step that comes after the effect of the call when
+/// `changed`. Its failure then leaves the outcome unknown.
+fn after<T>(changed: bool, result: Result<T, AgentError>) -> Result<T, AgentError> {
+    result.map_err(|error| if changed { as_unsure(error) } else { error })
 }
 
 /// The answer of a sync: `found`, with where the checkout moved, or a note
@@ -1183,7 +1235,13 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 let base = files::base_files(&git.work_tree, edits.iter().map(Edit::path))
                     .map_err(refuse)?;
                 let changes = edit::apply(&base, &edits).map_err(|e| refuse(e.to_string()))?;
-                files::write(&git.work_tree, &changes).map_err(refuse)?;
+                files::write(&git.work_tree, &changes).map_err(|error| {
+                    if error.touched {
+                        unsure(error.why)
+                    } else {
+                        refuse(error.why)
+                    }
+                })?;
                 Ok(json!({
                     "files": changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
                     "diff": cut(&edit::diff(&changes), MAX_DIFF_CHARS),
@@ -1239,6 +1297,22 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .effect(ToolEffect::External)
     .label(labels::UNTRUSTED_INPUT)
     .shared()
+}
+
+impl Projects {
+    /// What the agent does after a push.
+    #[cfg_attr(
+        not(feature = "change-review"),
+        expect(clippy::unused_self, reason = "the build with the reviews reads it")
+    )]
+    const fn after_push(&self) -> &'static str {
+        #[cfg(feature = "change-review")]
+        if self.reviews.is_some() && self.config.review.on {
+            return "when the change is whole, call review_change and then open_pr, or push more \
+                    commits to the same topic";
+        }
+        "open a PR with open_pr, or push more commits to the same topic"
+    }
 }
 
 /// Commits the checkout and pushes it to the branch of `topic`.
@@ -1304,7 +1378,7 @@ async fn push_branch(
         "files_total": changes.len(),
         "files_cut": changes.len() > MAX_LISTED_FILES,
         "stat": cut(&stat, MAX_DIFF_CHARS),
-        "next": "open a PR with open_pr, or push more commits to the same topic",
+        "next": projects.after_push(),
     });
     if !committed {
         answer["note"] = json!(
@@ -1420,7 +1494,7 @@ async fn commit_and_push(
         git.run(&["reset", "-q"], false).await.ok();
         // A push that timed out can still land, so the text does not say
         // that the remote is unchanged.
-        return Err(refuse(format!(
+        return Err(unsure(format!(
             "{why}\nThe push did not succeed, so HEAD did not move. The changes stay in the \
              checkout. A push to the same topic replaces the branch"
         )));
@@ -1435,7 +1509,7 @@ async fn commit_and_push(
         false,
     )
     .await
-    .map_err(refuse)?;
+    .map_err(unsure)?;
     if staged {
         // The old value guards against a move of HEAD during the push.
         git.ok(
@@ -1444,7 +1518,7 @@ async fn commit_and_push(
         )
         .await
         .map_err(|why| {
-            refuse(format!(
+            unsure(format!(
                 "{branch} holds {head} now, but HEAD moved during the push, so it stays: {why}"
             ))
         })?;
@@ -1619,7 +1693,8 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "open_pr",
         "Open a PR from a branch that you pushed with propose_branch into the base branch \
          of the project. The PR opens as a draft, or ready for review when project_status \
-         shows `ready_prs` for the project. The owner chooses which, and only the owner merges. A rule of \
+         shows `ready_prs` for the project. A coding session has a pick of its own, so go by \
+         `draft` in the answer. The owner chooses which, and only the owner merges. A rule of \
          the repository on drafts does not hold the PR back: open it as it comes, and say so. \
          Open one PR per branch.",
         json!({
@@ -1654,7 +1729,24 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the PR of `topic`, unless the mutant gate found no gain.
+impl Projects {
+    /// The commit that `branch` holds on the remote, after the last push or
+    /// sync.
+    async fn pushed_head(&self, git: &Git, branch: &str) -> Result<String, AgentError> {
+        let name = format!("refs/remotes/origin/{branch}");
+        git.ok(&["rev-parse", "--verify", "-q", &name], false)
+            .await
+            .map(|head| head.trim().to_owned())
+            .map_err(|_| {
+                refuse(format!(
+                    "{branch} was not pushed. Push it with propose_branch first"
+                ))
+            })
+    }
+}
+
+/// Opens the PR of `topic`, unless its head needs a review or the mutant
+/// gate found no gain.
 async fn gated_pr(
     projects: &Projects,
     project: &Project,
@@ -1666,41 +1758,41 @@ async fn gated_pr(
     // always the one that opens the PR.
     let git = projects.shared_git(project);
     let branch = projects.branch(topic);
-    let name = format!("refs/remotes/origin/{branch}");
-    let head = git.ok(&["rev-parse", "--verify", "-q", &name], false).await;
-    let Ok(head) = head else {
-        return Err(refuse(format!(
-            "{branch} was not pushed. Push it with propose_branch first"
-        )));
-    };
+    let head = projects.pushed_head(&git, &branch).await?;
     #[cfg(feature = "mutants")]
-    {
-        match projects.pr_gate_of(project, &branch, head.trim()).await? {
-            gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
-            gate::PrGate::Open { run, says } => {
-                let measuring = says.as_deref() == Some(gate::MEASURING);
-                let body = says.map_or_else(
-                    || body.to_owned(),
-                    |says| format!("{body}\n\n{}", redact(projects, &says)),
-                );
-                let opened = post_pr(projects, project, &branch, title, &body).await?;
-                if let (Some(id), Some(url)) = (run, opened["url"].as_str()) {
-                    projects.gate_opened(id, url);
-                    // The run can end before the store knows its PR. The
-                    // runner then found no PR to tell.
-                    if measuring {
-                        projects.tell_pr(id).await;
-                    }
-                }
-                Ok(opened)
-            }
+    let gate = match projects.pr_gate_of(project, &branch, &head).await? {
+        gate::PrGate::Refuse(why) => return Err(refuse(redact(projects, &why))),
+        gate::PrGate::Open { run, says } => (run, says),
+    };
+    let body = body.to_owned();
+    #[cfg(feature = "mutants")]
+    let body = match &gate.1 {
+        Some(says) => format!("{body}\n\n{}", redact(projects, says)),
+        None => body,
+    };
+    #[cfg(feature = "change-review")]
+    let body = match projects.pr_review_of(project, &branch, &head)? {
+        change_review::PrReview::Refuse(why) => return Err(refuse(redact(projects, &why))),
+        change_review::PrReview::Open(Some(says)) => format!("{body}\n\n{says}"),
+        change_review::PrReview::Open(None) => body,
+    };
+    #[cfg(not(any(feature = "mutants", feature = "change-review")))]
+    let _ = head;
+    let opened = post_pr(projects, project, &branch, title, &body).await?;
+    #[cfg(feature = "change-review")]
+    if let Some(url) = opened["url"].as_str() {
+        projects.reviews_opened(project, &branch, url);
+    }
+    #[cfg(feature = "mutants")]
+    if let ((Some(id), says), Some(url)) = (gate, opened["url"].as_str()) {
+        projects.gate_opened(id, url);
+        // The run can end before the store knows its PR. The runner then
+        // found no PR to tell.
+        if says.as_deref() == Some(gate::MEASURING) {
+            projects.tell_pr(id).await;
         }
     }
-    #[cfg(not(feature = "mutants"))]
-    {
-        let _ = head;
-        post_pr(projects, project, &branch, title, body).await
-    }
+    Ok(opened)
 }
 
 /// The most characters of one refusal of GitHub that a tool shows.
@@ -1750,7 +1842,8 @@ fn error_detail(error: &Value) -> Option<String> {
 }
 
 /// Sends `POST /pulls` for a PR of `branch` into the base, as a draft
-/// unless the project has `ready_prs`.
+/// unless the project has `ready_prs`. zerg can open the PR of a coding
+/// session the other way, so the answer takes `draft` from GitHub.
 async fn post_pr(
     projects: &Projects,
     project: &Project,
@@ -1788,16 +1881,19 @@ async fn post_pr(
         .await?;
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
-        return Err(refuse(format!(
-            "the PR was not opened ({})",
-            github_why(projects, answer.status, &answer.body)
-        )));
+        return Err(answered(
+            answer.status,
+            format!(
+                "the PR was not opened ({})",
+                github_why(projects, answer.status, &answer.body)
+            ),
+        ));
     }
     Ok(json!({
         "number": doc["number"],
         "url": doc["html_url"],
         "branch": branch,
-        "draft": !project.ready_prs,
+        "draft": doc["draft"].as_bool().unwrap_or(!project.ready_prs),
     }))
 }
 
@@ -1884,7 +1980,9 @@ async fn github_get(
             )],
             body: Vec::new(),
         })
-        .await?;
+        .await
+        // A read changes nothing, so its failure is a refusal.
+        .map_err(as_refusal)?;
     Ok((answer.status, answer.body))
 }
 
@@ -1939,35 +2037,14 @@ fn shown_name(projects: &Projects, name: &[u8]) -> String {
     }
 }
 
-/// Keep the end of a redacted log, reserving at most 1/8 of the character
-/// budget for Rust failures buried by later suites or cleanup.
+/// The last `max` characters of `text`, with a note when it was cut.
 fn tail(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return text.to_owned();
     }
-    let mut start = count - max;
-    let mut remaining = max / 8;
-    let mut failures = String::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        if offset >= start {
-            break;
-        }
-        let len = line.chars().count();
-        offset += len;
-        if len <= remaining
-            && (line.trim_end().ends_with(" ... FAILED") || line.contains(" panicked at "))
-        {
-            failures.push_str(line);
-            remaining -= len;
-            // Inspect newly displaced lines too. Moving by the full line
-            // length also avoids duplicating a failure across the cut.
-            start += len;
-        }
-    }
-    let kept = text.chars().skip(start).collect::<String>();
-    format!("{failures}[the first {start} characters are cut]\n{kept}")
+    let kept: String = text.chars().skip(count - max).collect();
+    format!("[the first {} characters are cut]\n{kept}", count - max)
 }
 
 /// The CI of the branch of `topic`.
@@ -2148,7 +2225,8 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     match std::fs::remove_dir_all(folder) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(refuse(error.to_string())),
+                        // A folder can lose files before its removal fails.
+                        Err(error) => return Err(unsure(error.to_string())),
                     }
                 }
                 let mut answer = json!({"project": project.name, "dropped": true});
@@ -2181,8 +2259,10 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
         out.push(project_read(projects));
         out.push(project_edit(projects));
     }
+    out.push(propose_branch(projects));
+    #[cfg(feature = "change-review")]
+    out.extend(change_review::review_change(projects));
     out.extend([
-        propose_branch(projects),
         open_pr(projects),
         project_checks(projects),
         reviews::project_reviews(projects),
@@ -2196,6 +2276,14 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
     if projects.config.any_sprite() {
         out.extend(sprite::tools(projects));
     }
+    #[cfg(feature = "house-rules")]
+    let out = out
+        .into_iter()
+        .map(|tool| match tool.name() {
+            "project_sync" | "project_read" | "project_edit" => house_rules::ruled(tool, projects),
+            _ => tool,
+        })
+        .collect();
     out
 }
 

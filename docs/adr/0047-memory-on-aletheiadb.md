@@ -298,6 +298,20 @@ version one time (AletheiaDB#4072).
   still enables the indexes of the memory (ADR
   [the memory indexes its lookup keys](the-memory-indexes-its-lookup-keys.md)).
 
+### AletheiaDB 0.7 (amended 2026-12-31)
+
+`autumn-plugin-aletheiadb` 0.8.0 brings AletheiaDB 0.7.0.
+
+- **There is no way back.** 0.6.0 refuses a directory after the first open
+  with 0.7.0 (`Unsupported WAL version: 19`). An older `lg` then serves with
+  the memory off and leaves the directory as it is. To go back, copy the
+  directory before the upgrade. A backup of 0.7.0, such as the one that
+  `[durability]` ships, restores on 0.6.0.
+- **Old versions go to disk** (ADR
+  [old history goes to disk](old-history-goes-to-disk.md)).
+- **The log keeps each segment that no index save holds.** Before, a crash
+  after about 640 MB of log since the last save lost the oldest commits.
+
 ### A recall with no time (amended 2026-12-08)
 
 Issue 128: a recall with no `as_of` kept only the current facts. The tool

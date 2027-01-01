@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use littleguy_core::config::GateConfig;
 use littleguy_core::gate::{self, Gate, Kind, Question};
+use littleguy_core::refusal::as_refusal;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::gate_log::Load;
 
@@ -592,7 +593,8 @@ pub async fn answer(recaller: Option<&Recaller>, ask: &Ask<'_>) -> Response {
     let Some(recaller) = recaller else {
         return Response::Off {
             message: String::from(
-                "recall needs the memory on: set [memory] enabled = true in lg.toml",
+                "recall needs AletheiaDB: set enabled = true and backend = \"aletheia\" \
+                 under [memory] in lg.toml",
             ),
         };
     };
@@ -684,11 +686,11 @@ pub fn tool(
             let refresh = refresh.clone();
             let filter = filter.clone();
             async move {
-                let recall = parse(&input, &scope)?;
+                let recall = parse(&input, &scope).map_err(as_refusal)?;
                 if let Some(refresh) = &refresh {
                     refresh.refresh().await;
                 }
-                let hits = stores.recall(&recall).await?;
+                let hits = stores.recall(&recall).await.map_err(as_refusal)?;
                 let filtered = filter.apply(&recall.query, hits).await;
                 Ok(filtered_reply(&filtered))
             }
@@ -1213,7 +1215,8 @@ mod tests {
             answer(Some(&recaller), &then).await,
             Response::Recalled { .. }
         ));
-        assert!(matches!(answer(None, &tea).await, Response::Off { .. }));
+        assert!(matches!(answer(None, &tea).await, Response::Off { message }
+            if message.contains("enabled = true") && message.contains(r#"backend = "aletheia""#)));
     }
 
     /// A gate with fixed answers, or a failure.

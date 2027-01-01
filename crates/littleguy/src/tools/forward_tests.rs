@@ -215,6 +215,30 @@ fn wrappings(inner: &Arc<Declares>) -> Vec<(&'static str, Arc<dyn Tool>)> {
             Box::new(move |tool| crate::watched::Watched::wrap(tool, &live))
         }),
         ("spanned", Box::new(crate::telemetry::SpannedTool::wrap)),
+        #[cfg(feature = "reflexes")]
+        ("reflexed", {
+            let config = littleguy_core::Config::parse(
+                "owner = 'mark'\n[[reflex]]\nname = 'a'\n\
+                 when = { move = 'calls', tool = 'declares' }\n\
+                 then = { say = 'hi' }\nexpect = { move = 'runs' }",
+            )
+            .unwrap();
+            let book = Arc::new(
+                crate::reflexes::Book::new(
+                    &config.reflex,
+                    &[],
+                    std::collections::BTreeMap::new(),
+                    crate::reflexes::measure::Measure::new(None),
+                    &Arc::default(),
+                )
+                .unwrap(),
+            );
+            Box::new(move |tool| {
+                let wrapped = book.wrap(Arc::clone(&tool));
+                assert!(!Arc::ptr_eq(&wrapped, &tool), "the rule meets the tool");
+                wrapped
+            })
+        }),
         #[cfg(feature = "research")]
         ("source files", {
             let files = crate::source_files::Files::new(
@@ -322,9 +346,10 @@ async fn an_effect_call_through_a_wrapper_returns_the_inner_token() {
     assert_eq!(inner.executes.load(Ordering::SeqCst), 0);
 }
 
+/// The owner asks for an undo, so it is no call of the run (issue #659).
 #[cfg(feature = "self-debug")]
 #[tokio::test]
-async fn the_traces_record_an_effect_call_a_reconcile_and_an_undo() {
+async fn the_traces_record_an_effect_call_and_a_reconcile_but_no_undo() {
     let traces = Arc::new(crate::trace::Traces::default());
     let tool = crate::trace::Traced::wrap(Declares::shared(), &traces);
     let ctx = ctx();
@@ -333,7 +358,7 @@ async fn the_traces_record_an_effect_call_a_reconcile_and_an_undo() {
     tool.reconcile(json!({}), None, &ctx).await.unwrap();
     tool.compensate(&token, &ctx).await.unwrap();
     let trace = traces.take_unprompted().expect("the run of the calls");
-    assert_eq!(trace.tools, vec!["declares"; 3]);
+    assert_eq!(trace.tools, vec!["declares"; 2]);
 }
 
 #[test]

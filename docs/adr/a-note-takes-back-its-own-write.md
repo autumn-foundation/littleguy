@@ -39,8 +39,13 @@ compensate, and its rows had no version.
   window is `ToolContext::undo_deadline`, or
   `reversibility::DEFAULT_UNDO_WINDOW` (24 hours).
 - **The capture.** `classify` reads the version and returns `Clean`
-  with `IfMatch { version }` and `VersionCas`. A name too long for a
-  target (512 bytes) keeps no fence and reads as irreversible.
+  with `IfMatch { version }` and `VersionCas`, for each call. A capture
+  that read as irreversible would demote the tool, which declares `Clean`
+  (issue #656). A name too long for a target (512 bytes) goes by its
+  digest, `note-sha256:<hex>`, and the inverse then holds the name too.
+- **A refusal.** A call that breaks a rule, such as one with no name,
+  changed nothing. So it ends as `Refused`, and the model reads why. Any
+  other kind reads as an unknown outcome, and holds the next `note` call.
 - **The forward.** `execute_effect` checks the version and writes in one
   `IMMEDIATE` transaction. At another version it writes nothing and
   returns a `Refused` error that tells the model to read the note again.
@@ -76,9 +81,6 @@ compensate, and its rows had no version.
   irreversible)`. So under `shadow` the profile waives that cell for each
   `Internal` tool that compensates, and for each read, as `Enforce` does
   (issues #555 and #556). A waiver changes no decision in shadow.
-- A waiver names a tool, not a call. So `shadow` misses the one `note`
-  call that `Enforce` does stop: a name too long for a target, over about
-  500 bytes, whose write has no undo.
 - One limit stays. No waiver lowers the pivot rule, and in a shadow run a
   `note` write still ends its unit. So a later call of the same op can
   count as a pivot ask that `Enforce` would not make. Only the engine can

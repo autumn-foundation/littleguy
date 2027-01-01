@@ -28,7 +28,7 @@ use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Verdict;
 use littleguy_core::mutant_plan::{self, ArmReport};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::mutant_runs::{MutantEnding, MutantRun, RunState, Start};
+use littleguy_stores::mutant_runs::{MutantBuild, MutantEnding, MutantRun, RunState, Start};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
@@ -64,6 +64,11 @@ const MAX_BASELINE_FAILURES: u32 = 2;
 /// step may wait for the lock of its folder first.
 const MAX_STEP_SECS: u64 = 12_000;
 
+/// What a verdict says first when both arms built without default features.
+const SMALL: &str = "Built without default features, because the whole build needs more memory \
+                     than the project Sprite has. Code behind a default feature, such as \
+                     database code, was not measured.";
+
 /// The shortest step, in seconds, near the end of the time of a run.
 const MIN_STEP_SECS: u64 = 600;
 
@@ -90,6 +95,9 @@ pub struct ArmStep<'a> {
     /// Whether an earlier step took the memory of the Sprite, so this one
     /// runs one compiler and one test at a time.
     pub frugal: bool,
+    /// Whether the arm builds without default features, because the whole
+    /// build does not fit in the memory of the Sprite.
+    pub small: bool,
 }
 
 /// Why a step gave no report.
@@ -454,11 +462,30 @@ struct Progress {
     /// Whether a step took the memory of the Sprite. Each later step then
     /// runs one compiler and one test at a time.
     frugal: bool,
+    /// Whether both arms build without default features.
+    small: bool,
     /// The seconds of the steps, less the first one of each arm.
     spent_secs: u64,
 }
 
 impl Progress {
+    /// The start of a new run that builds as `build`.
+    fn starting(build: MutantBuild) -> Self {
+        Self {
+            frugal: build.frugal,
+            small: build.small,
+            ..Self::default()
+        }
+    }
+
+    /// How the next step builds.
+    const fn build(&self) -> MutantBuild {
+        MutantBuild {
+            frugal: self.frugal,
+            small: self.small,
+        }
+    }
+
     /// What the status says of the run.
     fn note(&self) -> String {
         if self.picked == 0 {
@@ -468,7 +495,11 @@ impl Progress {
             "measured {} of {} mutants",
             self.picked.saturating_sub(self.left.len()),
             self.picked
-        )
+        ) + if self.small {
+            " without default features"
+        } else {
+            ""
+        }
     }
 
     /// Whether the arm that runs next has no step behind it. That step
@@ -528,7 +559,12 @@ impl Progress {
 /// The end of a run with the outcomes of `progress`. `stopped` says why the
 /// run ended before its last shard.
 fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
-    let compared = mutant_plan::compare(&progress.old_report, &progress.new);
+    let compare = if progress.small {
+        mutant_plan::compare_part
+    } else {
+        mutant_plan::compare
+    };
+    let compared = compare(&progress.old_report, &progress.new);
     let judged = compared.judgement;
     // A mutant that did not run could show the gain, so a cut run rejects
     // no branch for the lack of one. A lost kill still does. The counts and
@@ -547,6 +583,9 @@ fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
             "{ran} of {} mutants ran, and none of them shows a gain: {why}",
             progress.picked
         );
+        (Verdict::Unmeasured, reason)
+    } else if progress.small && judged.verdict == Verdict::Unmeasured {
+        let reason = format!("{ran} mutants ran, and none of them shows a gain that counts");
         (Verdict::Unmeasured, reason)
     } else {
         (judged.verdict, String::new())
@@ -681,6 +720,11 @@ impl Progress {
                 self.frugal = true;
                 return Ok(why);
             }
+            // Only before an arm is built, so no run mixes two builds.
+            StepError::Memory(why) if !self.small && !self.new.baseline_ok => {
+                self.small = true;
+                return Ok(why);
+            }
             StepError::Unwatched(why) if self.unwatched < MAX_UNWATCHED => {
                 self.unwatched += 1;
                 return Ok(why);
@@ -707,6 +751,10 @@ impl Progress {
                 self.prepared = false;
                 String::from("the project Sprite lost the mutant folder")
             }
+            StepError::Memory(why) if !begun.first => format!(
+                "the machine of the project ran out of memory, though this build fitted before. \
+                 Another build probably ran beside it: {why}"
+            ),
             StepError::Memory(why) => format!(
                 "the build needs more memory than the project Sprite has, even with one compiler: \
                  {why}"
@@ -722,8 +770,36 @@ impl Progress {
     }
 }
 
-/// Runs the steps of `run` from its saved progress, and judges it.
+/// Runs the steps of `run` from its saved progress, and judges it. A run of
+/// the small build says so first, since a long reason is cut at its end.
 async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) -> Result<Measured> {
+    let mut progress = saved(stores, run)?;
+    let measured = walk(stores, settings, run, &mut progress).await?;
+    Ok(match measured {
+        Measured::Ended(mut ending) if progress.small => {
+            let gap = if ending.reason.is_empty() { "" } else { " " };
+            ending.reason = format!("{SMALL}{gap}{}", ending.reason);
+            Measured::Ended(ending)
+        }
+        Measured::Superseded => {
+            tracing::info!(
+                run = run.id,
+                progress = %progress.note(),
+                "a new commit superseded a mutant run"
+            );
+            Measured::Superseded
+        }
+        measured @ Measured::Ended(_) => measured,
+    })
+}
+
+/// Runs the steps of `run` from `progress` to its end.
+async fn walk(
+    stores: &SqliteStores,
+    settings: &Settings,
+    run: &MutantRun,
+    progress: &mut Progress,
+) -> Result<Measured> {
     if let Some(why) = unfit(settings, run) {
         return Ok(unmeasured(why));
     }
@@ -732,23 +808,22 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
         arm_secs: config.timeout_secs,
     };
     let max = usize::try_from(config.max_mutants).unwrap_or(usize::MAX);
-    let mut progress = saved(stores, run.id)?;
     let alive = || still_runs(stores, run.id);
     let save = |progress: &Progress, advanced: bool| -> Result<bool> {
         let text = serde_json::to_string(progress)?;
         Ok(stores.save_mutant_progress(run.id, &text, &progress.note(), advanced)?)
     };
     loop {
-        let next = next_step(&progress, clock);
+        let next = next_step(progress, clock);
         if matches!(next, Next::Done) {
-            return Ok(ending(&progress, None));
+            return Ok(ending(progress, None));
         }
         // A prepare builds new commits, so each try is a step of its own.
         if matches!(next, Next::Prepare) && progress.began_ms.is_some() {
             progress.end_step(true, now_ms());
         }
         progress.began_ms.get_or_insert_with(now_ms);
-        if !save(&progress, false)? {
+        if !save(progress, false)? {
             return Ok(Measured::Superseded);
         }
         let first = matches!(next, Next::Prepare) || progress.is_first();
@@ -760,7 +835,7 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
         let did = take_step(
             settings,
             run,
-            &progress,
+            progress,
             next,
             &key,
             begun.limit_secs,
@@ -779,15 +854,24 @@ async fn measure(stores: &SqliteStores, settings: &Settings, run: &MutantRun) ->
             Err(StepError::Away(why)) => {
                 anyhow::bail!("{}", settings.projects.redact_text(&why));
             }
-            Err(error) => match progress.fail(error, begun) {
-                Ok(why) => {
-                    let why = settings.projects.redact_text(&why);
-                    tracing::warn!(run = run.id, %why, "a mutant step failed");
+            Err(error) => {
+                let build = progress.build();
+                let failed = progress.fail(error, begun);
+                // Each push starts a new run. It must not take the memory of
+                // the machine again to learn the same.
+                if progress.build() != build {
+                    stores.keep_mutant_build(&run.project, progress.build(), now_ms())?;
                 }
-                Err(end) => return Ok(end),
-            },
+                match failed {
+                    Ok(why) => {
+                        let why = settings.projects.redact_text(&why);
+                        tracing::warn!(run = run.id, %why, "a mutant step failed");
+                    }
+                    Err(end) => return Ok(end),
+                }
+            }
         }
-        if !save(&progress, advanced)? {
+        if !save(progress, advanced)? {
             return Ok(Measured::Superseded);
         }
     }
@@ -803,13 +887,15 @@ fn stopped(progress: &Progress, why: &str) -> Measured {
     }
 }
 
-/// The saved progress of the run `id`. Text that does not read starts again.
-fn saved(stores: &SqliteStores, id: i64) -> Result<Progress> {
-    let Some(text) = stores.mutant_progress(id)? else {
-        return Ok(Progress::default());
+/// The saved progress of `run`. Text that does not read starts again. A run
+/// with no progress starts with the build that fitted in an earlier run.
+fn saved(stores: &SqliteStores, run: &MutantRun) -> Result<Progress> {
+    let Some(text) = stores.mutant_progress(run.id)? else {
+        let build = stores.mutant_build(&run.project, now_ms())?;
+        return Ok(Progress::starting(build));
     };
     Ok(serde_json::from_str(&text).unwrap_or_else(|error| {
-        tracing::warn!(%error, run = id, "the progress of a mutant run does not read");
+        tracing::warn!(%error, run = run.id, "the progress of a mutant run does not read");
         Progress::default()
     }))
 }
@@ -848,6 +934,7 @@ async fn take_step(
         names: &names,
         limit_secs,
         frugal: progress.frugal,
+        small: progress.small,
     };
     let report = settings.steps.arm(run, key, step, alive).await?;
     Ok(match arm {

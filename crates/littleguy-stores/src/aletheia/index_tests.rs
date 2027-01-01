@@ -6,9 +6,9 @@ use std::path::Path;
 
 use autumn_harvest_agent::episode::EpisodeStore;
 use autumn_harvest_agent::memory::EditKey;
-use autumn_plugin_aletheiadb::SemanticQuery;
 
 use super::graph::find_all;
+use super::health::Search;
 use super::index::{Index, drop_unordered};
 use super::tests::{embedder, episode, log_scope, recall};
 use super::*;
@@ -75,9 +75,9 @@ async fn write(dir: &Path, history: usize, range: std::ops::Range<usize>, persis
 /// Opens `dir` with no index from the plugin, and gives what became of the
 /// index of the directory.
 async fn ready(dir: &Path, history: usize) -> (AletheiaDb, Index) {
-    let path = dir.to_string_lossy().into_owned();
-    let mut config = db_config(path, embedder().dimensions(), history);
+    let mut config = fleet_template(embedder().dimensions(), history);
     config.auto_vector_index = false;
+    config.path = dir.to_string_lossy().into_owned();
     let db = AletheiaDb::open(config).await.unwrap();
     let index = index::ready(&db).await.unwrap();
     (db, index)
@@ -90,11 +90,19 @@ async fn best(dir: &Path, history: usize) -> Vec<String> {
         .unwrap();
     let mut found = Vec::new();
     for topic in TOPICS {
-        let hits = store
-            .recall(&recall(topic, vec![RecallKind::Episode]))
-            .await
-            .unwrap();
-        found.push(hits.first().map(|hit| hit.text.clone()).unwrap_or_default());
+        // Exercise the index even when recall would scan this small store.
+        let query = Search {
+            embedding: embedder()
+                .embed(&[topic.to_owned()])
+                .await
+                .unwrap()
+                .remove(0),
+            k: 1,
+            label: Some(EPISODE),
+            as_of: None,
+        };
+        let hits = store.db.semantic_search(query).await.unwrap();
+        found.push(super::graph::text(&hits[0].node, "text").unwrap());
     }
     found
 }
@@ -290,8 +298,13 @@ async fn a_save_that_did_not_end_leaves_no_old_vector() {
         let store = AletheiaStores::open(&path, embedder(), history)
             .await
             .unwrap();
-        let query = SemanticQuery::new(moved).with_k(1);
-        let hits = store.db.semantic_search(&query).await.unwrap();
+        let query = Search {
+            embedding: moved,
+            k: 1,
+            label: None,
+            as_of: None,
+        };
+        let hits = store.db.semantic_search(query).await.unwrap();
         assert_eq!(hits[0].node.id, first, "history {history}");
         assert!(hits[0].score > 0.99, "the index holds the new vector");
     }
@@ -383,6 +396,70 @@ fn a_new_copy_of_old_index_files_is_the_newest() {
     assert!(copy("9000000000003").join("vector").is_dir());
 }
 
+/// Runs a store on `dir` that saves its indexes in the background each
+/// second. It appends the episodes of `range`, and closes when the saved
+/// files hold each write. The close then writes no file.
+async fn write_and_idle(dir: &Path, range: std::ops::Range<usize>) {
+    use autumn_plugin_aletheiadb::aletheiadb::storage::{
+        index_persistence::manifest::load_manifest, wal::LSN, wal::segment_reader,
+    };
+    let mut config = db_config(
+        dir.to_string_lossy().into_owned(),
+        embedder().dimensions(),
+        TEST_HISTORY,
+    );
+    let policies = "[persistence.policies]\nvector.time_interval_secs = 1\n\
+         graph.time_interval_secs = 1\ntemporal.time_interval_secs = 1\n\
+         strings.time_interval_secs = 1";
+    config
+        .database
+        .extend(policies.parse::<toml::Table>().unwrap());
+    let db = AletheiaDb::open(config).await.unwrap();
+    let store = AletheiaStores::on_fleet(db, dir, embedder(), TEST_HISTORY, 0)
+        .await
+        .unwrap();
+    for n in range {
+        let (id, key) = (format!("e{n}"), EditKey::new(format!("k{n}")));
+        store
+            .append(&log_scope(), &key, episode(&id, TOPICS[n]), 200)
+            .await
+            .unwrap();
+    }
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let saved = load_manifest(&dir.join("indexes/indexes/manifest.idx"));
+        let Ok(saved) = saved else { continue };
+        let later = segment_reader::read_entries_from_dir(&dir.join("wal"), LSN(saved.lsn));
+        if later.unwrap().is_empty() {
+            return;
+        }
+    }
+    panic!("no background save holds the writes");
+}
+
+/// A save in the background writes the vectors before the nodes. Since
+/// AletheiaDB 0.7 a close after it writes nothing, when nothing changed. An
+/// agent that idles before each upgrade must not fill its index each time.
+#[tokio::test]
+async fn an_idle_close_after_a_background_save_keeps_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    write_and_idle(&path, 0..8).await;
+    let indexes = path.join("indexes").join("indexes");
+    let time = |file: PathBuf| std::fs::metadata(file).unwrap().modified().unwrap();
+    assert!(
+        time(vectors(&path).join(EMBEDDING).join("current.usearch"))
+            <= time(indexes.join("graph").join("adjacency.idx")),
+        "the save wrote the nodes last"
+    );
+    drop_unordered(&path).unwrap();
+    assert!(vectors(&path).exists(), "the index files stay");
+    let (db, index) = ready(&path, TEST_HISTORY).await;
+    assert_eq!(index, Index::Kept);
+    drop(db);
+    assert_eq!(best(&path, TEST_HISTORY).await, TOPICS);
+}
+
 #[test]
 fn only_a_save_that_ended_keeps_its_vector_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -418,4 +495,84 @@ fn only_a_save_that_ended_keeps_its_vector_files() {
         "the vectors are newer than the manifest"
     );
     assert!(!stay(1, 2, None), "no manifest covers the vectors");
+}
+
+#[tokio::test]
+async fn equal_episodes_do_not_hide_facts_after_a_restart() {
+    use super::tests::{add, remove, scope};
+    use autumn_harvest_agent::memory::MemoryStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let mut query = recall("box", vec![RecallKind::Fact]);
+    query.limit = 10;
+    let facts: Vec<_> = (0..8)
+        .map(|i| format!("fact {i} is of box {}", i % 3))
+        .collect();
+    for start in 0..=8 {
+        let mut config = fleet_template(256, TEST_HISTORY);
+        config.auto_vector_index = false;
+        config.path = path.to_string_lossy().into_owned();
+        let db = AletheiaDb::open(config).await.unwrap();
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::new(256));
+        crate::aletheia::ready_on_fleet(&db).await.unwrap();
+        let store = AletheiaStores::on_fleet(db, &path, embedder, TEST_HISTORY, 0)
+            .await
+            .unwrap();
+        if start == 0 {
+            let edits = [add("Ada likes tea"), remove("Ada likes tea")]
+                .into_iter()
+                .chain(facts.iter().map(|fact| add(fact)));
+            for (n, edit) in edits.enumerate() {
+                store
+                    .apply(&scope(), edit, &EditKey::new(format!("f{n}")))
+                    .await
+                    .unwrap();
+            }
+            for n in 0..60 {
+                let id = format!("e{n}");
+                store
+                    .append(&log_scope(), &EditKey::new(&id), episode(&id, "ok"), 200)
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut found: Vec<_> = store
+            .recall(&query)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.text)
+            .collect();
+        found.sort();
+        assert_eq!(found, facts, "restart {start}");
+    }
+}
+
+/// Even without a fleet, restoring the temporal index can change the
+/// links between live vectors. Equal scores must not shuffle the hits.
+#[tokio::test]
+async fn a_plain_reopen_keeps_all_matching_episodes_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let mut query = recall("box", vec![RecallKind::Episode]);
+    query.limit = 50;
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    for n in 0..48 {
+        let id = format!("e{n}");
+        let entry = episode(&id, &format!("box {n}"));
+        store
+            .append(&log_scope(), &EditKey::new(id), entry, 200)
+            .await
+            .unwrap();
+    }
+    let before = store.recall(&query).await.unwrap();
+    assert_eq!(before.len(), 48);
+    drop(store);
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    assert_eq!(store.recall(&query).await.unwrap(), before);
 }

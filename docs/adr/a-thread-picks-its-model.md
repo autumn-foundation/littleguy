@@ -26,7 +26,8 @@ changes. A thread with none runs on the model of the main chat, as before.
 **A part that is not named comes from the main chat only when it fits.** With
 the same provider and no name, the thread keeps the name of the main chat.
 Another provider or another name starts from its own defaults, because the
-name and the effort of the main chat fit the model of the main chat.
+name and the effort of the main chat fit the model of the main chat. The open
+fills these parts once (ADR `a-new-thread-names-its-model`).
 
 **A choice that cannot run opens no thread.** lg builds the model at the
 open, so a missing key, a missing name or a wrong effort is an answer and not
@@ -45,7 +46,7 @@ name. Without that variable, and with a main chat on a relay, lg refuses the
 thread. The kernel `route` decides, and Verus proves that a provider itself
 gets the call only when the main chat uses no relay.
 
-**The entry of a thread says what it asked for.** An older lg ignores the
+**The entry of a thread says what it runs on.** An older lg ignores the
 field, and its entry has none. So zerg can tell, and asks for an upgrade.
 
 **Each provider takes an effort.** Claude gets `output_config.effort`, and the
@@ -70,3 +71,11 @@ that a model lacks, and the turn says so.
   start with a cold cache. Open another session for it.
 - A `[model] reasoning` on Claude or on a ChatGPT plan stopped the start
   before. It works now.
+
+## Clarification (issue #814)
+
+The `model` object of `subthread_open` accepts only `provider`, `name` and
+`reasoning`. A typo must not silently select the main model. An empty object
+still asks for the main model. A missing name or invalid effort points to the
+field of the request. `lg threads show` prints the same status and model as
+`lg threads`, even when the first turn failed and left no history.

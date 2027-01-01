@@ -102,6 +102,7 @@ fn estimate(
         train: on(Side::Train, true),
         held_out: on(Side::HeldOut, true),
         new_corrections: count(corrections),
+        has_run: !runs.is_empty(),
         trials: u64::from(config.evals.trials) * (train + held_out),
         max_trials: config.improve.max_trials,
         mean_trial_usd_micros: stores.prompt_trial_mean_cost(COSTED_TRIALS)?,

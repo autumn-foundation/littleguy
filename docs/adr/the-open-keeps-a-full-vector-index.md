@@ -79,9 +79,9 @@ first step existed.
   Against an exact search over the 315 vectors, the best 20 held 99.92% of
   the right ones with the kept index and 99.94% with a new fill. Hits with
   nearly the same score can change places.
-- The memory on a durable fleet fills its index at each open, as before.
+- Originally a durable fleet filled its index at each open.
   The fleet opens and restores that directory, so its file times say less.
-  Since 2026-12-28 it runs the first step too: see below.
+  It adopted the first step on 2026-12-28 and the second on 2027-01-01.
 - Remove both steps when the open of the plugin skips a full index itself.
 
 ## Update, 2026-12-28: files that do not agree
@@ -95,8 +95,8 @@ and the engine refuses it as a duplicate. So each later open failed too.
 The cause comes from a test that fails with the same error. The files of
 the two agents were not read.
 
-- **A durable open runs `drop_unordered` too.** It costs nothing there: a
-  fleet open fills the index from each node anyway.
+- **A durable open runs `drop_unordered` too.** At the time, a fleet
+  open filled the index from each node anyway.
 - **An index that the engine refuses goes, once.** The times of the files
   can agree on a volume that came back from a copy. So when an open fails,
   lg takes the vector index files and the record of the temporal vector
@@ -107,3 +107,30 @@ the two agents were not read.
   there and then. The newest two copies stay, for a look at the cause.
 - **A locked directory stays as it is.** The error of another open handle
   removes nothing.
+
+## Update, 2026-12-31: AletheiaDB 0.7
+
+- **The engine skips an index that a cut save left** (AletheiaDB#4286). The
+  open then fills a new one, with no failed open first. The second try of lg
+  stays for other damage, such as other settings of the temporal index.
+- **Files of a background save stay when they hold the whole log.** That save
+  writes the vectors before the nodes. Before 0.7 each close saved all files
+  again in the other order. Now a close writes nothing when nothing changed.
+  So an idle agent closed on files that the first step took for a cut save,
+  and each start filled the index again. Now the first step also reads the
+  log after the LSN of the manifest. When it has no entry there, each file
+  holds the same last write, and the index stays.
+
+## Update, 2027-01-01: recall after a restart (#836)
+
+A full index need not return all its vectors. With eight matching facts,
+a removed fact and many equal episodes, a search after a restart could
+return none. A fleet now checks the index before filling it too. This
+check runs inside the fleet open so a failed fill still takes the usual
+retry path.
+
+Even a plain open can lose hits when the temporal index restores. For a
+memory of at most 4,096 nodes (the recall candidate cap), search the
+live vectors directly by cosine and break ties by node id.
+The result then depends on the stored vectors, not the links
+of the saved index. Past snapshots still use the temporal index.

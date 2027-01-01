@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use autumn_plugin_aletheiadb::aletheiadb::AletheiaDB;
+use autumn_plugin_aletheiadb::aletheiadb::storage::index_persistence::manifest::load_manifest;
+use autumn_plugin_aletheiadb::aletheiadb::storage::wal::LSN;
+use autumn_plugin_aletheiadb::aletheiadb::storage::wal::segment_reader::read_entries_from_dir;
 use autumn_plugin_aletheiadb::{AletheiaDb, AletheiaDbError};
 
 use super::graph::EMBEDDING;
@@ -220,6 +223,12 @@ fn prune(dir: &Path, prefix: &OsStr) -> io::Result<()> {
 /// drop the files too. That costs a small store one short fill. The
 /// manifest follows the vectors at once, so there equal times are normal.
 ///
+/// A save in the background writes the vectors before the nodes. A write
+/// between them gives the damage above. But then the log has an entry that
+/// the manifest does not cover. With no such entry the files agree, and
+/// they stay. Since AletheiaDB 0.7 an idle store closes on such files: the
+/// close writes nothing when nothing changed.
+///
 /// Call it before the open. It reads and moves the files with the lock of the
 /// engine held. When another handle has the database open, perhaps in the
 /// middle of a save, it changes nothing, and the open names the lock.
@@ -235,7 +244,10 @@ pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
     let nodes = written(&vectors.with_file_name("graph").join("adjacency.idx"))?;
     let manifest = written(&vectors.with_file_name("manifest.idx"))?;
     let ordered = match (nodes, span(&vectors)?, manifest) {
-        (Some(nodes), Some((first, last)), Some(manifest)) => nodes < first && last <= manifest,
+        (Some(nodes), Some((first, last)), Some(manifest)) => {
+            (nodes < first && last <= manifest)
+                || (last <= nodes && nodes <= manifest && holds_the_log(dir))
+        }
         _ => false,
     };
     if !ordered {
@@ -243,6 +255,19 @@ pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
         move_aside(dir)?;
     }
     Ok(())
+}
+
+/// True when the saved indexes of the closed directory `dir` hold each entry
+/// of its log, so the open replays nothing.
+///
+/// The LSN of the manifest is the lowest of the saved parts. Each part then
+/// holds the same last write. A file that does not read gives false, and the
+/// open names the error.
+fn holds_the_log(dir: &Path) -> bool {
+    let manifest = files(dir).with_file_name("manifest.idx");
+    load_manifest(&manifest).is_ok_and(|saved| {
+        read_entries_from_dir(&dir.join("wal"), LSN(saved.lsn)).is_ok_and(|later| later.is_empty())
+    })
 }
 
 /// True when the vector index of `engine` is on and holds as many vectors

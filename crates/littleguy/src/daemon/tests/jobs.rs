@@ -180,3 +180,110 @@ async fn a_project_sprite_gives_jobs_and_a_wake_with_no_jobs_section() {
     #[cfg(feature = "followups")]
     assert!(daemon.kit.job_waker(&config).unwrap().is_some());
 }
+
+#[cfg(feature = "project-sprite")]
+#[tokio::test]
+async fn saved_results_need_no_configured_sprite_or_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lg.db");
+    let mut config = config();
+    config.tools.plans = true;
+    let open = || {
+        Daemon::open_with(
+            &path,
+            &config,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+            Extras::default(),
+        )
+        .unwrap()
+    };
+    let id = crate::jobs::JobId::new("older-1");
+    let result = serde_json::json!({"state":"ended", "stdout":"ok"});
+    open()
+        .kit
+        .stores()
+        .unwrap()
+        .save_job_result(&id, "call", &result)
+        .unwrap();
+    let mut daemon = open();
+    #[cfg(feature = "followups")]
+    assert!(daemon.kit.job_waker(&config).unwrap().is_some());
+    let jobs = daemon.kit.jobs_of(&config, None).unwrap();
+    assert_eq!(jobs.status(id.as_str()).unwrap(), result);
+}
+
+/// The daemon gives `run_code` the index of the owner (ADR
+/// `a-code-search-asks-the-index`): the search runs on the project Sprite,
+/// its result stays, and the answer comes beside it.
+///
+/// The fake Sprite runs the code in the shell of this machine, so it needs
+/// Unix. The tests in `reflexes` cover the reflex on each system.
+#[cfg(all(unix, feature = "index-reflex"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
+    use autumn_harvest_agent::{FnTool, RunId, ToolContext, ToolEffect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config();
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        Extras::default(),
+    )
+    .unwrap();
+    let (rig, _fake) = crate::projects::sprite::tests::sprite_rig(false).await;
+    rig.ok("project_sync", serde_json::json!({"project": "app"}))
+        .await;
+    daemon.kit.sprite_projects = Some(Arc::clone(&rig.projects));
+    let index = FnTool::new(
+        crate::reflexes::index::TOOL,
+        "The index.",
+        serde_json::json!({}),
+        |_| async {
+            Ok(serde_json::json!({"ok": true, "anchors": [
+                {"name": "a", "repo_relative_path": "src/lib.rs", "span": {"start_line": 1}}
+            ]}))
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared();
+    let guard = daemon.kit.guard(
+        &config,
+        config.flow.rules(),
+        None,
+        crate::guard::Always::default(),
+        &[index],
+    );
+    let code = guard.run_code().unwrap();
+    // The first op that is not held back.
+    let run = crate::reflexes::measure::tests::runs("index", 1, 0)
+        .0
+        .remove(0);
+    let run = &run;
+    let search = |script: &'static str, call: &'static str| {
+        let code = &code;
+        async move {
+            let input = serde_json::json!({"project": "app", "runtime": "bash", "code": script});
+            let ctx = ToolContext::new(RunId::new(run.as_str()), call);
+            code.execute(input, &ctx).await.unwrap()
+        }
+    };
+    // `a` is too short for a name, so this search stays as it is.
+    let plain = search("grep -rn 'fn a' src", "c1").await;
+    assert!(
+        plain["stdout"].as_str().unwrap().contains("fn a()"),
+        "{plain}"
+    );
+    assert!(plain.get(crate::guard::REFLEX_KEY).is_none());
+    assert!(!daemon.kit.untrusted.seen());
+    let named = search("grep -rn route_gate src; echo done", "c2").await;
+    assert_eq!(named["stdout"], "done\n");
+    let text = named[crate::guard::REFLEX_KEY][0]["text"].as_str().unwrap();
+    assert!(text.contains("`a` is at src/lib.rs:1."), "{text}");
+    assert!(daemon.kit.untrusted.seen());
+}

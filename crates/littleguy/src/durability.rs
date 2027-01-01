@@ -42,6 +42,7 @@ mod freshness;
 mod memory;
 mod ownership;
 mod release;
+mod ship_hold;
 #[cfg(feature = "subthreads")]
 mod threads;
 mod workspace;
@@ -65,6 +66,8 @@ use autumn_web::replication::{
 };
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
+// Cargo unifies this backend choice with autumn-web, which calls the gzip encoder.
+use flate2 as _;
 use littleguy_core::slot_watch::{SlotWatch, watch_slot};
 use littleguy_core::sprite_hold::lapse_holds;
 use littleguy_core::tenant_name::is_tenant_name;
@@ -462,6 +465,7 @@ impl Durability {
             .context("starting the replication")?;
         #[cfg(feature = "otel")]
         freshness::watch(TENANT, &replication);
+        ship_hold::watch(&replication);
         let mut opened = Self {
             databases: fleet,
             replication,
@@ -514,8 +518,9 @@ impl Durability {
     }
 
     /// Starts to ship the runtime of the owner. Call it once the daemon
-    /// opened its runtime with `SqliteRuntime::open_replicated`. The
-    /// receiver turns true once the first copy of the file shipped.
+    /// opened its runtime with `SqliteRuntime::open_replicated`, and
+    /// listens. The receiver turns true once the first copy of the file
+    /// shipped.
     ///
     /// # Errors
     ///
@@ -547,9 +552,11 @@ impl Durability {
             Shipped {
                 replica: RUNTIME,
                 copied: Some(tx),
+                hold: ship_hold::ShipHold::default(),
             },
         )?;
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
+        tracing::info!(owner = %tenant.owner, "the runtime starts to ship");
         Ok(copied)
     }
 
@@ -1035,11 +1042,14 @@ struct Shipped {
     /// Turns true at the first ship that works. That ship holds the copy of
     /// the whole file, because a new replicator starts with one.
     copied: Option<watch::Sender<bool>>,
+    /// Holds the Sprite from a ship that failed until one works.
+    hold: ship_hold::ShipHold,
 }
 
 impl Shipped {
     /// Tells a ship that worked, with its `report`.
-    fn worked(&self, report: &TickReport) {
+    fn worked(&mut self, report: &TickReport) {
+        self.hold.note(false, Instant::now());
         freshness::shipped(self.replica, report);
         if let Some(copied) = &self.copied {
             copied.send_if_modified(|done| !std::mem::replace(done, true));
@@ -1047,7 +1057,8 @@ impl Shipped {
     }
 
     /// Tells a ship that failed.
-    fn failed(&self) {
+    fn failed(&mut self) {
+        self.hold.note(true, Instant::now());
         freshness::failed(self.replica);
     }
 }
@@ -1062,7 +1073,7 @@ fn start_shipper(
     fence: &Fence,
     owner: &OwnerName,
     workspace: workspace::Place,
-    shipped: Shipped,
+    mut shipped: Shipped,
 ) -> Result<RuntimeShipper> {
     let interval = settings.sync_interval;
     let steps = WalSteps::new(&settings.database_path);
@@ -1081,7 +1092,7 @@ fn start_shipper(
         std::thread::Builder::new()
             .name(format!("lg-{}-{owner}", shipped.replica))
             .spawn(move || {
-                ship_runtime_loop(files, &stop, interval, &fence, &owner, &shipped);
+                ship_runtime_loop(files, &stop, interval, &fence, &owner, &mut shipped);
             })
             .context("starting the runtime shipper")?
     };
@@ -1112,7 +1123,7 @@ fn ship_runtime_loop(
     interval: Duration,
     fence: &Fence,
     owner: &OwnerName,
-    shipped: &Shipped,
+    shipped: &mut Shipped,
 ) {
     let Files {
         mut replicator,
@@ -1130,7 +1141,8 @@ fn ship_runtime_loop(
             ));
             return;
         }
-        fold_until(&mut steps, stop, Instant::now() + interval, owner);
+        let wait = shipped.hold.wait(interval);
+        fold_until(&mut steps, stop, Instant::now() + wait, owner);
     }
     drop(steps);
     // The final ship: one segment a tick, until the WAL is caught up.
@@ -1185,7 +1197,7 @@ fn ship_pass(
     replicator: &mut Replicator,
     workspace: &mut workspace::Shipper,
     owner: &OwnerName,
-    shipped: &Shipped,
+    shipped: &mut Shipped,
 ) -> bool {
     let before = upload_workspace(workspace, owner);
     let started = Instant::now();
@@ -1676,6 +1688,16 @@ fn replication_settings(config: &DurabilityConfig, root: &Path) -> ReplicationSe
 /// `the-runtime-ships-a-daily-snapshot`).
 const RUNTIME_SNAPSHOT_EVERY: Duration = Duration::from_hours(24);
 
+/// How large the WAL of a runtime file grows before the replicator empties it.
+///
+/// The replicator can lose its place in the WAL there: a write lands beside
+/// the checkpoint, or a reader blocks it. It then copies the whole file,
+/// which is gigabytes. With the 16 MiB of autumn-web, one busy agent made 13
+/// such copies in three days. Four times the room makes a quarter of the
+/// checkpoints. The steps of `WalSteps` still fold the WAL as it grows (ADR
+/// `the-runtime-empties-its-log-less-often`).
+const RUNTIME_WAL_BYTES: u64 = 64 << 20;
+
 /// The settings of the replication of a runtime file, from those of the
 /// tenant. The caller sets its path and its root.
 fn runtime_settings(tenant: &ReplicationSettings) -> ReplicationSettings {
@@ -1684,6 +1706,7 @@ fn runtime_settings(tenant: &ReplicationSettings) -> ReplicationSettings {
         // A verification restores the whole file. An operator starts it. No
         // timer starts it.
         verify_interval: None,
+        max_wal_bytes: tenant.max_wal_bytes.max(RUNTIME_WAL_BYTES),
         ..tenant.clone()
     }
 }

@@ -352,7 +352,7 @@ pub use jobs::{
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
     MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools, ProjectsConfig,
-    is_project_name,
+    ReviewConfig, is_project_name,
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{
@@ -550,6 +550,9 @@ pub enum ConfigError {
     /// The embeddings section does not work.
     #[error("memory.embeddings.{0}")]
     Embeddings(&'static str),
+    /// A `[[reflex]]` table is not valid.
+    #[error("reflex: {0}")]
+    Reflex(String),
     /// The `[gate]` section is not valid.
     #[error("gate: {0}")]
     Gate(String),
@@ -1427,6 +1430,29 @@ pub enum ModelProvider {
     ChatgptPlan,
 }
 
+impl ModelProvider {
+    /// Each provider, in the order that a person reads them.
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::OpenAi,
+        Self::OpenRouter,
+        Self::ChatgptPlan,
+        Self::Offline,
+    ];
+
+    /// The word of this provider in `[model]`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Claude => "claude",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::ChatgptPlan => "chatgpt-plan",
+        }
+    }
+}
+
 /// How hard a reasoning model thinks, in `[model]` (ADR 0060).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -1445,6 +1471,33 @@ pub enum ModelReasoning {
     XHigh,
     /// The most. Not every model has it.
     Max,
+}
+
+impl ModelReasoning {
+    /// Each effort, from the least to the most.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    /// The word of this effort in `[model]`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// The models of the agent, from `[model]` (ADR 0060).
@@ -4237,6 +4290,10 @@ struct Raw {
     skills: RawSkills,
     /// The context gate, when the config has the section.
     gate: Option<gate::RawGate>,
+    /// The reflexes: each one notices what the agent does, and adds a short
+    /// text to the result (ADR `a-reflex-answers-a-move`).
+    #[serde(default)]
+    reflex: Vec<crate::reflex_rules::RawReflex>,
     /// The plan of an op.
     plan: Option<plan::RawPlan>,
     /// The tools of the assistant.
@@ -4776,6 +4833,8 @@ pub struct Config {
     /// The context gate, when the config has the section (ADR
     /// `a-gate-picks-the-context`).
     pub gate: Option<GateConfig>,
+    /// The reflexes of the config (ADR `a-reflex-answers-a-move`).
+    pub reflex: Vec<crate::reflex_rules::Reflex>,
     /// The `[plan]` section, when the config has it (ADR
     /// `the-harness-fits-the-model`). [`Config::plan_settings`] gives the
     /// settings that run.
@@ -5000,6 +5059,7 @@ impl Config {
             heartbeat: None,
             skills: SkillsConfig::default(),
             gate: None,
+            reflex: Vec::new(),
             plan: None,
             tools: ToolsConfig::default(),
             permissions: crate::permissions::PermissionsConfig::default(),
@@ -5133,6 +5193,7 @@ impl Config {
             heartbeat,
             skills: skills_section(raw.skills)?,
             gate: raw.gate.map(gate::gate).transpose()?,
+            reflex: crate::reflex_rules::reflexes(raw.reflex).map_err(ConfigError::Reflex)?,
             plan: raw.plan.map(plan::plan),
             tools: tools_section,
             permissions: permissions_section,
@@ -7014,6 +7075,30 @@ mod tests {
             one("sprite = true\n")
         ));
         assert!(mixed.contains("`web`"), "{mixed}");
+    }
+
+    #[test]
+    fn the_review_is_on_by_default_and_each_part_turns_off() {
+        let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
+                      bearer_env = \"ZERG_MCP_TOKEN\" }\n\
+                      [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n";
+        let review = |rest: &str| {
+            Config::parse(&format!("owner = \"m\"\n{remote}[projects]\n{rest}"))
+                .map(|config| config.projects.unwrap().review)
+        };
+        let of = |set, on, risk| ReviewConfig { set, on, risk };
+        assert_eq!(review("").unwrap(), of(false, true, true));
+        let section = "[projects.review]\n";
+        assert_eq!(review(section).unwrap(), of(true, true, true));
+        assert_eq!(
+            review(&format!("{section}on = false\n")).unwrap(),
+            of(true, false, true)
+        );
+        assert_eq!(
+            review(&format!("{section}risk = false\n")).unwrap(),
+            of(true, true, false)
+        );
+        assert!(review(&format!("{section}rounds = 9\n")).is_err());
     }
 
     #[test]

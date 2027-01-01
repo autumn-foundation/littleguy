@@ -18,14 +18,17 @@ fn a_dated_fact_is_a_fact_with_its_key() {
 }
 
 #[test]
-fn a_new_date_takes_the_place_of_the_old() {
-    let once = with_date(FACT, "2026-12-11");
-    let twice = with_date(&once, "2026-12-12");
-    assert_eq!(
-        twice,
-        "mark | lives in | Rome (2026-12-12) [episodes: 1:s1]"
-    );
-    assert_eq!(without_date(&twice), FACT);
+fn a_deadline_survives_the_write_date() {
+    for entry in [
+        "Renew (2027-03-01)",
+        "lease | ends | Monday (2027-03-01) [outside] [episodes: 1:s1]",
+    ] {
+        for day in ["2026-12-25", "2027-03-01"] {
+            let dated = with_date(entry, day);
+            assert_eq!(date_of(&dated), Some(day));
+            assert_eq!(without_date(&dated), entry);
+        }
+    }
 }
 
 #[test]
@@ -93,7 +96,7 @@ proptest! {
         prop_assert_eq!(fact_key::is_fact(&dated), fact_key::is_fact(&fact));
         prop_assert!(dated.ends_with(" [episodes: 1:s1]"));
         prop_assert_eq!(date_of(&dated), Some(date.as_str()));
-        prop_assert_eq!(with_date(&dated, &date), dated);
+        prop_assert_eq!(without_date(&dated), fact);
     }
 
     #[test]

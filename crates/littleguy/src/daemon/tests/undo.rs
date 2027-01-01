@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use autumn_harvest::jiff::{SignedDuration, Timestamp as EngineTime};
 use autumn_harvest_agent::reversibility::{
     CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UNDO_NOTE_HEAD, UndoToken,
+    UnknownCounts,
 };
 use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ContentPart, ErrorKind,
@@ -311,7 +312,11 @@ async fn the_owner_undoes_a_note_while_a_later_call_waits() {
     };
     assert!(text.contains("approve or deny request #1"));
     assert_eq!(drinks(&daemon), "coffee", "it runs before the next turn");
-    assert!(waiting(&mut daemon).await.undo.is_empty(), "it is asked");
+    let left = waiting(&mut daemon).await;
+    assert!(left.undo.is_empty(), "it is asked");
+    // The card keeps the ask in sight (issue #659).
+    assert_eq!(left.undo_asked.as_ref(), entry.undo.first());
+    assert!(!left.approval_ends_undo);
     let again = daemon.handle_request(UID, undo("n1")).await;
     assert!(matches!(again, Response::Error { .. }));
 
@@ -632,6 +637,64 @@ async fn a_refused_file_call_keeps_the_undo_of_the_steps_before_it() {
     assert_eq!(files(&mut daemon).await, held([]));
 }
 
+/// A `note` call that breaks a rule changed nothing. So it leaves no
+/// unknown outcome, demotes nothing and holds no later call, and the model
+/// reads what was wrong. A note with a very long name keeps its undo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_note_call_demotes_nothing_and_holds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "n".repeat(600);
+    let model = Scripted::new([
+        call("n1", "note", json!({"action": "write", "text": "buy milk"})),
+        call(
+            "n2",
+            "note",
+            json!({"action": "write", "name": "  ", "text": "x"}),
+        ),
+        call(
+            "n3",
+            "note",
+            json!({"action": "write", "name": "two\nlines", "text": "x"}),
+        ),
+        call(
+            "n4",
+            "note",
+            json!({"action": "write", "name": long, "text": "x"}),
+        ),
+        write("n5", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "no later note call is held");
+    assert_eq!(entry.undo.len(), 2, "{:?}", entry.undo);
+    for reason in ["`name` is missing", "is not empty", "is one line"] {
+        assert!(model.answered(reason), "{reason}");
+    }
+    assert!(!model.answered("may have taken effect"));
+    assert_eq!(drinks(&daemon), "coffee");
+
+    let asked = daemon.handle_request(UID, undo("n4")).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    assert_eq!(stores.note(&long).unwrap(), None, "the long note is gone");
+
+    let listed = daemon.handle_request(UID, Request::Reversibility).await;
+    let Response::Reversibility {
+        demoted, counters, ..
+    } = listed
+    else {
+        panic!("no counters");
+    };
+    assert_eq!(demoted, []);
+    let unknown = counters.expect("counters").unknown;
+    assert_eq!(unknown, UnknownCounts::default());
+}
+
 /// An approval of a call that nobody can take back commits the unit. So an
 /// undo that was asked before it comes too late, and the note says so.
 #[tokio::test(flavor = "multi_thread")]
@@ -649,10 +712,50 @@ async fn an_undo_in_a_committed_unit_moves_nothing() {
     assert!(entry.approval_ends_undo);
     let asked = daemon.handle_request(UID, undo("n1")).await;
     assert!(matches!(&asked, Response::Noted { text } if text.contains("Now deny request #1")));
+    let left = waiting(&mut daemon).await;
+    assert_eq!(left.undo_asked.as_ref(), entry.undo.first());
+    assert!(left.approval_ends_undo, "an approval makes it too late");
     daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(drinks(&daemon), "coffee", "nothing moved");
     let note = model.undo_note();
     assert!(note.contains("unit_committed"), "{note}");
+}
+
+/// The plan line asks for an `update_plan` after each step. The call
+/// changes nothing outside the op, so it keeps the undo of the steps before
+/// it, and it is no step of its own (issue #659).
+#[cfg(feature = "op-plan")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_update_keeps_the_undo_of_the_steps_before_it() {
+    let plan = |id: &str, status: &str| {
+        let steps = json!({"steps": [{"step": "write the note", "status": status}]});
+        call(id, "update_plan", steps)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        // A mistake changes nothing, so it holds no later call.
+        plan("u0", "pending"),
+        plan("u1", "doing"),
+        write("n2", "water"),
+        plan("u2", "done"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    let paused = daemon.handle_request(UID, request("u-1", "note it")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "no plan update asks: {entry:?}");
+    let tools: Vec<&str> = entry.undo.iter().map(|step| step.tool.as_str()).collect();
+    assert_eq!(tools, ["note", "note"]);
+
+    daemon.handle_request(UID, undo("n1")).await;
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(drinks(&daemon), "green tea");
+    let note = model.undo_note();
+    assert!(note.contains("n1"), "the walk passed each plan: {note}");
 }
 
 /// The way to undo before such a call: ask, then deny.
@@ -792,6 +895,170 @@ async fn an_answer_needs_an_unknown_outcome() {
     assert!(
         matches!(&refused, Response::Error { message } if message.contains("no unknown outcome"))
     );
+}
+
+/// A missing file explains the workspace and leaves the next read free (#711).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_file_holds_no_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        file("f1", "todo.md", "buy tea"),
+        call("r1", "read_file", json!({"path": "absent.md"})),
+        done(),
+        call("r2", "read_file", json!({"path": "todo.md"})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered("no file at `absent.md`"));
+    assert!(model.answered("The workspace is a store of its own"));
+    assert!(!model.answered("outcome_unknown"));
+    let next = daemon.handle_request(UID, request("u-2", "read")).await;
+    assert_eq!(reply_text(&next), "Done.");
+    assert!(model.answered("buy tea"));
+}
+
+/// A read with a bad argument, then a good read of the same tool in the next
+/// message, with the catalog on or off. No call waits, and the model reads
+/// `says`.
+async fn a_bad_read_holds_nothing(
+    catalog: bool,
+    extras: Extras,
+    (tool, bad, good, says): (&str, Value, Value, &str),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.catalog = Some(catalog);
+    let model = Scripted::new([
+        call("r1", tool, bad),
+        done(),
+        call("r2", tool, good),
+        done(),
+    ]);
+    let brain = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let db = dir.path().join("lg.db");
+    let mut daemon = Daemon::open_with(&db, &config, brain, UID, false, extras).unwrap();
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered(says), "{tool}");
+    assert!(!model.answered("outcome_unknown"), "{tool}");
+    let next = daemon.handle_request(UID, request("u-2", "again")).await;
+    assert_eq!(reply_text(&next), "Done.", "{tool}");
+}
+
+/// A search of the memory changes nothing, so a time or a view that it does
+/// not know leaves the next search free (ADR `a-refused-call-holds-nothing`).
+#[cfg(all(feature = "explore", feature = "semantic-reasoning"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_search_of_the_memory_holds_no_search() {
+    for read in [
+        (
+            "recall",
+            json!({"query": "tea", "as_of": "last week"}),
+            json!({"query": "tea"}),
+            "`as_of` must be a time",
+        ),
+        (
+            "connect",
+            json!({"topics": ["tea"]}),
+            json!({"topics": ["tea", "milk"]}),
+            "topics",
+        ),
+        (
+            "explore",
+            json!({"view": "nope"}),
+            json!({"view": "stale"}),
+            "`view` is one of",
+        ),
+    ] {
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::default());
+        let memory = littleguy_stores::aletheia::AletheiaStores::open_in_memory(embedder, 0)
+            .await
+            .unwrap();
+        let extras = Extras {
+            aletheia: Some(Arc::new(memory)),
+            ..Extras::default()
+        };
+        Box::pin(a_bad_read_holds_nothing(false, extras, read)).await;
+    }
+}
+
+/// The same for the search of the catalog. A hold on it would hide each tool
+/// of the catalog until the owner looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_search_of_the_catalog_holds_no_search() {
+    let read = (
+        "discover_tools",
+        json!({"query": "notes", "limit": 1000}),
+        json!({"query": "notes"}),
+        "`limit` must be from 1",
+    );
+    Box::pin(a_bad_read_holds_nothing(true, Extras::default(), read)).await;
+}
+
+/// The answer must survive the checkpoint even when the held call is the
+/// last call of the op (#710).
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciliation_survives_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    // A test tool returns an unknown outcome once. No other rule asks.
+    let probe = autumn_harvest_agent::FnTool::new(
+        "probe",
+        "Probe.",
+        json!({"type": "object"}),
+        |input| async move {
+            if input["fail"] == true {
+                return Err(AgentError::new(ErrorKind::Tool, "lost reply"));
+            }
+            Ok(json!("reached"))
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared();
+    let model = Scripted::new([
+        call("p1", "probe", json!({"fail": true})),
+        done(),
+        call("p2", "probe", json!({})),
+        done(),
+        call("p3", "probe", json!({})),
+        done(),
+    ]);
+    let extras = Extras {
+        mcp: vec![probe],
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    assert!(model.answered("outcome_unknown"));
+    daemon.handle_request(UID, request("u-2", "read")).await;
+    assert!(waiting(&mut daemon).await.happened.contains(&Happened::Ran));
+    let answer = Request::Reconcile {
+        id: 1,
+        happened: Happened::Ran,
+    };
+    assert!(matches!(
+        daemon.handle_request(UID, answer).await,
+        Response::Noted { .. }
+    ));
+    let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(reply_text(&end), "Done.");
+    let next = daemon
+        .handle_request(UID, request("u-3", "read again"))
+        .await;
+    assert!(
+        reply_text(&next) == "Done.",
+        "expected completion after approval"
+    );
+    assert!(model.answered("reached"));
 }
 
 /// A call that failed after it went out holds the next call of its tool.
@@ -944,4 +1211,127 @@ async fn news_after_an_undo_in_a_tick_still_counts() {
         [(Speaker::Unprompted, String::from("Done."))]
     );
     assert_eq!(unread_count(&mut daemon).await, 1);
+}
+
+/// Issue #688: the owner takes back a booked wake that is due already. The
+/// timer still fires, but no wake is due, so the tick asks no model.
+#[cfg(all(feature = "followups", any(feature = "discord", feature = "sandbox")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undone_wake_that_was_due_asks_no_model() {
+    // The last runs are the control: a wake that nobody took back runs. A
+    // restart before the tick changes neither answer.
+    for (undone, restart, calls) in [
+        (true, false, 0),
+        (true, true, 0),
+        (false, false, 1),
+        (false, true, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let book = json!({"action": "book", "in_minutes": 10, "about": "the deploy"});
+        let model = Scripted::new([
+            call("w1", "wake", book),
+            call("p1", "pause", json!({})),
+            done(),
+        ]);
+        let mut config = undo_config(ReversibilityMode::Enforce);
+        config.tools.plans = true;
+        // No nightly pass: on the wall clock, one can fall in this test.
+        config.memory.enabled = false;
+        // The tool reads the wall clock, so the daemon clock starts there.
+        let start = Timestamp::now();
+        let later = |minutes| crate::stamp::rfc3339(start + SignedDuration::from_mins(minutes));
+        let clock = HandClock::at(&later(0));
+        let open = || {
+            let hand = clock.clone();
+            open_paused(dir.path(), &config, &model, true).with_clock(move || hand.now())
+        };
+        let mut daemon = open();
+        let mut stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        daemon.handle_request(UID, request("u-1", "look")).await;
+        daemon.tick().await.unwrap();
+        clock.set(&later(11));
+        daemon.tick().await.unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1, "it waits, due");
+
+        if undone {
+            let entry = waiting(&mut daemon).await;
+            let asked = daemon.handle_request(UID, undo(&entry.undo[0].call)).await;
+            assert!(matches!(asked, Response::Noted { .. }));
+        }
+        daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+        let before = model.asked();
+        if restart {
+            drop((daemon, stores));
+            daemon = open();
+            stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        }
+        // The engine takes the arm when the op ends, so the timer counts its
+        // ten minutes from there.
+        for minutes in 11..25 {
+            clock.set(&later(minutes));
+            daemon.tick().await.unwrap();
+        }
+        assert_eq!(
+            model.asked() - before,
+            calls,
+            "undone: {undone}, restart: {restart}"
+        );
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+        let state = sqlite::state(&daemon.rt, daemon.assistant()).await;
+        let state = state.unwrap().unwrap();
+        assert_eq!(state.next_heartbeat_ms, None, "the timer stops");
+        #[cfg(feature = "self-debug")]
+        {
+            let ticks = stores.recent_ticks(5).unwrap();
+            let rows: Vec<_> = ticks
+                .iter()
+                .map(|tick| (tick.kind.as_str(), tick.outcome.starts_with("skipped")))
+                .collect();
+            // A new daemon finds no wake to plan, so it stops the timer and
+            // no tick comes.
+            if undone && restart {
+                assert_eq!(rows, []);
+            } else {
+                assert_eq!(rows, [("follow-up", undone)], "{ticks:?}");
+            }
+            if let Some(tick) = ticks.first().filter(|_| undone) {
+                let why = "skipped by the precheck: no booked wake is due; no model call";
+                assert_eq!(tick.outcome, why);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_workspace_lost_during_approval_needs_only_one_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        file("f1", "lost.md", "tea"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let paused = daemon.handle_request(UID, request("u-1", "save")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    drop(daemon);
+    std::fs::remove_dir_all(crate::tools::workspace_for(&dir.path().join("lg.db"))).unwrap();
+
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.know_marks().await.unwrap();
+    daemon
+        .handle_request(
+            UID,
+            Request::Deny {
+                id: 1,
+                reason: None,
+            },
+        )
+        .await;
+    *model.replies.lock().unwrap() = [file("f2", "new.md", "coffee"), done()].into();
+    let saved = daemon
+        .handle_request(UID, request("u-2", "save again"))
+        .await;
+    assert_eq!(reply_text(&saved), "Done.");
+    assert_eq!(files(&mut daemon).await, held([("new.md", "coffee")]));
 }

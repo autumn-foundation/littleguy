@@ -108,3 +108,27 @@ fn static_parts_in_another_order_are_found() {
         "{found:?}"
     );
 }
+
+/// A part that moves from the system prompt to a user message is another
+/// request, even with the same text (issue 671).
+#[test]
+fn a_static_part_with_another_role_is_found() {
+    let render = |role: &str, stability: &str, text: &str| -> PromptBundle {
+        serde_json::from_value(json!({"segments": [
+            {"origin": "charter", "role": role, "stability": stability,
+             "trust": "owner", "kind": "other", "text": text}
+        ]}))
+        .unwrap()
+    };
+    let first = render("system", "static", "Be kind.");
+    let found = compare(&first, &render("user", "static", "Be kind."));
+    assert_eq!(rules(&found), [Rule::Cache001]);
+    assert_eq!(found[0].origin, "charter");
+    assert!(
+        found[0].message.contains("from `system` to `user`"),
+        "{found:?}"
+    );
+    let both = compare(&first, &render("user", "static", "Be nice."));
+    assert_eq!(rules(&both), [Rule::Cache001, Rule::Cache001]);
+    assert_eq!(compare(&first, &render("user", "turn", "Be kind.")), []);
+}

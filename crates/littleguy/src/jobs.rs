@@ -31,17 +31,18 @@ use autumn_harvest::sandbox::{
     SandboxOutcome, SandboxRequest, SandboxRuntime,
 };
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
-use base64::Engine as _;
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
 use littleguy_core::call_key;
-pub use littleguy_stores::kept_jobs::JobId;
+pub use littleguy_stores::kept_jobs::{JobId, KEPT_ENDED};
 #[cfg(feature = "project-sprite")]
 use littleguy_stores::{SqliteStores, kept_jobs::KeptJob};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+use crate::sandbox::work_files::{self, Picked};
 
 /// The name of the tool that starts a job. The approval gate holds it as
 /// it holds `run_code`.
@@ -68,15 +69,27 @@ pub const NO_ALERT: &str = "Call job_wait to wait for it, or do other work and l
 /// The characters of the end of each stream that a status shows.
 pub const TAIL_CHARS: usize = 16 * 1024;
 
-/// The ended jobs that the registry keeps. The oldest one goes first.
-pub const KEPT_ENDED: usize = 32;
-
 /// Books and cancels the wake that tells a conversation that a job ended.
 pub trait Waker: Send + Sync + fmt::Debug {
+    /// The side thread that hears the wake, or `None` for the main chat.
+    fn thread(&self) -> Option<littleguy_core::SubthreadId> {
+        None
+    }
+
     /// Books a wake for the call `key`, whose job `job` ended as `about`
     /// says. Returns its id, or `None` when no wake was booked. `about` can
     /// hold text from outside.
     fn book(&self, key: &str, job: &JobId, about: &str) -> Option<i64>;
+
+    /// Whether a failed booking can succeed on reload.
+    #[cfg(feature = "project-sprite")]
+    fn retry_booking(&self) -> bool {
+        true
+    }
+
+    /// Refresh any cached plan after a stored wake changes.
+    #[cfg(feature = "project-sprite")]
+    fn refresh(&self) {}
 
     /// Cancels the wake `wake`.
     fn cancel(&self, wake: i64);
@@ -153,6 +166,8 @@ pub fn tail(text: &str) -> (String, bool) {
 /// One job in the registry.
 #[derive(Debug)]
 struct Job {
+    /// A list in another conversation must not silence this job.
+    thread: Option<littleguy_core::SubthreadId>,
     /// The count of its start. Ids sort as text, so this gives the order.
     seq: u64,
     runtime: String,
@@ -245,7 +260,7 @@ pub struct Jobs {
 }
 
 /// What a `start_job` call asks for.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartJob {
     /// The project whose project Sprite runs the job.
@@ -266,9 +281,26 @@ pub struct StartJob {
     /// Environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The workspace files and folders to copy in. `None` is the whole
+    /// workspace, when it fits.
+    #[serde(default)]
+    pub workspace: Option<Vec<String>>,
     /// A wall clock shorter than the job limit, in seconds.
     #[serde(default, deserialize_with = "whole_secs")]
     pub timeout_secs: Option<u64>,
+}
+
+impl StartJob {
+    /// The request of the sandbox, with no workspace file yet.
+    fn into_request(self) -> SandboxRequest {
+        let mut request = SandboxRequest::new(&self.runtime, self.code);
+        request.args = self.args;
+        request.stdin = self.stdin;
+        request.env = self.env;
+        request.limits.timeout_ms = self.timeout_secs.map(|secs| secs.saturating_mul(1000));
+        request.files = self.files;
+        request
+    }
 }
 
 /// A whole number or null. It takes `60.0` too, as JSON Schema does.
@@ -281,8 +313,9 @@ fn whole_secs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u64>, 
     }
 }
 
+/// A refusal of a call that changed nothing.
 pub fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 pub fn now_ms() -> i64 {
@@ -304,7 +337,9 @@ impl Jobs {
         waker: Option<Arc<dyn Waker>>,
         hold: bool,
     ) -> Self {
-        let start = u64::try_from(now_ms() / 1000).unwrap_or_default();
+        // Avoid reusing cached ids on a restart in the same second.
+        let start =
+            getrandom::u64().unwrap_or_else(|_| u64::try_from(now_ms()).unwrap_or_default());
         Self {
             runtime,
             running: usize::try_from(running).unwrap_or(1).max(1),
@@ -381,13 +416,35 @@ impl Jobs {
             .is_some_and(|runtime| runtime.policy().network == NetworkPolicy::Allow)
     }
 
+    /// The files of the workspace of `ctx` that go with `job`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the files that `job` names are missing or do
+    /// not fit.
+    fn pick(&self, job: &StartJob, ctx: &ToolContext) -> Result<Picked, AgentError> {
+        let (Some(runtime), Some(workspace)) = (&self.runtime, &ctx.workspace) else {
+            return Ok(Picked::default());
+        };
+        let request = job.clone().into_request();
+        workspace.with(|workspace| {
+            work_files::pick(
+                runtime.policy(),
+                &request,
+                workspace.files(),
+                job.workspace.as_deref(),
+                false,
+            )
+        })
+    }
+
     /// Starts `job` for the call `key`, with the files of `workspace`
     /// first. Returns its id at once. A second call with the same key
     /// returns the first job.
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error when `running` jobs run already, or the
+    /// Returns a refusal when `running` jobs run already, or the
     /// timeout passes the job limit.
     pub fn start(
         self: &Arc<Self>,
@@ -416,12 +473,7 @@ impl Jobs {
                 self.runtimes().join(", ")
             )));
         }
-        let mut request = SandboxRequest::new(&job.runtime, job.code);
-        request.args = job.args;
-        request.stdin = job.stdin;
-        request.env = job.env;
-        request.limits.timeout_ms = job.timeout_secs.map(|secs| secs.saturating_mul(1000));
-        request.files = job.files;
+        let mut request = job.into_request();
         for file in workspace {
             if request.files.iter().all(|given| given.path != file.path) {
                 request.files.push(file.clone());
@@ -459,7 +511,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error when `running` jobs run already.
+    /// Returns a refusal when `running` jobs run already.
     pub fn enter<F, Fut>(
         self: &Arc<Self>,
         key: &str,
@@ -471,6 +523,46 @@ impl Jobs {
         Fut: Future<Output = Option<Ended>> + Send + 'static,
     {
         self.enter_as(key, entry, None, work)
+    }
+
+    /// Replay a completed job before looking up its project.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the saved result cannot be read.
+    #[cfg(feature = "project-sprite")]
+    pub fn replay_end(&self, kept: &KeptJob, entry: &Entry) -> Result<bool, AgentError> {
+        // A stop between saving the result and forgetting the running row
+        // leaves both. Replay only the keyed wake, never the remote poll.
+        if let Some(stores) = self.stores.get()
+            && let Some(result) = stores.job_result(&kept.id)?
+        {
+            let note = end_note(entry);
+            if let Some(bell) = entry.waker.clone().or_else(|| self.waker()) {
+                let about = end_message(
+                    &kept.id,
+                    &note,
+                    result["outcome"].as_str().unwrap_or("ended"),
+                    result["log"].as_str(),
+                );
+                if bell
+                    .book(
+                        &format!("{}{}", littleguy_stores::kept_jobs::END_KEY, kept.call),
+                        &kept.id,
+                        &about,
+                    )
+                    .is_none()
+                    && bell.retry_booking()
+                {
+                    // Retry on reload. An archived side thread, by contrast,
+                    // will never accept a wake.
+                    return Ok(true);
+                }
+            }
+            self.forget(&kept.id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Goes on with the job `kept` of an older daemon, with its id. The
@@ -595,6 +687,7 @@ impl Jobs {
         registry.jobs.insert(
             id.clone(),
             Job {
+                thread: entry.waker.as_deref().and_then(Waker::thread),
                 seq,
                 runtime: entry.runtime,
                 project: entry.project,
@@ -648,14 +741,20 @@ impl Jobs {
             return;
         };
         tracing::info!(job = %id, outcome = %ended.outcome, "a job ended");
-        let log = ended.log.as_ref().map_or_else(String::new, |log| {
-            format!(" The project Sprite keeps the whole output in {log}.")
-        });
-        let about = format!(
-            "Background job {id}{note} ended: {}. Call job_status with this id to see its \
-             output.{log}",
-            ended.outcome
-        );
+        let about = end_message(&id, &note, &ended.outcome, ended.log.as_deref());
+        #[cfg(feature = "project-sprite")]
+        if let Some(stores) = self.stores.get() {
+            let result = lock(&self.registry)
+                .jobs
+                .get(&id)
+                .filter(|job| job.project.is_some())
+                .map(|job| view(id.as_str(), job, Some(&ended), now_ms()));
+            if let Some(result) = result
+                && let Err(error) = stores.save_job_result(&id, &key, &result)
+            {
+                tracing::warn!(%error, job = %id, "a restart will lose this result");
+            }
+        }
         sender.send_replace(Some(ended));
         self.tell(&id, &key, waker, &about);
         // The wake is booked first. So a stop between the two tells twice at
@@ -667,14 +766,12 @@ impl Jobs {
     /// Books the wake at the end of the job `id`, unless a status or a wait
     /// showed the end.
     fn tell(&self, id: &JobId, key: &str, bell: Option<Arc<dyn Waker>>, about: &str) {
-        let seen = lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen);
-        if seen {
-            return;
-        }
-        let bell = bell.or_else(|| self.waker());
-        let Some(bell) = bell else {
+        let Some(bell) = bell.or_else(|| self.waker()) else {
             return;
         };
+        if lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen) {
+            return;
+        }
         let wake = bell
             .book(
                 &format!("{}{key}", littleguy_stores::kept_jobs::END_KEY),
@@ -700,16 +797,30 @@ impl Jobs {
     }
 
     /// The view of the job `id`. A view that shows the end cancels its
-    /// wake.
+    /// pending wake, including after a restart.
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an id that the registry does not hold.
+    /// Returns a refusal for an unknown id, or an error if the lookup fails.
     pub fn status(&self, id: &str) -> Result<Value, AgentError> {
+        let key = JobId::new(id);
         let mut registry = lock(&self.registry);
-        let Some(job) = registry.jobs.get_mut(&JobId::new(id)) else {
+        let Some(job) = registry.jobs.get_mut(&key) else {
+            drop(registry);
+            #[cfg(feature = "project-sprite")]
+            if let Some(stores) = self.stores.get()
+                && let Some(result) = stores.job_result(&key)?
+            {
+                if let Err(error) = stores.acknowledge_job(&key, now_ms()) {
+                    tracing::warn!(%error, job = %id, "the wake of a job did not cancel");
+                }
+                if let Some(bell) = self.waker() {
+                    bell.refresh();
+                }
+                return Ok(result);
+            }
             return Err(refuse(format!(
-                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
+                "no job `{id}`. A restart of lg drops sandbox jobs. Old results expire. \
                  job_status with no id lists the jobs"
             )));
         };
@@ -718,25 +829,37 @@ impl Jobs {
         // can see an end that the view does not show.
         let end = job.end.borrow().clone();
         let view = view(id, job, end.as_ref(), now_ms());
+        #[cfg(feature = "project-sprite")]
+        let retire = end.is_some() && job.project.is_some() && !job.seen;
         let wake = acknowledge(job, end.as_ref());
         drop(registry);
         if let Some(wake) = wake {
             wake.cancel();
         }
+        #[cfg(feature = "project-sprite")]
+        if retire {
+            self.forget(&key);
+        }
         Ok(view)
     }
 
-    /// A short view of every job, newest first.
+    /// A short view of every job, newest first. Acknowledge only the
+    /// ends shown for `thread`.
     #[must_use]
-    pub fn list(&self) -> Value {
+    pub fn list(&self, thread: Option<littleguy_core::SubthreadId>) -> Value {
         let now = now_ms();
-        let registry = lock(&self.registry);
-        let mut newest: Vec<(&JobId, &Job)> = registry.jobs.iter().collect();
+        let mut wakes = Vec::new();
+        let mut registry = lock(&self.registry);
+        let mut newest: Vec<_> = registry.jobs.iter_mut().collect();
         newest.sort_by_key(|(_, job)| std::cmp::Reverse(job.seq));
         let jobs: Vec<Value> = newest
             .into_iter()
             .map(|(id, job)| {
                 let end = job.end.borrow();
+                if job.thread == thread && end.is_some() {
+                    job.seen = true;
+                    wakes.extend(job.wake.take());
+                }
                 json!({
                     "job": id.as_str(),
                     "runtime": job.runtime,
@@ -748,6 +871,9 @@ impl Jobs {
             })
             .collect();
         drop(registry);
+        for wake in wakes {
+            wake.cancel();
+        }
         json!({"jobs": jobs, "running_max": self.running})
     }
 
@@ -756,17 +882,14 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an id that the registry does not hold.
+    /// Returns a refusal for an unknown id, or an error if the lookup fails.
     pub async fn wait(&self, id: &str, wait: Duration) -> Result<Value, AgentError> {
         let end = lock(&self.registry)
             .jobs
             .get(&JobId::new(id))
             .map(|job| job.end.clone());
         let Some(mut end) = end else {
-            return Err(refuse(format!(
-                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
-                 job_status with no id lists the jobs"
-            )));
+            return self.status(id);
         };
         // A closed channel means that the job task is gone, so the status
         // that follows says what is known.
@@ -778,7 +901,7 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an id that the registry does not hold.
+    /// Returns a refusal for an id that the registry does not hold.
     pub fn cancel(&self, id: &str) -> Result<bool, AgentError> {
         let found = lock(&self.registry)
             .jobs
@@ -882,6 +1005,17 @@ fn view(id: &str, job: &Job, end: Option<&Ended>, now: i64) -> Value {
     view
 }
 
+/// The same wake message for a new or a recovered result.
+fn end_message(id: &JobId, note: &str, outcome: &str, log: Option<&str>) -> String {
+    let log = log.map_or_else(String::new, |log| {
+        format!(" The project Sprite keeps the whole output in {log}.")
+    });
+    format!(
+        "Background job {id}{note} ended: {outcome}. Call job_status with this id to see its \
+             output.{log}",
+    )
+}
+
 /// `value` in base 36, lower case.
 fn base36(mut value: u64) -> String {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -895,24 +1029,6 @@ fn base36(mut value: u64) -> String {
     }
     out.reverse();
     String::from_utf8(out).unwrap_or_default()
-}
-
-/// The files of the workspace of `ctx`, as sandbox input files.
-fn workspace_files(ctx: &ToolContext) -> Vec<SandboxFile> {
-    ctx.workspace.as_ref().map_or_else(Vec::new, |workspace| {
-        workspace.with(|workspace| {
-            workspace
-                .files()
-                .iter()
-                .map(|(path, file)| SandboxFile {
-                    path: path.clone(),
-                    text: None,
-                    base64: Some(base64::engine::general_purpose::STANDARD.encode(&file.data)),
-                    executable: file.executable,
-                })
-                .collect()
-        })
-    })
 }
 
 /// The runtime of the jobs: the backend of `[sandbox]` with the limits of
@@ -951,6 +1067,11 @@ pub struct StoredWaker {
 
 #[cfg(feature = "followups")]
 impl Waker for StoredWaker {
+    #[cfg(feature = "project-sprite")]
+    fn refresh(&self) {
+        self.links.changed.store(true, Ordering::SeqCst);
+    }
+
     fn book(&self, key: &str, _: &JobId, about: &str) -> Option<i64> {
         let now = now_ms();
         let at = now.saturating_add(littleguy_stores::wakes::MIN_AHEAD_MS + 1000);
@@ -1002,9 +1123,15 @@ pub struct Places {
 
 /// The tools of `jobs`, which start in `places`.
 pub fn tools(jobs: &Arc<Jobs>, places: &Places) -> Vec<Arc<dyn Tool>> {
+    let start = start_job(jobs, places);
+    #[cfg(all(feature = "house-rules", feature = "project-sprite"))]
+    let start = match &places.projects {
+        Some(projects) => crate::projects::house_rules::ruled(start, projects),
+        None => start,
+    };
     vec![
-        start_job(jobs, places),
-        job_status(jobs, places.alerts),
+        start,
+        job_status(jobs, places),
         job_wait(jobs, places.alerts),
         job_cancel(jobs),
     ]
@@ -1026,9 +1153,14 @@ fn sandbox_text(jobs: &Jobs) -> String {
     } else {
         "A job has no network."
     };
+    let room = jobs
+        .runtime
+        .as_ref()
+        .map(|runtime| format!(" {}", work_files::told(runtime.policy(), false)))
+        .unwrap_or_default();
     format!(
         "It takes what run_code takes, and the files of your workspace are copied in, but a job \
-         writes no workspace file back. It runs for up to {} seconds. {network}",
+         writes no workspace file back.{room} It runs for up to {} seconds. {network}",
         jobs.timeout_secs()
     )
 }
@@ -1063,6 +1195,7 @@ fn start_schema(jobs: &Jobs, sandbox: bool) -> Value {
                 "required": ["path"],
             },
         });
+        properties[work_files::KEY] = work_files::schema();
         properties["env"] = json!({"type": "object", "additionalProperties": {"type": "string"}});
         properties["timeout_secs"] = json!({"type": "integer", "minimum": 1, "maximum": jobs.timeout_secs(), "description": "A shorter wall clock than the job limit."});
     }
@@ -1109,6 +1242,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
             async move {
                 let job: StartJob = serde_json::from_value(input)
                     .map_err(|error| refuse(format!("the job is not valid: {error}")))?;
+                let mut note = None;
                 let id = if job.project.is_some() {
                     #[cfg(feature = "project-sprite")]
                     let started = match &projects {
@@ -1122,17 +1256,24 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
                     let started = Err(refuse(NO_PROJECT_SPRITE));
                     started?
                 } else if sandbox {
-                    jobs.start(&call_key(&ctx), job, &workspace_files(&ctx), waker)?
+                    let picked = jobs.pick(&job, &ctx)?;
+                    note = picked.note;
+                    let files = work_files::to_sandbox(&picked.files);
+                    jobs.start(&call_key(&ctx), job, &files, waker)?
                 } else {
                     return Err(refuse(
                         "name `project`: without [jobs], a job runs only on a project Sprite",
                     ));
                 };
-                Ok(json!({
+                let mut started = json!({
                     "job": id.as_str(),
                     "state": "running",
                     "next": if alerts { ALERT } else { NO_ALERT },
-                }))
+                });
+                if let Some(note) = note {
+                    started["note"] = json!(note);
+                }
+                Ok(started)
             }
         },
     )
@@ -1149,22 +1290,26 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
 const NO_PROJECT_SPRITE: &str = "no project here has a project Sprite, so leave `project` out";
 
 /// `job_status`: one job, or every job.
-fn job_status(jobs: &Arc<Jobs>, alerts: bool) -> Arc<dyn Tool> {
+fn job_status(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
+    let alerts = places.alerts;
+    let thread = places.waker.as_deref().and_then(Waker::thread);
     let status = Arc::clone(jobs);
     FnTool::new(
         "job_status",
         "See a background job: its state, how long it ran, and once it ended, its outcome and \
          the end of its stdout and stderr. A job on a project Sprite shows the end of its \
-         output while it runs too. With no id, list every job.",
+         output while it runs too. With no id, list every job and cancel pending wakes for \
+         ended jobs of this conversation.",
         json!({
             "type": "object",
             "properties": {"job": {"type": "string", "description": "A job id from start_job."}},
+            "additionalProperties": false,
         }),
         move |input| {
             let jobs = Arc::clone(&status);
             async move {
-                if input["job"].is_null() {
-                    return Ok(jobs.list());
+                if input == json!({}) {
+                    return Ok(jobs.list(thread));
                 }
                 Ok(told(jobs.status(&job_id(&input)?)?, alerts))
             }

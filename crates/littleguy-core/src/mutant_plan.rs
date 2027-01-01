@@ -197,6 +197,27 @@ pub fn tool_config(files: &[String], names: Option<&[String]>) -> String {
     toml::to_string(&doc).unwrap_or_default()
 }
 
+/// The file and the line of each mutant of `names`, sorted, with no copy.
+/// `None` when a name does not start with them.
+///
+/// `cargo mutants` 27.1.0 runs each mutant that deletes a field, whatever
+/// the names of [`tool_config`] say. A step turns these lines into a diff,
+/// which that tool does apply to each mutant.
+#[must_use]
+pub fn lines_of(names: &[String]) -> Option<BTreeSet<(String, u32)>> {
+    names.iter().map(|name| line_of(name)).collect()
+}
+
+/// The file and the line of `src/a.rs:2:32: replace > with ==`.
+fn line_of(name: &str) -> Option<(String, u32)> {
+    let mut parts = name.splitn(4, ':');
+    let path = parts.next().filter(|path| !path.is_empty())?;
+    let line = parts.next()?.parse().ok()?;
+    let _column: u32 = parts.next()?.parse().ok()?;
+    parts.next()?;
+    Some((path.to_owned(), line))
+}
+
 /// What one arm did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmReport {
@@ -317,6 +338,29 @@ pub fn compare(old: &ArmReport, new: &ArmReport) -> Comparison {
         survivors,
         missed,
     }
+}
+
+/// Pairs the mutants of two arms that built only a part of the code.
+///
+/// A mutant that no arm caught may be in code that no arm built. So only a
+/// mutant that an arm caught counts, and the verdict is never `no_gain`.
+#[must_use]
+pub fn compare_part(old: &ArmReport, new: &ArmReport) -> Comparison {
+    let caught =
+        |report: &ArmReport, name: &str| report.mutants.get(name) == Some(&Outcome::Caught);
+    let mut built = new.clone();
+    built
+        .mutants
+        .retain(|name, _| caught(old, name) || caught(new, name));
+    let mut compared = compare(old, &built);
+    let judged = &mut compared.judgement;
+    judged.verdict = mutant_gate::part_verdict(
+        old.baseline_ok && new.baseline_ok,
+        judged.counted,
+        judged.lost,
+        judged.gained,
+    );
+    compared
 }
 
 #[cfg(test)]

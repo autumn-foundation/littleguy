@@ -6,6 +6,7 @@
 //! the newest one over a connection that cannot write, as the run log
 //! does. The file is in WAL mode, so the read never blocks the writer.
 
+use std::collections::BTreeSet;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -60,6 +61,31 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
     )
 }
 
+/// Whether Harvest already has this signal key in any run of the workflow.
+/// Match the chain-wide duplicate check of Harvest SQLite 0.12.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot be read.
+#[cfg(feature = "subthreads")]
+pub fn has_signal_key(
+    db: &impl crate::runtime_reads::RuntimeFile,
+    workflow: &str,
+    id: &str,
+    key: &str,
+) -> Result<bool, AgentError> {
+    db.read(read_error, |conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harvest_executions AS e \
+             JOIN harvest_signals AS s ON s.exec_id = e.exec_id \
+             WHERE e.workflow_name = ?1 AND e.workflow_id = ?2 AND s.idempotency_key = ?3)",
+            params![workflow, id, key],
+            |row| row.get(0),
+        )
+        .map_err(|error| read_error(&error))
+    })
+}
+
 /// A connection to `db` that cannot write, which reports to the SQL
 /// profile (ADR sql-profiling).
 pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {
@@ -90,6 +116,41 @@ pub fn entity_state(
     snapshot: &str,
 ) -> Result<EntityState, AgentError> {
     StateReader::default().read(db, workflow_name, workflow_id, snapshot)
+}
+
+/// Which of `texts` the running run of the entity `workflow_id` of
+/// `workflow_name` recorded, in any event. With no running run, none.
+///
+/// Each text must read the same in JSON, such as a digest in hex.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when the file cannot be read.
+#[track_caller]
+pub fn recorded(
+    db: &Path,
+    workflow_name: &str,
+    workflow_id: &str,
+    texts: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, AgentError> {
+    let find = || {
+        let conn = open(db)?;
+        let mut statement = conn.prepare(
+            "SELECT EXISTS (SELECT 1 FROM harvest_events \
+             WHERE exec_id = (SELECT exec_id FROM harvest_executions \
+                 WHERE workflow_name = ?1 AND workflow_id = ?2 AND state = 'RUNNING' \
+                 ORDER BY rowid DESC LIMIT 1) \
+               AND instr(event_json, ?3) > 0)",
+        )?;
+        let mut found = BTreeSet::new();
+        for text in texts {
+            if statement.query_row(params![workflow_name, workflow_id, text], |row| row.get(0))? {
+                found.insert(text.clone());
+            }
+        }
+        Ok(found)
+    };
+    find().map_err(|error| read_error(&error))
 }
 
 /// The side effect whose newest value the engine keeps in the projection
@@ -518,6 +579,20 @@ mod tests {
             params![id, state, started_us, error],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_a_text_of_the_running_run_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let texts = BTreeSet::from(["aa", "bb", "cc"].map(String::from));
+        let found = || recorded(&db, "agent", "", &texts).unwrap();
+        assert!(found().is_empty(), "no run");
+        run(&conn, "r1", "COMPLETED", 1, None);
+        event(&conn, "r1", 1, "{\"digest\":\"aa\"}");
+        run(&conn, "r2", "RUNNING", 2, None);
+        event(&conn, "r2", 1, "{\"digest\":\"bb\"}");
+        assert_eq!(found(), BTreeSet::from([String::from("bb")]));
     }
 
     #[test]

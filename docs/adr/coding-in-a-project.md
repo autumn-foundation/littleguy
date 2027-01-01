@@ -293,7 +293,9 @@ that is reliant on me flipping it".
 - **The key is per project**, as `unattended` is. A review bot is a setting
   of a repository.
 - **`project_status` shows the key**, and the result of `open_pr` says
-  whether the PR is a draft.
+  whether the PR is a draft. It takes that from the answer of GitHub: zerg
+  opens the PR of a coding session as that session has it, and many sessions
+  share one project.
 - **A rule of the repository does not hold a PR back.** The AGENTS.md of
   autumn-harvest asks for a draft only on the word of the user, and
   `open_pr` opened drafts only, so the agent asked the owner first. The

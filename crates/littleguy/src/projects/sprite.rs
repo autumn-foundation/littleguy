@@ -7,8 +7,9 @@
 //! proxy. The ref [`SYNCED`] in that folder names the commit that the
 //! project Sprite last checked out. It is the base of each `changes` call.
 //!
-//! - `project_sync` fetches into the git folder, bundles the target commit
-//!   and sends the bundle. zerg checks it out on the project Sprite.
+//! - `project_sync` fetches into the git folder, bundles the commits that
+//!   the project Sprite lacks and sends the bundle. zerg checks the target
+//!   out on the project Sprite.
 //! - `project_read` and `project_edit` read and write the files through
 //!   zerg. The edit kernel and the path rules stay in `lg`.
 //! - `project_status` and `propose_branch` ask zerg for the files that
@@ -24,11 +25,13 @@
 //! uses it, and the checks of `propose_branch` read each byte.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, FnTool, Tool, ToolContext, ToolEffect};
 use littleguy_core::Project;
+use littleguy_core::refusal::{answered, as_refusal, unsure};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use tokio::sync::OwnedMutexGuard;
@@ -96,20 +99,33 @@ pub const WHERE: &str = "A project with a project Sprite keeps its files on a Sp
      process that a run starts stops when the Sprite sleeps. Its network reaches the package \
      registries only. Make a checkpoint before a risky change, so you can go back.";
 
-/// The refusal of a call that zerg refused or did not answer.
+/// The error of a call that zerg refused or did not answer.
+///
+/// zerg gives a 4xx before it changes the project Sprite, so that is a
+/// refusal. After a 5xx or a lost answer, the call may have run.
 pub fn zerg_failed(project: &Project, error: &ZergError) -> AgentError {
-    match error.status() {
-        Some(404) => refuse(format!(
+    let text = match error.status() {
+        Some(404) => format!(
             "zerg has no project Sprite for {}, or it is being removed. Ask the owner to look \
              at the Projects page of zerg",
             project.name
-        )),
-        Some(401) => refuse(format!(
+        ),
+        Some(401) => format!(
             "zerg refused the token of this agent for {}: {error}",
             project.name
-        )),
-        _ => refuse(format!("{}: {error}", project.name)),
+        ),
+        _ => format!("{}: {error}", project.name),
+    };
+    match error {
+        ZergError::Client(_) => refuse(text),
+        ZergError::Refused { status, .. } => answered(*status, text),
+        ZergError::Transport(_) | ZergError::Answer(_) => unsure(text),
     }
+}
+
+/// [`zerg_failed`] for a call that only reads, so its failure is a refusal.
+fn read_failed(project: &Project, error: &ZergError) -> AgentError {
+    as_refusal(zerg_failed(project, error))
 }
 
 impl Projects {
@@ -206,7 +222,7 @@ pub async fn build(projects: &Projects, project: &Project, git: &Git) -> Result<
         .zerg()?
         .changes(&project.name, &base)
         .await
-        .map_err(|e| zerg_failed(project, &e))?;
+        .map_err(|e| read_failed(project, &e))?;
     if changes.cut {
         return Err(refuse(format!(
             "the work tree of {} changes more files than one answer of zerg holds, so lg \
@@ -294,13 +310,42 @@ pub async fn changed(
     Ok((names.lines().map(str::to_owned).collect(), diff))
 }
 
+/// Writes the bundle of [`SYNC_REF`] at `commit` to `file`. With `base`,
+/// the commit that the project Sprite has, it holds the commits after it
+/// only. A pack of the whole history reads every object of the repository,
+/// which takes a long time on a slow disk.
+async fn bundled(
+    git: &Git,
+    file: &Path,
+    commit: &str,
+    base: Option<&str>,
+) -> Result<(), AgentError> {
+    let path = file.to_string_lossy().into_owned();
+    let mut args = vec!["bundle", "create", "-q", &path, SYNC_REF];
+    let parents = format!("{commit}^@");
+    if let Some(base) = base {
+        // Git writes no empty bundle. When the base holds the target, the
+        // bundle holds the target commit alone.
+        let held = git
+            .ok(&["merge-base", "--is-ancestor", commit, base], false)
+            .await
+            .is_ok();
+        args.extend(["--not", if held { &parents } else { base }]);
+    }
+    git.ok(&args, false).await.map_err(refuse)?;
+    Ok(())
+}
+
 /// Fetches `project` into the git folder, then moves its project Sprite to
 /// `target` with a bundle. Without `discard`, a work tree with changes
 /// stays as it is. Returns where it moved, or `None` when it stayed.
 ///
-/// `refs` is the turn at the refs of the project. The bundle needs it. The
-/// send does not, when the Sprite belongs to one thread: a first send can take
-/// minutes, and another thread can sync in that time.
+/// The bundle holds the commits after the last sync only. When the Sprite
+/// refuses it, the whole history follows.
+///
+/// `refs` is the turn at the refs of the project. Each bundle needs it. The
+/// send of a whole history does not, when the Sprite belongs to one thread:
+/// it can take minutes, and another thread can sync in that time.
 ///
 /// # Errors
 ///
@@ -325,28 +370,41 @@ pub async fn sync(
         .await
         .map_err(refuse)?;
     let bundle = git.meta_dir.join("lg-sync.bundle");
-    let path = bundle.to_string_lossy().into_owned();
-    git.ok(&["bundle", "create", "-q", &path, SYNC_REF], false)
-        .await
-        .map_err(refuse)?;
+    let base = synced(git).await;
+    bundled(git, &bundle, &commit, base.as_deref()).await?;
+    // A send of the new commits is short, and a second bundle may follow it.
+    // So the turn at the refs ends here for a whole history only.
     #[cfg(feature = "subthreads")]
-    let refs = refs.filter(|_| !projects.owns(project));
-    let sent = projects
-        .zerg()?
-        .sync(&project.name, &commit, discard, &bundle)
-        .await;
+    let mut refs = refs.filter(|_| base.is_some() || !projects.owns(project));
+    let zerg = projects.zerg()?;
+    let mut sent = zerg.sync(&project.name, &commit, discard, &bundle).await;
+    // A Sprite that lost the base, as after a restore or a new Sprite,
+    // refuses the new commits alone. zerg answers 400 and checks nothing
+    // out, so the whole history can follow.
+    if base.is_some() && matches!(&sent, Err(ZergError::Refused { status: 400, .. })) {
+        tracing::info!(
+            project = %project.name,
+            "the project Sprite refused the new commits alone, so the whole history follows"
+        );
+        bundled(git, &bundle, &commit, None).await?;
+        #[cfg(feature = "subthreads")]
+        {
+            refs = refs.filter(|_| !projects.owns(project));
+        }
+        sent = zerg.sync(&project.name, &commit, discard, &bundle).await;
+    }
     std::fs::remove_file(&bundle).ok();
     match sent {
         Ok(head) => {
             if head != commit {
-                return Err(refuse(format!(
+                return Err(unsure(format!(
                     "zerg checked out {head} on the project Sprite of {}, not {commit}",
                     project.name
                 )));
             }
             point_refs(git, &[(&git.mark(SYNCED), &commit), ("HEAD", &commit)])
                 .await
-                .map_err(refuse)?;
+                .map_err(unsure)?;
             drop(refs);
             Ok(Some(commit))
         }
@@ -378,10 +436,10 @@ async fn whole_file(
                     match exists(zerg, project, path).await {
                         Ok(false) => return Ok(None),
                         Ok(true) => {}
-                        Err(listed) => return Err(zerg_failed(project, &listed)),
+                        Err(listed) => return Err(read_failed(project, &listed)),
                     }
                 }
-                return Err(zerg_failed(project, &error));
+                return Err(read_failed(project, &error));
             }
         };
         if window.size > MAX_EDIT_FILE {
@@ -671,7 +729,7 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                         .unwrap_or_else(|| base.clone());
                     point_refs(&git, &[(&git.mark(SYNCED), &base), ("HEAD", &head)])
                         .await
-                        .map_err(refuse)?;
+                        .map_err(unsure)?;
                     format!("the changes now count from {base}, the checkout of the checkpoint")
                 } else {
                     // lg does not know which commit the checkpoint holds,
@@ -679,7 +737,7 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     if let Some(base) = synced(&git).await {
                         point_refs(&git, &[(&git.mark(LOST), &base)])
                             .await
-                            .map_err(refuse)?;
+                            .map_err(unsure)?;
                     }
                     git.ok(&["update-ref", "-d", &git.mark(SYNCED)], false).await.ok();
                     String::from(
@@ -746,7 +804,7 @@ fn timeout_of(input: &Value) -> Result<u64, AgentError> {
 /// Refuses `input` when it has a field of the sandbox that a project Sprite
 /// does not take.
 pub(super) fn refuse_fields(projects: &Projects, input: &Value) -> Result<(), AgentError> {
-    for field in ["args", "stdin", "files", "env", "outputs"] {
+    for field in ["args", "stdin", "files", "env", "outputs", "workspace"] {
         let given = match &input[field] {
             Value::Null => false,
             Value::Array(items) => !items.is_empty(),
@@ -806,13 +864,14 @@ async fn run(
     let outcome = tokio::select! {
         outcome = zerg.run(&project.name, &call) => outcome,
         () = ctx.cancel.cancelled() => {
-            return Err(refuse("the run was cancelled, so zerg ended it"));
+            return Err(unsure("the run was cancelled, so zerg ended it"));
         }
     };
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) if error.status() == Some(409) => {
-            return Err(refuse(format!(
+            // That run is an earlier try of this call.
+            return Err(unsure(format!(
                 "a run with the key {key} still runs on the project Sprite of {}. Wait, then \
                  call again",
                 project.name
@@ -894,6 +953,7 @@ impl SpriteCode {
                 )
             },
         );
+        let description = projects.told_rules(description);
         Self {
             inner,
             projects,
@@ -915,7 +975,9 @@ impl SpriteCode {
                     " With `project`, a cargo build, test or lint, and a run with a \
                      `timeout_secs` of more than {MAX_TIMEOUT_SECS}, becomes a background job: {} \
                      seconds at most, an hour by default. When it does not end within seconds, \
-                     the answer is its job id, and job_status shows its output.",
+                     the answer is its job id, and job_status shows its output. Cargo inside \
+                     a script or `bash -c` may go undetected. Editor Stop ends the turn, not the \
+                     job. Use job_status to list jobs and job_cancel to stop one.",
                     super::sprite_jobs::MAX_SECS
                 ),
             );

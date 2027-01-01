@@ -102,9 +102,9 @@ tick_name = "vendor/small"    # heartbeat ticks, reflections and memory passes
 tick_reasoning = "low"        # the same levels
 ```
 
-A side thread can run on another model than the main chat. The request that
-opens it takes a provider, a model name and a reasoning effort, as a coding
-session of zerg does. A thread on another provider uses the key of that
+A side thread can run on another model than the main chat. Name a provider, a
+model name and a reasoning effort when you open it, as in
+[Side threads](#side-threads). A thread on another provider uses the key of that
 provider. When the main chat calls a relay (`LG_BASE_URL` or
 `LG_CLAUDE_ENDPOINT`), set `LG_MODEL_RELAY` to a relay that serves each
 provider under its name, such as `<relay>/openrouter/v1`. Without it, lg
@@ -542,9 +542,16 @@ got. Set the old model back to roll back a move that has not switched yet
 what it removes, so `recall` no longer finds it now. The history stays, as
 AletheiaDB keeps it immutable.
 
-AletheiaDB 0.6 opens a directory of 0.4 or 0.5 in place. 0.5 can open it
-again, but 0.4 cannot. To keep a way back to an `lg` on 0.4, stop `lg serve`
-and copy `memory.aletheia` before the upgrade.
+AletheiaDB 0.7 opens a directory of 0.4 to 0.6 in place. None of them can
+open it again, even when 0.7 wrote nothing. To keep a way back to an older
+`lg`, stop `lg serve` and copy `memory.aletheia` before the upgrade.
+
+The memory keeps each version of each fact. A version that is one hour old
+and no longer current moves to sorted files on disk, in
+`memory.aletheia/cold.redb.sorted`. AletheiaDB does this in the background
+once a minute, and each read gives the same answer. `lg memory` shows how
+many versions are on disk. The files are a part of the memory, so do not
+delete them ([ADR](docs/adr/old-history-goes-to-disk.md)).
 
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,
@@ -697,7 +704,9 @@ tools = []                      # more tools, such as "fleet__fleet_chat"
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
-  survive a restart. With `LG_SAN_MATEO_KEY` they are encrypted on disk
+  survive a restart. A database with another name, such as `--db one.db`,
+  has its own folder, `one.db.workspace/`
+  ([ADR](docs/adr/each-database-has-its-own-workspace.md)). With `LG_SAN_MATEO_KEY` they are encrypted on disk
   (see [House keys](#house-keys)). A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
   whose path it forgot. It reads no note: `read_note` with a query
@@ -871,7 +880,9 @@ deliver = "web"                 # the default; or "discord:<id>" or "slack:<id>"
 A tick runs with no one present. Its own bookkeeping persists: it can
 file ideas, add notes to them, conclude them, propose goals and book wakes. By
 default the workspace is read-only on a tick: `write_file` and `delete_file` are
-refused there, and the refusal says which grant would allow them. One
+refused there. The refusal the model sees names the grant that would allow
+them. The same rule applies to `take_thread_files` when a side thread reports
+back: by default the files wait in the thread until you write again. One
 table decides what a run with no one present may do
 ([ADR](docs/adr/one-permission-model.md)). With
 `[permissions] unattended = ["workspace"]`, a tick may change the files of its
@@ -947,6 +958,14 @@ Discord message waits and runs after the decision. The `firecracker`
 backend runs each call in a new microVM. The `process` backend runs code as
 a host process, so use it only for development.
 [ADR 0008](docs/adr/0008-sandbox-and-approvals.md) explains the design.
+
+The code finds the workspace files beside it, and its changes to them come
+back. A call takes 16 of them at most, and 1 MiB. In a larger workspace, the
+assistant names the files and folders that the code needs in `workspace`.
+Without it, the code runs with no workspace file, and the answer says so
+([ADR](docs/adr/a-run-brings-the-files-it-needs.md)). `start_job` takes
+`workspace` too, for 63 files at most. The `host` and `seatbelt` backends
+give `run_code` no workspace file.
 
 To stop approving code that only your own words led to:
 
@@ -1472,7 +1491,9 @@ the op, as the first tick of
   conversation of `lg serve` by accident. An op is durable, so a task
   that `--timeout` or a signal cut in a model call is not lost on a kept
   `--db`: the next task there finishes it first. That takes time, which
-  counts toward the `--timeout` of the next task, and tokens.
+  counts toward the `--timeout` of the next task, and tokens. Two databases
+  in one folder keep their own conversation and workspace files. They share
+  the memory, the pairings and the house keys of that folder.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -1711,8 +1732,24 @@ tools = ["search", "append"]            # keep only these
 timeout_secs = 60                       # the bound on one call
 ```
 
-A server that does not start costs only its own tools, and the log says
-why. You set the labels and the effect, not the server. Label a server
+`lg serve` asks all servers for their tools in parallel and saves the lists
+in `mcp-tools.json` beside the database. On restart it gives each server
+with a saved list at the same address two seconds to connect and list its
+tools. If that fails, the log says why and the assistant keeps the saved
+tools. After a timeout, the first call opens a new connection. A tool the
+server dropped can still appear until the next successful refresh.
+
+A server that always needs more than two seconds, including one that waits
+for the ten-second legacy handshake fallback, can keep an old list across
+restarts. To force a full refresh, stop the daemon, move `mcp-tools.json`
+aside and start again. This skips the saved lists for **all** servers.
+
+Without a saved list, a server gets up to three tries on timeout. Each try
+allows 30 seconds to connect and another 30 seconds to list tools. If all
+fail, that server gives no tools. An unset bearer token variable also
+leaves the server without tools, even with a saved list.
+
+You set the labels and the effect, not the server. Label a server
 `untrusted_input` when strangers can write what it returns, such as mail or
 issues. Label it `private_data` when it returns what only you should see.
 
@@ -2057,6 +2094,10 @@ repo = "acme/app"
 # unattended = false   # true lets a heartbeat code here, builds included
 # ready_prs = false    # true opens each PR ready for review, not as a draft
 # sprite = false       # zerg writes true when the project has a project Sprite
+
+[projects.review]
+# on = true            # false opens a PR with no review
+# risk = true          # false runs no eg risk
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -2067,6 +2108,15 @@ one that is ready for review with `ready_prs = true`) and `project_drop`.
 A review bot that skips drafts, such as Codex, starts by itself on a PR that
 is ready. No tool merges, marks a draft ready or pushes another branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
+
+`review_change` comes between the push and the PR (ADR
+`fresh-eyes-before-a-pr`, feature `change-review`). Four reviewers that did
+not see the work read the pushed change, for correctness, tests, safety and
+fit with the repository, and `eg risk` ranks it against the past changes.
+`open_pr` refuses a head that no reviewer read, for three rounds at most.
+Then it writes the risk and the findings into the PR body itself. The risk
+needs `eg` ([egregore](https://github.com/autumn-foundation/egregore)) beside
+`lg` or on the PATH. Without it, the PR says "not measured".
 
 The review tools (ADR `an-agent-answers-reviews`): `project_reviews` reads
 the reviews and the comments on the open PR of a topic, thread by thread.
@@ -2200,13 +2250,40 @@ thread off the list and keeps its turns.
 lg threads new "Sort the docs"   # opens a thread and prints its number
 lg chat --thread 1 "Start with the README"
 lg threads                       # each thread and what it does now
-lg threads show 1                # its turns
+lg threads show 1                # finished turns or first-turn status
 lg threads archive 1             # lg threads restore 1 brings it back
 ```
+
+A thread runs on the model of the main chat, unless you pick another one as it
+opens. On the chat page, the fields are behind **Pick a model**:
+
+```sh
+lg threads new "Hard bug" --provider claude --reasoning max
+lg threads new "Small fixes" --provider openrouter --model-name vendor/small
+```
+
+A part that you leave out comes from the main chat when it fits, or is the
+default. The thread keeps its model for as long as it lives. A model that
+cannot run, such as one with no key, opens no thread
+([ADR](docs/adr/a-new-thread-names-its-model.md)).
+
+`lg spend` shows what each thread cost beside the main chat, and the page of a
+thread shows its cost so far
+([ADR](docs/adr/a-side-thread-shows-its-cost.md)).
+
+Ask the main chat to pass a message on, and it writes to the threads that you
+name: "tell each open thread of littleguy to pull main". It does so only when
+you ask, never on a heartbeat. Each thread answers in its own chat
+([ADR](docs/adr/the-main-chat-writes-to-the-threads-of-the-owner.md)).
 
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).
+
+When a heartbeat finds more than one goal due, `lg` tells it to give the long
+ones to side threads, so that they run at the same time. The littleguy decides
+which ones, and the report of each thread wakes the main chat
+([ADR](docs/adr/a-heartbeat-hands-goals-to-threads.md)).
 
 With an `approver` in `[approvals]`, a thread that waits asks there too. The
 direct message names the thread and has the same buttons, and a press works
@@ -2634,8 +2711,9 @@ The ring also encrypts the workspace. The first start with
 `workspace-key`. Each new snapshot in `workspace/` is then encrypted, and
 an older plain one is encrypted when a file tool first reads it. So keep
 `house-keys.json` and `workspace/` together in a backup: without the key,
-the files are lost. `lg keys remove workspace-key` refuses while
-`workspace/` exists or an `lg` runs. An `lg` from before this change cannot read an
+the files are lost. One key serves each database of the folder.
+`lg keys remove workspace-key` refuses while a workspace folder exists
+there or an `lg` runs. An `lg` from before this change cannot read an
 encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
 and the log says so
 ([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).
@@ -2769,14 +2847,17 @@ cargo run -p littleguy-lint -- compare first.json second.json
 `check` reads a file by its name: `SKILL.md` is a skill, `AGENTS.md` and
 `CLAUDE.md` are project files, `.json` is one captured request, and any
 other file is a system prompt. A folder gives its `SKILL.md`, `AGENTS.md`
-and `CLAUDE.md` files. `compare` reads two captured requests of one
-conversation, and finds what breaks the provider cache. The JSON is a
-`PromptBundle` of `crates/littleguy-lint/src/bundle.rs`. An error exits
-with 1, and a file that does not read with 2.
+and `CLAUDE.md` files. In a hidden folder such as `.claude`, only its own
+files and its `skills` folder count. `compare` reads two captured requests
+of one conversation, and finds an unstable prefix, which breaks the provider
+cache. It does not report a tool or a part that is new or gone: that also
+misses the cache, but it is a real change of the prompt. The JSON is a
+`PromptBundle` of `crates/littleguy-lint/src/bundle.rs`, not a raw API
+request. An error exits with 1, and a file that does not read with 2.
 
 | Rule | Level | It finds |
 |---|---|---|
-| `CACHE001` | error | Text that changes before text that does not |
+| `CACHE001` | error | Text that changes before text that does not, or a static part with another text, place or role in the second request |
 | `CACHE002` | error | Tools in another order, or as other bytes, in the second request |
 | `SEC001` | error | Outside text in the system prompt, or in a user message with no marks |
 | `TOOL001` | error | A choice or a required field that only the text names, or a tool that is not there |

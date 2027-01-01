@@ -31,7 +31,7 @@ use std::str::FromStr;
 
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use autumn_harvest_agent::consolidate::{FactVerb, PassFact};
-use autumn_harvest_agent::episode::fact_hash;
+use autumn_harvest_agent::episode::{DEFAULT_MAX_TEXT_BYTES, fact_hash};
 use autumn_harvest_agent::{
     ChatMessage, ChatRole, ConsolidationReport, ConsolidationStop, ContentPart,
 };
@@ -398,15 +398,21 @@ pub struct LongRun {
 /// the longest first.
 ///
 /// An episode has the answer of its op, but no tool call. So each episode
-/// takes the newest turn that ended with its answer, once.
+/// takes the newest turn that ended with its answer, once. The engine cuts
+/// a long answer, so such an episode takes the turn that starts with it.
 #[must_use]
 pub fn long_runs(passes: &[Pass], transcript: &[ChatMessage]) -> Vec<LongRun> {
     let mut turns = turns_of(transcript);
     let mut runs = Vec::new();
     // The passes are newest first, and the episodes of each oldest first.
     for answer in passes.iter().flat_map(|pass| pass.answers.iter().rev()) {
+        // A cut lands between characters, so it can take three bytes more.
+        let cut = answer.len() + 3 >= DEFAULT_MAX_TEXT_BYTES as usize;
         let answer = one_line(answer);
-        if let Some(at) = turns.iter().rposition(|turn| turn.answer == answer) {
+        let same = |turn: &LongRun| {
+            turn.answer == answer || (cut && turn.answer.starts_with(answer.as_str()))
+        };
+        if let Some(at) = turns.iter().rposition(same) {
             runs.push(turns.remove(at));
         }
     }
@@ -681,6 +687,29 @@ mod tests {
         assert_eq!(one[0].tools, [(String::from("new_tool"), 5)]);
         let all = long_runs(&[answered(&["HEARTBEAT_OK"; 3])], &transcript);
         assert_eq!(all.len(), 2, "no turn counts twice");
+    }
+
+    /// The engine cuts the text of an episode, so a long answer is only the
+    /// start of its turn.
+    #[test]
+    fn a_run_with_a_long_answer_is_in_the_list() {
+        let cap = DEFAULT_MAX_TEXT_BYTES as usize;
+        // One byte, then two for each character: the cut falls in one.
+        let answer = format!("x{}", "\u{e9}".repeat(cap));
+        let cut = &answer[..cap - 1];
+        let transcript = [
+            turn("report", &["read_file"; 12], &answer),
+            turn("short", &["run_code"; 5], "x"),
+        ]
+        .concat();
+        let calls = |episode: &str| -> Vec<u64> {
+            let runs = long_runs(&[answered(&[episode])], &transcript);
+            runs.iter().map(|run| run.calls).collect()
+        };
+        assert_eq!(calls(cut), [12]);
+        // A short episode is whole, so it matches no longer answer.
+        assert_eq!(calls("x"), [5]);
+        assert_eq!(calls("x\u{e9}"), [] as [u64; 0]);
     }
 
     #[test]

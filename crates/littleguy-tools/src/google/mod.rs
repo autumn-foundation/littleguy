@@ -39,6 +39,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::reversibility::{CompensationStatus, Executed, Reversibility, UndoToken};
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::grant_reach::Reach;
+use littleguy_core::refusal::{answered, as_refusal};
 use serde_json::{Value, json};
 
 use crate::{Reaches, offset_field, offset_schema, refuse, text_field, window};
@@ -139,10 +140,8 @@ async fn call(api: &dyn GoogleApi, reach: Reach, request: ApiRequest) -> Result<
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| String::from("no reason given"));
-        return Err(refuse(format!(
-            "Google answered {}: {reason}",
-            response.status
-        )));
+        let message = format!("Google answered {}: {reason}", response.status);
+        return Err(answered(response.status, message));
     }
     if response.body.is_empty() {
         return Ok(Value::Null);
@@ -408,7 +407,8 @@ impl GoogleTool {
         Ok(Some((thread, reply)))
     }
 
-    /// The Gmail message of `input`: its raw form and its thread.
+    /// The Gmail message of `input`: its raw form and its thread. It only
+    /// reads, so each failure is a refusal.
     async fn message(&self, reach: Reach, input: &Value) -> Result<Value, AgentError> {
         let mail = Mail::new(
             text_field(input, "to")?,
@@ -428,7 +428,7 @@ impl GoogleTool {
     /// Saves a draft in Gmail. It returns the answer of the model and the
     /// draft that Gmail saved.
     async fn draft(&self, reach: Reach, input: &Value) -> Result<(Value, Value), AgentError> {
-        let message = self.message(reach, input).await?;
+        let message = self.message(reach, input).await.map_err(as_refusal)?;
         let saved = call(
             self.api.as_ref(),
             reach,
@@ -440,7 +440,7 @@ impl GoogleTool {
 
     /// Sends a mail.
     async fn send(&self, reach: Reach, input: &Value) -> Result<Value, AgentError> {
-        let message = self.message(reach, input).await?;
+        let message = self.message(reach, input).await.map_err(as_refusal)?;
         let sent = call(
             self.api.as_ref(),
             reach,
@@ -518,15 +518,9 @@ impl GoogleTool {
         Ok(json!({ "events": events }))
     }
 
-    /// Adds an event. An invite sends each attendee an invite, and a
-    /// create refuses attendees. It returns the answer of the model and the
-    /// event that Google made.
-    async fn create(
-        &self,
-        reach: Reach,
-        input: &Value,
-        invite: bool,
-    ) -> Result<(Value, Value), AgentError> {
+    /// The request that adds the event of `input`. An invite names each
+    /// attendee, and a create refuses attendees.
+    fn event(input: &Value, invite: bool) -> Result<ApiRequest, AgentError> {
         let named = input["attendees"].as_array().is_some_and(|a| !a.is_empty());
         if named && !invite {
             return Err(refuse(
@@ -566,14 +560,21 @@ impl GoogleTool {
         if !attendees.is_empty() {
             event["attendees"] = Value::Array(attendees);
         }
-        let created = call(
-            self.api.as_ref(),
-            reach,
-            ApiRequest::new("POST", format!("{CALENDAR}/events"))
-                .param("sendUpdates", updates)
-                .body(event),
-        )
-        .await?;
+        Ok(ApiRequest::new("POST", format!("{CALENDAR}/events"))
+            .param("sendUpdates", updates)
+            .body(event))
+    }
+
+    /// Adds an event. An invite sends each attendee an invite. It returns
+    /// the answer of the model and the event that Google made.
+    async fn create(
+        &self,
+        reach: Reach,
+        input: &Value,
+        invite: bool,
+    ) -> Result<(Value, Value), AgentError> {
+        let request = Self::event(input, invite).map_err(as_refusal)?;
+        let created = call(self.api.as_ref(), reach, request).await?;
         let answer = json!({ "id": created["id"], "link": created["htmlLink"], "created": true });
         Ok((answer, created))
     }

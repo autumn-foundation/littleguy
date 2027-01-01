@@ -281,10 +281,12 @@ it differs from the text above, this section holds.
   executable, so a new script or a change of the bit alone keeps the mode
   of the work tree. An answer without the bit is refused. An answer of `changes` with `cut` is refused, so a branch
   never leaves out a change in silence.
-- **A sync sends the whole branch.** Each sync bundles `refs/lg/sync` with
-  its whole history, so a project Sprite that a restore took back never
-  lacks a commit. A bundle of only the new commits is later work, for a
-  large repository.
+- **A sync sends the new commits.** The bundle of `refs/lg/sync` starts
+  after `refs/lg/box`, the commit that the project Sprite has. A project
+  Sprite that lacks that commit, such as a new one, answers 400, and the
+  whole history follows. The first sync sends the whole history too. A
+  bundle of the whole history reads every object of the repository, which
+  is slow on a busy disk.
 - **A checkpoint keeps its base and its HEAD.** `project_checkpoint` keeps
   the synced commit under `refs/lg/checkpoints/<id>`, and HEAD of the git
   folder under `refs/lg/checkpoint-heads/<id>`. HEAD is the synced commit,

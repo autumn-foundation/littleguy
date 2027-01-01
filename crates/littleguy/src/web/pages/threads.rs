@@ -21,6 +21,33 @@ use super::{
 };
 use crate::protocol::{SubthreadEntry, SubthreadPhase, SubthreadStep};
 
+#[cfg(feature = "thread-picker")]
+mod picker;
+/// A build without `thread-picker` offers no model, and reads none.
+#[cfg(not(feature = "thread-picker"))]
+mod picker {
+    use littleguy_core::thread_model::ThreadModel;
+
+    use super::{Markup, SubthreadEntry, html};
+
+    /// The fields of a form that names no model.
+    #[derive(Debug, Default, serde::Deserialize)]
+    pub struct Pick {}
+
+    impl Pick {
+        #[expect(clippy::unused_self, reason = "the other build reads its fields")]
+        pub const fn choice(&self) -> Option<ThreadModel> {
+            None
+        }
+
+        #[expect(clippy::unused_self, reason = "the other build reads its fields")]
+        pub fn fields(&self, _: &[SubthreadEntry]) -> Markup {
+            html! {}
+        }
+    }
+}
+use picker::Pick;
+
 /// The time between two reads of the list.
 const LIST_EVERY: &str = "every 10s, lg-threads";
 
@@ -69,10 +96,19 @@ pub(super) async fn beside(web: &Owner, csrf: &str, open: Option<SubthreadId>) -
                 hx-swap="innerHTML" {
                 (links(&entries, open))
             }
-            form method="post" action="/threads" {
-                input type="hidden" name="_csrf" value=(csrf);
-                button type="submit" { "New thread" }
-            }
+            (new_thread(csrf, &Pick::default(), &entries))
+        }
+    }
+}
+
+/// The form that opens a thread, with the model `pick` in its fields.
+/// `entries` are the threads of now.
+fn new_thread(csrf: &str, pick: &Pick, entries: &[SubthreadEntry]) -> Markup {
+    html! {
+        form.new-thread method="post" action="/threads" {
+            input type="hidden" name="_csrf" value=(csrf);
+            button type="submit" { "New thread" }
+            (pick.fields(entries))
         }
     }
 }
@@ -149,6 +185,43 @@ fn heading(entry: &SubthreadEntry, oob: bool) -> Markup {
     }
 }
 
+/// What the thread of `entry` spent since it opened. `None` before its
+/// first model call, and in a build without `thread-spend`.
+async fn cost_of(web: &Owner, entry: &SubthreadEntry) -> Option<String> {
+    let since_ms = entry.created_ms;
+    cost_in(&ask(web, within(entry.id, Request::Spend { since_ms })).await)
+}
+
+/// The cost in the answer to a `spend` request. A purge can take each call
+/// of an old thread, so a partial answer with no row is still a floor.
+fn cost_in(answer: &Answer) -> Option<String> {
+    let Answer::Spend {
+        models, partial, ..
+    } = answer
+    else {
+        return None;
+    };
+    if models.is_empty() && !partial {
+        return None;
+    }
+    let micros = models.iter().map(|row| row.cost_usd_micros).sum();
+    let floor = *partial || models.iter().any(|row| row.unpriced_calls > 0);
+    Some(littleguy_core::diary::dollars(micros, floor))
+}
+
+/// The cost so far of a thread, on its page (ADR
+/// `a-side-thread-shows-its-cost`). With `oob`, it replaces the one of the
+/// page from an htmx answer. The element is there with no cost too, so the
+/// first cost has a place.
+fn cost(cost: Option<&str>, oob: bool) -> Markup {
+    html! {
+        span #thread-cost.state hidden[cost.is_none()] hx-swap-oob=[oob.then_some("true")]
+            title="What this thread spent on model calls. A + means that some calls have no price or are gone" {
+            @if let Some(cost) = cost { (cost) " so far" }
+        }
+    }
+}
+
 /// The links of the list, for a page that asks again.
 #[get("/threads")]
 pub(super) async fn list(
@@ -161,33 +234,38 @@ pub(super) async fn list(
         Err(refused) => return *refused,
     };
     // The old list stays when the daemon gives none.
-    listed(&web).await.map_or_else(
-        || StatusCode::NO_CONTENT.into_response(),
-        |entries| {
-            let shown = entries.iter().find(|entry| Some(entry.id) == open.open);
-            html! {
-                (links(&entries, open.open))
-                @if let Some(entry) = shown { (heading(entry, true)) }
-            }
-            .into_response()
-        },
-    )
+    let Some(entries) = listed(&web).await else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let shown = entries.iter().find(|entry| Some(entry.id) == open.open);
+    html! {
+        (links(&entries, open.open))
+        @if let Some(entry) = shown {
+            (heading(entry, true))
+            (cost(cost_of(&web, entry).await.as_deref(), true))
+        }
+    }
+    .into_response()
 }
 
-/// Opens a new thread, and goes to it. Its first message names it.
+/// Opens a new thread, and goes to it. Its first message names it. A model
+/// that cannot run shows why, with the form as the owner filled it.
 #[post("/threads")]
 pub(super) async fn open(
     State(state): State<AppState>,
     session: Session,
     csrf: CsrfToken,
+    Form(pick): Form<Pick>,
 ) -> Response {
+    let model = pick.choice();
+    let again = model.as_ref().map(|_| new_thread(csrf.token(), &pick, &[]));
     let request = Request::SubthreadOpen {
         key: crate::client::fresh_message_id(),
         title: None,
         project: None,
-        model: None,
+        model,
     };
-    change(&state, &session, &csrf, None, request).await
+    change(&state, &session, &csrf, (None, again), request).await
 }
 
 /// The new name of a thread.
@@ -209,7 +287,7 @@ pub(super) async fn rename(
         thread: id,
         title: name.title,
     };
-    change(&state, &session, &csrf, Some(id), request).await
+    change(&state, &session, &csrf, (Some(id), None), request).await
 }
 
 /// Archives the thread `id`. Its page stays readable.
@@ -221,7 +299,7 @@ pub(super) async fn archive(
     Path(id): Path<SubthreadId>,
 ) -> Response {
     let request = Request::SubthreadArchive { thread: id };
-    change(&state, &session, &csrf, Some(id), request).await
+    change(&state, &session, &csrf, (Some(id), None), request).await
 }
 
 /// Takes the thread `id` back from the archive.
@@ -233,16 +311,17 @@ pub(super) async fn restore(
     Path(id): Path<SubthreadId>,
 ) -> Response {
     let request = Request::SubthreadRestore { thread: id };
-    change(&state, &session, &csrf, Some(id), request).await
+    change(&state, &session, &csrf, (Some(id), None), request).await
 }
 
 /// Sends `request`, and goes to the thread that it answers. A refusal shows
-/// with a way back to the thread `from`, or to the main chat.
+/// with the form `again`, and a way back to the thread `from` or to the main
+/// chat.
 async fn change(
     state: &AppState,
     session: &Session,
     csrf: &CsrfToken,
-    from: Option<SubthreadId>,
+    (from, again): (Option<SubthreadId>, Option<Markup>),
     request: Request,
 ) -> Response {
     let web = match signed(state, session, false).await {
@@ -255,6 +334,7 @@ async fn change(
             let back = from.map_or_else(|| String::from("/"), path);
             let body = html! {
                 (note(&refused))
+                @if let Some(form) = again { (form) }
                 p { a href=(back) { "Go back" } }
             };
             alone(&web, csrf, StatusCode::CONFLICT, &body).await
@@ -267,7 +347,7 @@ async fn alone(web: &Owner, csrf: &CsrfToken, status: StatusCode, body: &Markup)
     let count = unread::count(web).await;
     let body = html! {
         (bar(csrf.token(), "/threads", count))
-        main { (body) }
+        main.alone { (body) }
     };
     let title = unread::titled("Thread", count);
     (status, page(&title, Some(csrf.token()), &body)).into_response()
@@ -297,6 +377,7 @@ pub(super) async fn show(
     };
     let count = unread::count(&web).await;
     let cards = pending(&web, Some(id)).await;
+    let spent = cost_of(&web, &entry).await;
     let base = path(id);
     let body = html! {
         (bar(csrf.token(), "/threads", count))
@@ -304,7 +385,7 @@ pub(super) async fn show(
         div.room {
             (beside(&web, csrf.token(), Some(id)).await)
             (conversation(&Room {
-                head: Some(&head(&entry, csrf.token())),
+                head: Some(&head(&entry, spent.as_deref(), csrf.token())),
                 turns: &html! {
                     @match &answer {
                         Answer::Thread { .. } if turns.is_empty() => p.empty {
@@ -332,8 +413,8 @@ pub(super) async fn show(
     page(&title, Some(csrf.token()), &body).into_response()
 }
 
-/// The name of a thread, and what the owner can do with it.
-fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
+/// The name of a thread, what it `spent`, and what the owner can do with it.
+fn head(entry: &SubthreadEntry, spent: Option<&str>, csrf: &str) -> Markup {
     let base = path(entry.id);
     let archived = entry.phase == SubthreadPhase::Archived;
     let (action, label) = if archived {
@@ -345,6 +426,10 @@ fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
         header.thread-head {
             (heading(entry, false))
             @if archived { span.state { "archived" } }
+            @if let Some(model) = &entry.model {
+                span.state.model title="The model of this thread" { (model.line()) }
+            }
+            (cost(spent, false))
             details {
                 summary { "Rename" }
                 form method="post" action={ (base) "/name" } {
@@ -432,6 +517,9 @@ pub(super) async fn ended(
     }
     let answer = ask(&web, within(id, Request::Thread)).await;
     html! {
+        // An out-of-band append alone leaves no replacement for #working
+        // to bubble htmx:afterSettle to the chat script.
+        div #joined-end hidden {}
         div hx-swap-oob="beforeend:#thread" {
             @match &answer {
                 Answer::Thread { turns, .. } => @for each in after(turns, query.before, &query.key) {
@@ -493,6 +581,18 @@ pub(super) async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_whose_calls_are_all_gone_still_shows_a_floor() {
+        let spend = |partial| Answer::Spend {
+            since_ms: 1,
+            models: Vec::new(),
+            partial,
+            threads: Vec::new(),
+        };
+        assert_eq!(cost_in(&spend(false)), None, "no call yet");
+        assert_eq!(cost_in(&spend(true)).as_deref(), Some("$0.00+"));
+    }
     use crate::protocol::Speaker;
 
     fn turns(texts: &[&str]) -> Vec<Turn> {
@@ -508,6 +608,7 @@ mod tests {
     #[test]
     fn the_list_says_what_a_thread_does_and_for_how_long() {
         let entry = SubthreadEntry {
+            last_turn_failed: false,
             id: SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: SubthreadPhase::Working,

@@ -23,14 +23,16 @@ use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::reversibility::{
     CompensationStatus, Executed, Inverse, Reversibility, UndoToken,
 };
-use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_core::wake_undo::Step;
 use littleguy_core::{call_key, tool_args};
 use littleguy_stores::SqliteStores;
+use littleguy_stores::wakes::Cancel;
 use serde_json::{Value, json};
 
-use crate::plans::{WakeLinks, as_refusal, executed};
+use crate::plans::{WakeLinks, executed};
 
 /// The prefix of the target of a wake.
 const TARGET: &str = "wake:";
@@ -45,14 +47,20 @@ const DESCRIPTION: &str = "Book a wake, or cancel one. action=book: you wake on 
     heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. A due wake \
     does not cancel.";
 
-/// A refusal of a call that changed nothing.
-fn refused(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Refused, message)
-}
-
 /// An epoch millisecond as RFC 3339, in UTC.
 fn time(ms: i64) -> Value {
     crate::stamp::from_millis(ms).map_or(Value::Null, |at| json!(crate::stamp::rfc3339(at)))
+}
+
+/// Why `cancel` cancelled nothing, or `None` when it cancelled the wake.
+const fn kept_reason(cancel: Cancel) -> Option<&'static str> {
+    match cancel {
+        Cancel::Cancelled => None,
+        Cancel::Due => Some("the wake is due, so it runs now or next"),
+        Cancel::Ran => Some("the wake ran already"),
+        Cancel::Before => Some("the wake was cancelled before"),
+        Cancel::Unknown => Some("there is no wake with this id"),
+    }
 }
 
 /// What one call did: its answer, its wake, and how to take it back.
@@ -100,8 +108,7 @@ impl WakeTool {
         let (wake, at) = if let Some(booked) = self.stores.wake_by_key(key)? {
             booked
         } else {
-            let minutes = input["in_minutes"]
-                .as_i64()
+            let minutes = tool_args::whole(&input["in_minutes"])
                 .ok_or_else(|| refused("`in_minutes` must be a whole number"))?;
             let about = tool_args::text(input, "about").map_err(refused)?;
             let now = Timestamp::now().as_millisecond();
@@ -124,10 +131,15 @@ impl WakeTool {
         let wake = tool_args::whole(&input["wake"])
             .ok_or_else(|| refused("`wake` must be a whole number"))?;
         let now = Timestamp::now().as_millisecond();
-        let cancelled = self.stores.cancel_wake_for(key, wake, now)?;
+        let cancel = self.stores.cancel_wake_for(key, wake, now)?;
         self.changed();
+        let cancelled = cancel == Cancel::Cancelled;
+        let mut answer = json!({"wake": wake, "cancelled": cancelled});
+        if let Some(why) = kept_reason(cancel) {
+            answer["reason"] = json!(why);
+        }
         Ok(Done {
-            answer: json!({"wake": wake, "cancelled": cancelled}),
+            answer,
             wake,
             inverse: Inverse::Native {
                 data: json!({"cancelled": cancelled}),

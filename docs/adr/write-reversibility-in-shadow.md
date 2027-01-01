@@ -66,6 +66,9 @@ run answer that.
   (issues #555 and #556). The engine reads a waiver in both modes, so the
   counts leave out a stop that `enforce` would not make. The counts of
   an earlier release stay in the state and still hold those stops.
+- **The words.** The counters stay over a change of the mode. So the text
+  reads the starts of each mode: "would have stopped" for ops in shadow,
+  "stopped" for ops in enforce, and both for a mix (issue #659).
 - **Old counts.** Under `off`, the counts of earlier ops stay readable. A
   line says that they are old and that no new call counts.
 

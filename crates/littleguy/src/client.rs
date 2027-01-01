@@ -18,8 +18,8 @@ use crate::protocol::{
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
+use crate::protocol::{ModelSpend, SubthreadEntry, SubthreadOpener, ThreadSpend};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
-use crate::protocol::{SubthreadEntry, SubthreadOpener};
 
 /// The prefix of each message id of the web and the CLI. The history shows
 /// only the turns whose key starts with it.
@@ -524,7 +524,14 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
-        Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
+        Response::Stopped { stopped: false } => (String::from("that op does not run"), true),
+        Response::Running { op: None } => (String::from("nothing runs now"), true),
+        Response::Running { op: Some(op) } => (
+            op.about
+                .clone()
+                .unwrap_or_else(|| String::from("the assistant thinks")),
+            true,
+        ),
         Response::Conversations {
             entries,
             keep_days,
@@ -544,8 +551,11 @@ pub fn render(response: &Response) -> (String, bool) {
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
         Response::Spend {
-            models, partial, ..
-        } => (render_spend(models, *partial), true),
+            models,
+            partial,
+            threads,
+            ..
+        } => (render_spend(models, threads, *partial), true),
         Response::Ahead {
             now_ms,
             hours,
@@ -592,6 +602,7 @@ pub fn render(response: &Response) -> (String, bool) {
             render_reversibility(mode, counters.as_deref(), demoted),
             true,
         ),
+        Response::Reflexes { reflexes } => (render_reflexes(reflexes), true),
         Response::Shelf {
             now_ms,
             days,
@@ -1464,6 +1475,33 @@ fn render_rhythm(
     lines.join("\n")
 }
 
+/// The reflexes for `lg reflexes`: what each one does, its switch and
+/// whether its text changes anything.
+fn render_reflexes(reflexes: &[crate::protocol::ReflexView]) -> String {
+    if reflexes.is_empty() {
+        return String::from("The config has no reflex. Add a [[reflex]] table to lg.toml.");
+    }
+    let mut lines = Vec::new();
+    for reflex in reflexes {
+        let [shown, held] = reflex.lines();
+        lines.push(format!(
+            "{} [{}]: {}",
+            reflex.name,
+            reflex.switch.word(),
+            reflex.state()
+        ));
+        lines.push(format!("  when {}, {}", reflex.when, reflex.then));
+        lines.push(format!("  the aim: {}", reflex.expect));
+        lines.push(format!("  {shown}"));
+        lines.push(format!("  {held}"));
+        lines.push(format!(
+            "  {} characters added, {} tasks too new to count",
+            reflex.chars, reflex.young
+        ));
+    }
+    lines.join("\n")
+}
+
 /// The reversibility counters (ADR `write-reversibility-in-shadow`): the
 /// mode, each demoted tool with its clear, the share of the calls that
 /// `enforce` stops, then each cell and rule that stops one.
@@ -1472,7 +1510,7 @@ fn render_reversibility(
     counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
     demoted: &[crate::protocol::DemotedTool],
 ) -> String {
-    use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
+    use littleguy_core::reversibility::{OLD_COUNTS, PIVOT_LIMIT, Tally, cell_name};
 
     let mut lines = vec![format!("reversibility: {mode}")];
     lines.extend(demoted.iter().map(|entry| {
@@ -1498,18 +1536,22 @@ fn render_reversibility(
     lines.push(tally.headline());
     if tally.calls > 0 {
         lines.push(format!(
-            "{} calls ran while a person watched, over {} ops in shadow",
-            tally.attended, tally.shadow_starts
+            "{} calls ran while a person watched, over {}",
+            tally.attended,
+            tally.ops()
         ));
     }
     for (cell, count) in &tally.would_ask {
-        lines.push(format!("  would ask   {:<24} {count}", cell_name(*cell)));
+        lines.push(format!("  ask         {:<24} {count}", cell_name(*cell)));
     }
     for (cell, count) in &tally.would_deny {
-        lines.push(format!("  would deny  {:<24} {count}", cell_name(*cell)));
+        lines.push(format!("  deny        {:<24} {count}", cell_name(*cell)));
     }
     if tally.pivot_asks > 0 {
         lines.push(format!("  pivot asks  {:<24} {}", "", tally.pivot_asks));
+        if tally.over_counts_pivots() {
+            lines.push(format!("    {PIVOT_LIMIT}"));
+        }
     }
     if tally.other_rules > 0 {
         lines.push(format!("  other rules {:<24} {}", "", tally.other_rules));
@@ -1762,31 +1804,94 @@ fn render_ahead(
     lines.join("\n")
 }
 
-/// One line for each model, then the total. A cost with unpriced calls is
-/// a floor, so it carries a `+`. A `partial` window starts before the
-/// oldest call that the ledger keeps, and a last line says so.
-fn render_spend(models: &[crate::protocol::ModelSpend], partial: bool) -> String {
-    use littleguy_core::diary::dollars;
+/// The threads that the spend names. It sums the rest in one line.
+const SPEND_THREADS: usize = 10;
 
-    let mut lines: Vec<String> = models
-        .iter()
-        .map(|row| {
-            format!(
-                "{}: {}, {} in, {} out, {}",
-                row.model,
-                counted(row.calls, "call"),
-                row.input_tokens,
-                row.output_tokens,
-                dollars(row.cost_usd_micros, row.unpriced_calls > 0)
-            )
-        })
-        .collect();
+/// The sum of `rows`, under the name `model`.
+fn sum_spend<'a>(model: String, rows: impl IntoIterator<Item = &'a ModelSpend>) -> ModelSpend {
+    let mut sum = ModelSpend {
+        model,
+        calls: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 0,
+        unpriced_calls: 0,
+    };
+    for row in rows {
+        sum.calls += row.calls;
+        sum.input_tokens += row.input_tokens;
+        sum.output_tokens += row.output_tokens;
+        sum.cost_usd_micros += row.cost_usd_micros;
+        sum.unpriced_calls += row.unpriced_calls;
+    }
+    sum
+}
+
+/// One row of the spend. A cost with unpriced calls is a floor, so it
+/// carries a `+`.
+fn spend_line(row: &ModelSpend) -> String {
+    format!(
+        "{}: {}, {} in, {} out, {}",
+        row.model,
+        counted(row.calls, "call"),
+        row.input_tokens,
+        row.output_tokens,
+        littleguy_core::diary::dollars(row.cost_usd_micros, row.unpriced_calls > 0)
+    )
+}
+
+/// One line for each chat (ADR `a-side-thread-shows-its-cost`): the main
+/// chat with `total` less the threads, then each thread with the models that
+/// it called. The lines add up to the total.
+fn spend_by_chat(total: &ModelSpend, threads: &[ThreadSpend]) -> Vec<String> {
+    use littleguy_core::thread_spend::rest;
+
+    let all = sum_spend(String::new(), threads.iter().flat_map(|one| &one.models));
+    let main = ModelSpend {
+        model: String::from("main chat"),
+        calls: rest(total.calls, all.calls),
+        input_tokens: rest(total.input_tokens, all.input_tokens),
+        output_tokens: rest(total.output_tokens, all.output_tokens),
+        cost_usd_micros: rest(total.cost_usd_micros, all.cost_usd_micros),
+        unpriced_calls: rest(total.unpriced_calls, all.unpriced_calls),
+    };
+    let (named, more) = threads.split_at(threads.len().min(SPEND_THREADS));
+    let mut lines = vec![String::from("by chat:"), format!("  {}", spend_line(&main))];
+    lines.extend(named.iter().map(|one| {
+        let models: Vec<&str> = one.models.iter().map(|row| row.model.as_str()).collect();
+        let name = format!(
+            "{} {} [{}]",
+            one.thread,
+            one_line(&one.name),
+            models.join(", ")
+        );
+        format!("  {}", spend_line(&sum_spend(name, &one.models)))
+    }));
+    if !more.is_empty() {
+        let name = counted(more.len() as u64, "more thread");
+        let rows = more.iter().flat_map(|one| &one.models);
+        lines.push(format!("  {}", spend_line(&sum_spend(name, rows))));
+    }
+    lines
+}
+
+/// One line for each model, then the total, then one line for each chat when
+/// a side thread ran. A `partial` window starts before the oldest call that
+/// the ledger keeps, and a last line says so.
+fn render_spend(models: &[ModelSpend], threads: &[ThreadSpend], partial: bool) -> String {
+    let mut lines: Vec<String> = models.iter().map(spend_line).collect();
     if models.is_empty() {
         lines.push(String::from("no model calls in this window"));
     } else {
-        let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
-        let floor = models.iter().any(|row| row.unpriced_calls > 0);
-        lines.push(format!("total: {}", dollars(total, floor)));
+        let total = sum_spend(String::from("total"), models);
+        let floor = total.unpriced_calls > 0;
+        lines.push(format!(
+            "total: {}",
+            littleguy_core::diary::dollars(total.cost_usd_micros, floor)
+        ));
+        if !threads.is_empty() {
+            lines.extend(spend_by_chat(&total, threads));
+        }
     }
     if partial {
         lines.push(String::from(
@@ -2141,8 +2246,69 @@ fn render_subthreads(entries: &[SubthreadEntry]) -> String {
         .join("\n")
 }
 
+/// `lg threads show` adds live status to history. Only refresh an empty history.
+pub async fn render_for(socket: &Path, request: &Request, response: &Response) -> (String, bool) {
+    let (Request::InSubthread { thread, .. }, Response::History { turns }) = (request, response)
+    else {
+        return render(response);
+    };
+    let check = async {
+        let status = Request::SubthreadShow { thread: *thread };
+        let phase = send_within(socket, &status, Duration::ZERO).await?;
+        let Response::Subthread { entry } = phase else {
+            return Ok::<_, anyhow::Error>(render(&phase));
+        };
+        if !turns.is_empty() {
+            return Ok((render_thread_history(&entry, turns), true));
+        }
+        if let Some(note) = first_turn(&entry) {
+            return Ok((note, true));
+        }
+        // The turn may have finished between history and the phase check.
+        let refreshed = send_within(socket, request, Duration::ZERO).await?;
+        Ok(match &refreshed {
+            Response::History { turns } => (render_thread_history(&entry, turns), true),
+            _ => render(&refreshed),
+        })
+    };
+    match tokio::time::timeout(Duration::from_secs(5), check).await {
+        Ok(Ok(output)) => output,
+        _ if !turns.is_empty() => render(response),
+        Ok(Err(error)) => (format!("error: cannot check thread status: {error}"), false),
+        Err(_) => (
+            String::from("error: timed out checking thread status"),
+            false,
+        ),
+    }
+}
+
+/// History only holds finished turns. Show what keeps the first one open.
+fn first_turn(entry: &SubthreadEntry) -> Option<String> {
+    use crate::protocol::SubthreadPhase;
+
+    match entry.phase {
+        SubthreadPhase::Working => Some(subthread_line(entry)),
+        SubthreadPhase::Waiting => Some(format!("{}\nSee `lg approvals`.", subthread_line(entry))),
+        SubthreadPhase::Idle | SubthreadPhase::Archived => None,
+    }
+}
+
+/// A failed first turn leaves no history. Its status still says what happened.
+fn render_thread_history(entry: &SubthreadEntry, turns: &[Turn]) -> String {
+    let header = subthread_line(entry);
+    if turns.is_empty() && entry.last_turn_failed {
+        return if entry.phase == crate::protocol::SubthreadPhase::Idle {
+            header
+        } else {
+            format!("{header}\n\nlast turn failed")
+        };
+    }
+    format!("{header}\n\n{}", render_history(turns))
+}
+
 /// One side thread as a line: its number, where it stands, and its name.
 fn subthread_line(entry: &SubthreadEntry) -> String {
+    let plain = |text: &str| text.replace(char::is_control, " ");
     let opener = match entry.opener {
         SubthreadOpener::Owner => "",
         SubthreadOpener::Assistant => " (opened by the assistant)",
@@ -2150,14 +2316,22 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
     let doing = entry.step.as_ref().map_or_else(String::new, |step| {
         format!(
             "\n   {}",
-            step.line(jiff::Timestamp::now().as_millisecond())
+            plain(&step.line(jiff::Timestamp::now().as_millisecond()))
         )
     });
+    let model = entry
+        .model
+        .as_ref()
+        .map_or_else(String::new, |model| format!(" [{}]", plain(&model.line())));
     format!(
-        "{} {}: {}{opener}{doing}",
+        "{} {}: {}{opener}{model}{doing}",
         entry.id,
-        entry.phase.label(),
-        entry.name()
+        if entry.last_turn_failed && entry.phase == crate::protocol::SubthreadPhase::Idle {
+            "idle (last turn failed)"
+        } else {
+            entry.phase.label()
+        },
+        plain(&entry.name())
     )
 }
 
@@ -2235,8 +2409,40 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_thread_line_says_what_the_thread_does_now() {
-        let mut entry = super::SubthreadEntry {
+    fn the_reflexes_show_their_switch_and_their_numbers() {
+        use littleguy_core::reflex_verdict::{Arms, Switch, Verdict};
+
+        let text = render_reflexes(&[crate::protocol::ReflexView {
+            name: String::from("index"),
+            when: String::from("it searches"),
+            then: String::from("the index answers"),
+            expect: String::from("no second search"),
+            switch: Switch::On,
+            verdict: Verdict::Works,
+            arms: Arms {
+                shown: 60,
+                shown_did: 45,
+                held: 20,
+                held_did: 8,
+            },
+            young: 2,
+            chars: 900,
+        }]);
+        assert!(
+            text.starts_with("index [measured]: On. It works."),
+            "{text}"
+        );
+        assert!(text.contains("With the text: 45 of 60 tasks (75%)"));
+        assert!(text.contains("Held back: 8 of 20 tasks (40%)"));
+        assert_eq!(
+            render_reflexes(&[]),
+            "The config has no reflex. Add a [[reflex]] table to lg.toml."
+        );
+    }
+
+    fn working_thread() -> SubthreadEntry {
+        super::SubthreadEntry {
+            last_turn_failed: false,
             id: littleguy_core::SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: crate::protocol::SubthreadPhase::Working,
@@ -2246,8 +2452,149 @@ mod tests {
             created_ms: 0,
             active_ms: 0,
             step: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn show_keeps_nonempty_history_if_status_is_unavailable() {
+        let request = crate::threads_command::beside(Some(working_thread().id), Request::History);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let history = Response::History {
+            turns: vec![crate::protocol::Turn {
+                from: crate::protocol::Speaker::Person,
+                text: String::from("hello"),
+            }],
         };
+        assert_eq!(
+            render_for(&socket, &request, &history).await,
+            render(&history)
+        );
+        let (text, ok) = render_for(&socket, &request, &Response::History { turns: vec![] }).await;
+        assert!(!ok, "{text}");
+        assert!(text.contains("thread status"), "{text}");
+    }
+
+    async fn show_history(
+        entry: SubthreadEntry,
+        turns: Vec<Turn>,
+        completed: Option<Response>,
+    ) -> (String, bool) {
+        let thread = entry.id;
+        let request = crate::threads_command::beside(Some(thread), Request::History);
+        let history = Response::History { turns };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let listener = local::bind(&socket).unwrap();
+        let daemon = async {
+            let status = Request::SubthreadShow { thread };
+            let mut replies = vec![(&status, Response::Subthread { entry })];
+            if let Some(turns) = completed {
+                replies.push((&request, turns));
+            }
+            for (expected, response) in replies {
+                let (read, mut write) = local::accept(&listener).await.unwrap().into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                assert_eq!(&serde_json::from_str::<Request>(&line).unwrap(), expected);
+                let mut answer = serde_json::to_vec(&response).unwrap();
+                answer.push(b'\n');
+                write.write_all(&answer).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(render_for(&socket, &request, &history), daemon)
+        })
+        .await
+        .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn show_adds_status_without_refetching_nonempty_history() {
+        let turn = Turn {
+            from: Speaker::Person,
+            text: String::from("hello"),
+        };
+        let (text, ok) = show_history(working_thread(), vec![turn], None).await;
+        assert!(ok);
+        assert_eq!(text, "#3 working: Docs\n\nyou: hello");
+    }
+
+    #[tokio::test]
+    async fn show_checks_the_thread_when_its_first_turn_waits_for_approval() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Waiting;
+        let (text, ok) = show_history(entry, vec![], None).await;
+        assert!(ok);
+        assert_eq!(text, "#3 waiting for you: Docs\nSee `lg approvals`.");
+    }
+
+    #[tokio::test]
+    async fn show_refreshes_history_when_the_first_turn_just_finished() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        let history = Response::History {
+            turns: vec![crate::protocol::Turn {
+                from: crate::protocol::Speaker::Person,
+                text: String::from("just finished"),
+            }],
+        };
+        let expected = (String::from("#3 idle: Docs\n\nyou: just finished"), true);
+        assert_eq!(show_history(entry, vec![], Some(history)).await, expected);
+    }
+
+    #[tokio::test]
+    async fn show_reports_a_failed_first_turn_without_history() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        entry.last_turn_failed = true;
+        let history = Response::History { turns: vec![] };
+        let (text, ok) = show_history(entry, vec![], Some(history)).await;
+        assert!(ok);
+        assert_eq!(text, "#3 idle (last turn failed): Docs");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn show_bounds_the_wait_for_a_silent_daemon() {
+        for stall_on_refresh in [false, true] {
+            check_thread_deadline(stall_on_refresh).await;
+        }
+    }
+
+    async fn check_thread_deadline(stall_on_refresh: bool) {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        let request = crate::threads_command::beside(Some(entry.id), Request::History);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let listener = local::bind(&socket).unwrap();
+        let history = Response::History { turns: vec![] };
+        let ((text, ok), _stream) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(render_for(&socket, &request, &history), async {
+                if stall_on_refresh {
+                    let (read, mut write) = local::accept(&listener).await.unwrap().into_split();
+                    let mut line = String::new();
+                    BufReader::new(read).read_line(&mut line).await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let mut answer = serde_json::to_vec(&Response::Subthread { entry }).unwrap();
+                    answer.push(b'\n');
+                    write.write_all(&answer).await.unwrap();
+                }
+                local::accept(&listener).await.unwrap()
+            })
+        })
+        .await
+        .unwrap();
+        assert!(!ok, "{text}");
+        assert!(text.contains("timed out checking thread status"), "{text}");
+    }
+
+    #[test]
+    fn a_thread_line_says_what_the_thread_does_now() {
+        let mut entry = working_thread();
         assert_eq!(super::subthread_line(&entry), "#3 working: Docs");
+        assert!(first_turn(&entry).unwrap().contains("working"));
         entry.step = Some(crate::protocol::SubthreadStep {
             number: 1,
             about: String::from("Running cargo test"),
@@ -2256,6 +2603,49 @@ mod tests {
         assert_eq!(
             super::subthread_line(&entry),
             "#3 working: Docs\n   Running cargo test (4m)"
+        );
+        entry.step = None;
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        assert_eq!(first_turn(&entry), None);
+        entry.last_turn_failed = true;
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 idle (last turn failed): Docs"
+        );
+        entry.phase = crate::protocol::SubthreadPhase::Working;
+        entry.model = Some(littleguy_core::thread_model::ThreadModel {
+            provider: Some(littleguy_core::ModelProvider::Claude),
+            name: Some(String::from("claude-opus-5-5")),
+            reasoning: None,
+        });
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 working: Docs [claude claude-opus-5-5]"
+        );
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        assert_eq!(
+            render_thread_history(&entry, &[]),
+            "#3 idle (last turn failed): Docs [claude claude-opus-5-5]"
+        );
+        entry.last_turn_failed = false;
+        assert_eq!(
+            render_thread_history(&entry, &[]),
+            "#3 idle: Docs [claude claude-opus-5-5]\n\nno conversation yet"
+        );
+        let turn = Turn {
+            from: Speaker::Person,
+            text: String::from("hello"),
+        };
+        entry.last_turn_failed = true;
+        assert_eq!(
+            render_thread_history(&entry, &[turn]),
+            "#3 idle (last turn failed): Docs [claude claude-opus-5-5]\n\nyou: hello"
+        );
+        entry.phase = crate::protocol::SubthreadPhase::Archived;
+        entry.title = Some(String::from("Doc\ns\x1b!"));
+        assert_eq!(
+            render_thread_history(&entry, &[]),
+            "#3 archived: Doc s ! [claude claude-opus-5-5]\n\nlast turn failed"
         );
     }
 
@@ -2773,11 +3163,25 @@ mod tests {
             lines[2],
             "3 calls ran while a person watched, over 2 ops in shadow"
         );
-        assert!(lines[3].starts_with("  would ask   write, irreversible"));
+        assert!(lines[3].starts_with("  ask         write, irreversible"));
         assert!(lines[3].ends_with(" 3"));
         assert!(lines[4].starts_with("  pivot asks"));
-        assert_eq!(lines[5], "units 2, violations 0");
-        assert_eq!(lines[6], "unknown outcomes: rerun 1");
+        assert!(lines[5].contains("the pivot asks can be too many"));
+        assert_eq!(lines[6], "units 2, violations 0");
+        assert_eq!(lines[7], "unknown outcomes: rerun 1");
+        // Under `enforce`, the text does not speak of shadow (issue #659).
+        counters.shadow_starts = 0;
+        counters.enforce_starts = 2;
+        let text = render_reversibility("enforce", Some(&counters), &[]);
+        assert!(
+            text.contains("4 of 8 calls stopped under enforce"),
+            "{text}"
+        );
+        assert!(text.contains("over 2 ops in enforce"), "{text}");
+        assert!(
+            !text.contains("shadow") && !text.contains("would"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3178,8 +3582,11 @@ mod tests {
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {
-        assert_eq!(render_spend(&[], false), "no model calls in this window");
-        let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
+        assert_eq!(
+            render_spend(&[], &[], false),
+            "no model calls in this window"
+        );
+        let row = |model: &str, cost, unpriced| ModelSpend {
             model: model.to_owned(),
             calls: 3,
             input_tokens: 900,
@@ -3190,6 +3597,7 @@ mod tests {
         assert_eq!(
             render_spend(
                 &[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)],
+                &[],
                 false
             ),
             "sonnet: 3 calls, 900 in, 120 out, $1.234567\n\
@@ -3198,18 +3606,72 @@ mod tests {
         );
         // An unpriced call makes the cost a floor.
         assert_eq!(
-            render_spend(&[row("free", 0, 2)], false),
+            render_spend(&[row("free", 0, 2)], &[], false),
             "free: 3 calls, 900 in, 120 out, $0.00+\ntotal: $0.00+"
         );
-        let one = crate::protocol::ModelSpend {
+        let one = ModelSpend {
             calls: 1,
             ..row("one", 1, 0)
         };
         assert_eq!(
-            render_spend(&[one], true),
+            render_spend(&[one], &[], true),
             "one: 1 call, 900 in, 120 out, $0.000001\n\
              total: $0.000001\n\
              the ledger keeps the runs of [runs] keep_days only, so older calls may be gone"
+        );
+    }
+
+    /// ADR `a-side-thread-shows-its-cost`: the lines of the chats add up to
+    /// the total.
+    #[test]
+    fn the_spend_shows_each_chat() {
+        let row = |model: &str, cost, unpriced| ModelSpend {
+            model: model.to_owned(),
+            calls: 2,
+            input_tokens: 900,
+            output_tokens: 120,
+            cost_usd_micros: cost,
+            unpriced_calls: unpriced,
+        };
+        let thread = |id, name: &str, models| ThreadSpend {
+            thread: littleguy_core::SubthreadId::new(id).unwrap(),
+            name: name.to_owned(),
+            models,
+        };
+        let models = [
+            row("opus", 6_000, 0),
+            row("haiku (threads)", 0, 2),
+            row("sonnet (threads)", 3_000, 0),
+        ];
+        let threads = [
+            thread(4, "Docs\n#9 fake", vec![row("sonnet", 3_000, 0)]),
+            thread(2, "Tests", vec![row("haiku", 0, 2)]),
+        ];
+        let text = render_spend(&models, &threads, false);
+        let (_, chats) = text.split_once("total: $0.009+\n").unwrap();
+        let lines: Vec<&str> = chats.lines().collect();
+        assert_eq!(lines.len(), 4, "a name adds no line: {text}");
+        assert_eq!(lines[0], "by chat:");
+        assert_eq!(lines[1], "  main chat: 2 calls, 900 in, 120 out, $0.006");
+        assert!(lines[2].starts_with("  #4 Docs"), "{text}");
+        assert!(lines[2].ends_with(" [sonnet]: 2 calls, 900 in, 120 out, $0.003"));
+        assert_eq!(
+            lines[3],
+            "  #2 Tests [haiku]: 2 calls, 900 in, 120 out, $0.00+"
+        );
+        // A long list ends with the sum of the rest.
+        let many: Vec<_> = (1..=12)
+            .map(|id| thread(id, "T", vec![row("sonnet", 1_000, 0)]))
+            .collect();
+        let all: Vec<_> = many.iter().flat_map(|one| one.models.clone()).collect();
+        let text = render_spend(&all, &many, false);
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("  #")).count(),
+            10
+        );
+        assert!(
+            text.ends_with("\n  2 more threads: 4 calls, 1800 in, 240 out, $0.002"),
+            "{text}"
         );
     }
 
@@ -4033,6 +4495,7 @@ mod tests {
                 text: String::from("Connect `acme`, then the call goes on."),
                 connect: need(),
                 undo: Vec::new(),
+                undo_asked: None,
                 approval_ends_undo: false,
                 happened: Vec::new(),
             }],
@@ -4066,6 +4529,7 @@ mod tests {
                     integration: Some(String::from("acme")),
                 }),
                 undo: Vec::new(),
+                undo_asked: None,
                 approval_ends_undo: false,
                 happened: Vec::new(),
             }];

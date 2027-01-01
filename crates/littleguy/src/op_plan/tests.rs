@@ -201,8 +201,10 @@ async fn the_tool_checks_the_plan() {
     let ctx = autumn_harvest_agent::ToolContext::new(autumn_harvest_agent::RunId::new("run"), "c1");
     let ok = tool.execute(steps("a", "todo"), &ctx).await.unwrap();
     assert_eq!(ok, json!({"ok": true, "steps": 1}));
-    let refused = tool.execute(json!({"steps": []}), &ctx).await;
-    assert!(refused.is_err());
+    for bad in [json!({}), json!({"steps": []}), steps("a", "pending")] {
+        let error = tool.execute(bad, &ctx).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
+    }
     assert_eq!(tool.effect(), ToolEffect::ReadOnly);
 }
 
@@ -247,6 +249,19 @@ fn a_catalog_call_counts_by_the_name_of_its_tool() {
         result("c1"),
     ]);
     assert!(planned(&coding, PlanOps::Project, BIG).is_some());
+    let twice = request(vec![
+        ChatMessage::text(ChatRole::User, "fix it"),
+        call(
+            "c1",
+            EXECUTE_TOOL,
+            json!({"name": EXECUTE_TOOL, "arguments": {
+                "name": "project_read",
+                "arguments": {"project": "app", "path": "a.rs"},
+            }}),
+        ),
+        result("c1"),
+    ]);
+    assert!(planned(&twice, PlanOps::Project, BIG).is_some());
     let planning = request(vec![
         ChatMessage::text(ChatRole::User, "fix it"),
         call(

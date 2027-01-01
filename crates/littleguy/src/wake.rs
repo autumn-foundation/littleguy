@@ -28,7 +28,9 @@
 //!   pending ([`PendingPass`]), so one pass costs one model call at most.
 //! - **A follow-up** wakes at the next wake that the assistant booked with
 //!   `wake` (ADR 0023). Its prompt is fixed: the text of the wake stays
-//!   in the store, where `list_plans` shows it.
+//!   in the store, where `list_plans` shows it. Its tick asks the precheck
+//!   too, which skips it when the owner took back each wake that was due
+//!   (ADR `an-undone-wake-asks-no-model`).
 //!
 //! When a one-shot wake ran and nothing else is planned, the plan turns the
 //! engine timer off. Otherwise the engine would book the same tick again.
@@ -48,6 +50,8 @@
 //! outside (ADR `a-tick-writes-its-workspace`).
 
 use std::sync::Arc;
+#[cfg(feature = "followups")]
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -55,7 +59,7 @@ use anyhow::{Result, bail};
 use autumn_harvest::policy::Schedule;
 use autumn_harvest_agent::agent::MIN_CUSTOM_HEARTBEAT_SECS;
 use autumn_harvest_agent::{AgentHeartbeat, AgentOp, Control, HeartbeatSetting};
-#[cfg(any(feature = "heartbeat", feature = "reflection"))]
+#[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
 use autumn_harvest_agent::{BoxFuture, HeartbeatTask, Precheck};
 use jiff::Timestamp;
 
@@ -64,7 +68,7 @@ use autumn_harvest::schedule_plan::next_fire_after;
 use littleguy_core::QuietHours;
 use littleguy_core::tick_target::TickKind;
 use littleguy_core::{BriefConfig, HeartbeatConfig};
-#[cfg(feature = "heartbeat")]
+#[cfg(any(feature = "heartbeat", feature = "followups"))]
 use littleguy_stores::SqliteStores;
 
 /// The first line of the prompt of a brief tick.
@@ -443,12 +447,45 @@ impl ArmedKind {
     }
 }
 
-/// What the precheck decided for the last heartbeat tick, for the tick log.
-#[cfg(feature = "heartbeat")]
+/// The time of the wake that the engine timer runs next, in epoch
+/// milliseconds. The daemon sets it with each arm, and the precheck of a
+/// follow-up reads it.
+///
+/// The tick ends the booked wakes up to this time. So the precheck asks for
+/// the same wakes, and the clock of the host has no part in the answer.
+#[cfg(feature = "followups")]
+#[derive(Debug)]
+pub struct TickTime(AtomicI64);
+
+#[cfg(feature = "followups")]
+impl Default for TickTime {
+    /// With no time known, each wake that waits is due. The tick then runs.
+    fn default() -> Self {
+        Self(AtomicI64::new(i64::MAX))
+    }
+}
+
+#[cfg(feature = "followups")]
+impl TickTime {
+    /// Keeps `at_ms`.
+    pub fn set(&self, at_ms: i64) {
+        self.0.store(at_ms, Ordering::SeqCst);
+    }
+
+    /// The time that was set last.
+    #[must_use]
+    pub fn get(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// What the precheck decided for the last heartbeat or follow-up tick, for
+/// the tick log.
+#[cfg(any(feature = "heartbeat", feature = "followups"))]
 #[derive(Debug, Default)]
 pub struct Verdict(AtomicU8);
 
-#[cfg(feature = "heartbeat")]
+#[cfg(any(feature = "heartbeat", feature = "followups"))]
 impl Verdict {
     /// No verdict since the last read. Only the tick log reads one.
     #[cfg(any(feature = "self-debug", test))]
@@ -461,7 +498,7 @@ impl Verdict {
         self.0.store(value, Ordering::SeqCst);
     }
 
-    /// Whether the precheck skipped the last heartbeat tick, and forgets it.
+    /// Whether the precheck skipped the last tick that asked, and forgets it.
     /// `None` when no precheck ran since.
     #[cfg(any(feature = "self-debug", test))]
     #[must_use]
@@ -1082,7 +1119,9 @@ impl Wake {
                     &marked(FOLLOWUP_MARK, FOLLOWUP_PROMPT),
                     every,
                     self.grants.actions,
-                ),
+                )
+                // An undo can take back a wake that is due (issue #688).
+                .precheck(),
             ),
             #[cfg(feature = "reflection")]
             Kind::Reflection => {
@@ -1132,8 +1171,11 @@ fn interval(now: Timestamp, at: Timestamp) -> Duration {
 /// - A reflection runs only while its pass is pending, and it takes the
 ///   pass. So an engine timer that keeps the reflection setting by mistake
 ///   costs no model call after the first tick.
-/// - Any other tick always runs.
-#[cfg(any(feature = "heartbeat", feature = "reflection"))]
+/// - A follow-up runs only while a booked wake up to its time waits. The
+///   owner can take a due wake back, and its arm stays, because its tick may
+///   be open (issue #688).
+/// - A brief always runs.
+#[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
 #[derive(Debug)]
 pub struct Due {
     /// The goals and ideas, when they are on.
@@ -1142,8 +1184,14 @@ pub struct Due {
     /// Research open ideas when no goal is due.
     #[cfg(feature = "heartbeat")]
     pub research: bool,
+    /// The booked wakes. With no store, every follow-up runs.
+    #[cfg(feature = "followups")]
+    pub wakes: Option<Arc<SqliteStores>>,
+    /// The time of the wake that the timer runs.
+    #[cfg(feature = "followups")]
+    pub tick_time: Arc<TickTime>,
     /// Where the decision goes, for the tick log.
-    #[cfg(feature = "heartbeat")]
+    #[cfg(any(feature = "heartbeat", feature = "followups"))]
     pub verdict: Arc<Verdict>,
     /// The pass that waits for its reflection.
     #[cfg(feature = "reflection")]
@@ -1160,7 +1208,7 @@ impl Due {
     }
 }
 
-#[cfg(any(feature = "heartbeat", feature = "reflection"))]
+#[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
 impl Precheck for Due {
     fn should_run<'a>(&'a self, task: &'a HeartbeatTask) -> BoxFuture<'a, bool> {
         Box::pin(async move {
@@ -1178,6 +1226,15 @@ impl Precheck for Due {
             #[cfg(feature = "heartbeat")]
             if task.prompt.starts_with(HEARTBEAT_MARK) {
                 let run = self.worth_it(Timestamp::now().as_millisecond());
+                self.verdict.set(run);
+                return run;
+            }
+            #[cfg(feature = "followups")]
+            if task.prompt.starts_with(FOLLOWUP_MARK) {
+                let run = self
+                    .wakes
+                    .as_ref()
+                    .is_none_or(|wakes| wakes.wake_waits(self.tick_time.get()));
                 self.verdict.set(run);
                 return run;
             }
@@ -1725,7 +1782,11 @@ pub mod tests {
             plans: None,
             #[cfg(feature = "heartbeat")]
             research: false,
-            #[cfg(feature = "heartbeat")]
+            #[cfg(feature = "followups")]
+            wakes: None,
+            #[cfg(feature = "followups")]
+            tick_time: Arc::default(),
+            #[cfg(any(feature = "heartbeat", feature = "followups"))]
             verdict: Arc::default(),
             pass: Arc::clone(&pending),
         };
@@ -1746,7 +1807,7 @@ pub mod tests {
             !due.should_run(&reflection).await,
             "the same pass runs once"
         );
-        // A brief or a follow-up never asks for a pass.
+        // A brief never asks for a pass.
         let brief = HeartbeatTask {
             prompt: marked(BRIEF_MARK, "go"),
             ..HeartbeatTask::default()
@@ -1773,7 +1834,7 @@ pub mod tests {
             set(&arm).prompt.ends_with(FOLLOWUP_PROMPT),
             "a fixed prompt"
         );
-        assert!(!set(&arm).precheck);
+        assert!(set(&arm).precheck, "an undo can take it back");
         // The same wake again changes nothing.
         wake.set_followup(Some(at("2026-11-14T12:20:00Z")), now);
         assert_eq!(wake.arm(now, 0), None);
@@ -1998,6 +2059,10 @@ pub mod tests {
         let due = Due {
             plans: Some(Arc::clone(&stores)),
             research: true,
+            #[cfg(feature = "followups")]
+            wakes: None,
+            #[cfg(feature = "followups")]
+            tick_time: Arc::default(),
             verdict: Arc::clone(&verdict),
             #[cfg(feature = "reflection")]
             pass: Arc::default(),
@@ -2015,6 +2080,10 @@ pub mod tests {
             Due {
                 plans: None,
                 research: true,
+                #[cfg(feature = "followups")]
+                wakes: None,
+                #[cfg(feature = "followups")]
+                tick_time: Arc::default(),
                 verdict: Arc::default(),
                 #[cfg(feature = "reflection")]
                 pass: Arc::default(),
@@ -2037,6 +2106,10 @@ pub mod tests {
         let quiet_research = Due {
             plans: Some(Arc::clone(&stores)),
             research: false,
+            #[cfg(feature = "followups")]
+            wakes: None,
+            #[cfg(feature = "followups")]
+            tick_time: Arc::default(),
             verdict: Arc::default(),
             #[cfg(feature = "reflection")]
             pass: Arc::default(),
@@ -2047,5 +2120,45 @@ pub mod tests {
             .unwrap();
         stores.accept_goal(goal, 0).unwrap();
         assert!(quiet_research.should_run(&heartbeat).await, "a goal is due");
+    }
+
+    /// Issue #688: a follow-up runs only while a wake up to its time waits.
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn the_precheck_runs_a_followup_only_with_a_wake_that_is_due() {
+        const MINUTE: i64 = 60_000;
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let task = HeartbeatTask {
+            prompt: marked(FOLLOWUP_MARK, FOLLOWUP_PROMPT),
+            ..HeartbeatTask::default()
+        };
+        let time = Arc::new(TickTime::default());
+        let verdict = Arc::new(Verdict::default());
+        let due = |wakes: Option<&Arc<SqliteStores>>| Due {
+            #[cfg(feature = "heartbeat")]
+            plans: None,
+            #[cfg(feature = "heartbeat")]
+            research: false,
+            wakes: wakes.cloned(),
+            tick_time: Arc::clone(&time),
+            verdict: Arc::clone(&verdict),
+            #[cfg(feature = "reflection")]
+            pass: Arc::default(),
+        };
+        let with = due(Some(&stores));
+        let first = stores.add_wake("a", 5 * MINUTE, "x", 0).unwrap();
+        stores.add_wake("b", 9 * MINUTE, "y", 0).unwrap();
+        assert!(with.should_run(&task).await, "no time is known yet");
+        time.set(5 * MINUTE);
+        assert!(with.should_run(&task).await, "the first wake is due");
+        assert_eq!(verdict.take_skipped(), Some(false));
+        stores.undo_booking("a", first).unwrap();
+        assert!(!with.should_run(&task).await, "the next is not due");
+        assert_eq!(verdict.take_skipped(), Some(true));
+        time.set(9 * MINUTE);
+        assert!(with.should_run(&task).await, "the next is due");
+        stores.finish_wakes(9 * MINUTE).unwrap();
+        assert!(!with.should_run(&task).await, "no wake waits");
+        assert!(due(None).should_run(&task).await, "no store says no");
     }
 }

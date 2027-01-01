@@ -1829,6 +1829,14 @@ mod tests {
             .into_iter()
             .filter(|path| !earlier.contains(path))
             .collect();
+        if ordered {
+            // Since AletheiaDB 0.7 the engine finds the damage itself. It
+            // loads no index, and the open fills a new one in its place.
+            assert!(kept.is_empty(), "{kept:?}");
+            drop(stores);
+            durability.close().await;
+            return;
+        }
         let [copy] = kept.as_slice() else {
             panic!("the open keeps one copy, not {kept:?}");
         };
@@ -1851,10 +1859,10 @@ mod tests {
     }
 
     /// The times of the files can agree on a volume that came back from a
-    /// copy. The open then finds the damage by its error.
+    /// copy. The engine then finds the damage by the count of the ids.
     #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_durable_memory_opens_when_the_engine_refuses_its_vector_index() {
+    async fn a_durable_memory_opens_when_the_engine_skips_its_vector_index() {
         for history in [0, 100] {
             a_torn_vector_index_opens(true, history).await;
         }

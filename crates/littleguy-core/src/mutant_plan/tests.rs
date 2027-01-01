@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 
 use super::*;
-use crate::mutant_gate::Outcome;
+use crate::mutant_gate::{Outcome, Verdict};
 
 fn tree(paths: &[&str]) -> BTreeSet<String> {
     paths.iter().map(|p| (*p).to_owned()).collect()
@@ -371,4 +371,50 @@ fn completed_runs_require_a_baseline_scenario() {
             parse_outcomes(&text).unwrap()
         );
     }
+}
+
+#[test]
+fn the_lines_of_a_shard_have_no_copy() {
+    let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+    let lines = lines_of(&names(&[
+        "src/b.rs:9:1: replace f -> u8 with 0",
+        "src/a.rs:10:5: delete field x from struct P expression in f",
+        "src/a.rs:2:32: replace > with == in g",
+        "src/a.rs:2:32: replace > with < in g",
+    ]))
+    .unwrap();
+    let lines: Vec<(&str, u32)> = lines.iter().map(|(f, l)| (f.as_str(), *l)).collect();
+    assert_eq!(lines, [("src/a.rs", 2), ("src/a.rs", 10), ("src/b.rs", 9)]);
+    for odd in [
+        "",
+        "src/a.rs",
+        "src/a.rs:x:1: f",
+        "src/a.rs:1: f",
+        ":1:2: f",
+    ] {
+        assert_eq!(lines_of(&names(&["src/a.rs:2:32: f", odd])), None, "{odd}");
+    }
+}
+
+#[test]
+fn a_part_of_the_code_shows_a_gain_and_never_no_gain() {
+    use Outcome::{Caught, Missed};
+    let arms = |old: &[(&str, Outcome)], new: &[(&str, Outcome)]| {
+        compare_part(&report(true, old), &report(true, new))
+    };
+    let gain = arms(
+        &[("a", Missed), ("b", Missed)],
+        &[("a", Caught), ("b", Missed)],
+    );
+    assert_eq!(gain.judgement.verdict, Verdict::Gain);
+    // Nothing shows that a build held `b`, so it is no survivor.
+    assert_eq!((gain.judgement.counted, gain.missed), (1, 0));
+    assert_eq!(gain.survivors, Vec::<String>::new());
+    let same = arms(&[("a", Missed)], &[("a", Missed)]);
+    assert_eq!(same.judgement.verdict, Verdict::Unmeasured);
+    let lost = arms(&[("a", Caught)], &[("a", Missed)]);
+    assert_eq!(lost.judgement.verdict, Verdict::Unmeasured);
+    assert_eq!(lost.judgement.lost, 1);
+    let broken = compare_part(&report(false, &[]), &report(true, &[("a", Caught)]));
+    assert_eq!(broken.judgement.verdict, Verdict::Unmeasured);
 }

@@ -38,6 +38,21 @@ pub fn is_name_text(name: &str) -> bool {
     name.chars().all(|c| is_name_char(u32::from(c)))
 }
 
+/// The SHA-256 of `name` in lower-case hex: a short key of a long name.
+#[must_use]
+pub fn digest(name: &str) -> String {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest as _, Sha256};
+
+    Sha256::digest(name.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +63,15 @@ mod tests {
         0x61C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068,
         0x2069,
     ];
+
+    /// The second test vector of FIPS 180-2 for SHA-256.
+    #[test]
+    fn a_digest_is_the_hex_of_the_sha256() {
+        assert_eq!(
+            digest("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn each_bidi_control_is_refused() {

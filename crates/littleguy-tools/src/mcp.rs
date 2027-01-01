@@ -27,11 +27,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use littleguy_core::fault::{self, Fault};
 use littleguy_core::mcp_meta::McpMeta;
+use littleguy_core::refusal::refused;
 use littleguy_core::{McpServer, McpTransport};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion, RequestMetaObject,
-    Tool as ListedTool,
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ProtocolVersion,
+    RequestMetaObject, Tool as ListedTool,
 };
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService, ServiceError,
@@ -58,6 +60,9 @@ pub const MAX_DESCRIPTION_CHARS: usize = 1_024;
 
 /// How long a connect and the tool list may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A refresh need not hold up the daemon for a full handshake and list.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often [`connect_known`] asks a server that has no known list and
 /// does not answer in time. A server that sleeps can need longer than one
@@ -128,9 +133,9 @@ pub async fn connect_with_meta(servers: &[McpServer], vars: &Vars, meta: &McpMet
 ///
 /// A server that lists its tools puts the list in `known`. A server that
 /// does not list keeps the tools of its list in `known`, and goes into
-/// [`McpTools::remembered`]. The first call of such a tool opens the
-/// connection. A server with no known list gets [`LIST_TRIES`] tries when
-/// it does not answer in time.
+/// [`McpTools::remembered`]. After a timeout the first call opens the
+/// connection. A server with a known list gets two seconds to refresh it.
+/// Without one it gets [`LIST_TRIES`] tries on timeout.
 pub async fn connect_known(
     servers: &[McpServer],
     vars: &Vars,
@@ -144,14 +149,11 @@ pub async fn connect_known(
         .collect();
     // The asks run inside this call and not in tasks of their own, so
     // nothing goes on when the caller gives up.
-    let asks = futures_util::future::join_all(connections.iter().map(|connection| {
-        let tries = if known.get(&connection.server).is_some() {
-            1
-        } else {
-            LIST_TRIES
-        };
-        connection.list_patiently(tries)
-    }))
+    let asks = futures_util::future::join_all(
+        connections
+            .iter()
+            .map(|connection| connection.list_patiently(known.get(&connection.server).is_some())),
+    )
     .await;
     let mut all = McpTools::default();
     let mut names = BTreeSet::new();
@@ -420,15 +422,27 @@ impl Connection {
         Ok(listed)
     }
 
-    /// Lists the tools of the server, with up to `tries` tries while it does
-    /// not answer in time. Any other error is an answer, so it ends the
-    /// tries.
-    async fn list_patiently(&self, tries: u32) -> Result<Vec<ListedTool>, McpError> {
-        let mut left = tries;
+    /// Give a refresh one short deadline across both connect and list.
+    /// Only a server without a saved list gets retries on timeout.
+    async fn list_patiently(&self, has_list: bool) -> Result<Vec<ListedTool>, McpError> {
+        let mut left = if has_list { 1 } else { LIST_TRIES };
         loop {
             left = left.saturating_sub(1);
-            match self.list().await {
-                Err(McpError::Timeout(_)) if left > 0 => self.forget().await,
+            let result = if has_list {
+                tokio::time::timeout(REFRESH_TIMEOUT, self.list())
+                    .await
+                    .unwrap_or(Err(McpError::Timeout(REFRESH_TIMEOUT)))
+            } else {
+                self.list().await
+            };
+            match result {
+                Err(error @ McpError::Timeout(_)) => {
+                    // The next attempt may be the first call of a remembered tool.
+                    self.forget().await;
+                    if left == 0 {
+                        return Err(error);
+                    }
+                }
                 other => return other,
             }
         }
@@ -495,10 +509,11 @@ impl Connection {
         arguments: Option<serde_json::Map<String, Value>>,
     ) -> Result<CallToolResult, AgentError> {
         let id = &self.server.id;
-        let client = self
-            .client()
-            .await
-            .map_err(|e| refuse(format!("the MCP server {id} is not open: {e}")))?;
+        let client = self.client().await.map_err(|e| {
+            // The call changed nothing, but the agent did nothing wrong.
+            Fault::Service.mark();
+            refused(format!("the MCP server {id} is not open: {e}"))
+        })?;
         let mut params = CallToolRequestParams::new(name.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
@@ -519,11 +534,25 @@ impl Connection {
                      The call may have run. The next call opens a new connection"
                 )))
             }
-            Err(error) => Err(refuse(format!(
-                "the MCP server {id} refused the call: {error}"
-            ))),
+            Err(error) => {
+                if matches!(&error, ServiceError::McpError(data)
+                    if data.code == ErrorCode::INVALID_PARAMS)
+                {
+                    Fault::Agent.mark();
+                }
+                Err(refuse(format!(
+                    "the MCP server {id} refused the call: {error}"
+                )))
+            }
         }
     }
+}
+
+/// Whose fault the error `result` is, when the server says so. The word
+/// changes only the telemetry, never what the engine does with the call.
+fn fault_of(result: &CallToolResult) -> Option<Fault> {
+    let word = result.meta.as_ref()?.get(fault::META)?.as_str()?;
+    Fault::of(word)
 }
 
 /// One tool of an MCP server.
@@ -560,11 +589,14 @@ impl McpTool {
         let arguments = match input {
             Value::Object(map) => Some(map),
             Value::Null => None,
-            _ => return Err(refuse("the input of an MCP tool is a JSON object")),
+            _ => return Err(refused("the input of an MCP tool is a JSON object")),
         };
         let result = self.connection.call(&self.mcp_name, arguments).await?;
         let text = result_text(&result);
         if result.is_error == Some(true) {
+            if let Some(fault) = fault_of(&result) {
+                fault.mark();
+            }
             return Err(refuse(format!("the tool {} failed: {text}", self.name)));
         }
         Ok(Value::String(text))

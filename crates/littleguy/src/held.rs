@@ -753,7 +753,15 @@ pub async fn keep(
         |state| record.save_held_attempt(id, state),
     )
     .await
-    .map_err(|error| format!("held entry {id} did not apply: {error}"))?;
+    .map_err(|error| {
+        let hint = if error.message().contains(" is full:") {
+            " If a removal also waits for this block, review it and keep the removal first \
+             if you agree. Then retry this edit."
+        } else {
+            ""
+        };
+        format!("held entry {id} did not apply: {error}{hint}")
+    })?;
     let now = jiff::Timestamp::now().as_millisecond();
     record
         .decide_held(id, HeldState::Kept, now)

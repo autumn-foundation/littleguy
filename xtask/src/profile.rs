@@ -18,6 +18,8 @@ use smop::prelude::*;
 
 mod answers;
 mod pages;
+mod pushes;
+mod recalls;
 mod replica;
 mod threads;
 
@@ -85,6 +87,18 @@ pub struct DaemonArgs {
     /// of one read.
     #[arg(long, default_value_t = 0)]
     pub reads: u32,
+    /// How many times the owner searches the memory after the messages,
+    /// through `lg recall`. The `recall` tool of the assistant takes the same
+    /// path. The messages then spread over topics, and the agent has 30
+    /// skills. With callgrind the profile holds only the searches, and the
+    /// summary prints the cost of one.
+    #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "idle", "pages", "pushes", "reads", "restart", "thread"])]
+    pub recalls: u32,
+    /// How many skills the agent keeps, each a `SKILL.md` of about 3 KB in
+    /// the skills folder. The idle tick looks at each one. With `--recalls`
+    /// the agent has 30 unless this says another number.
+    #[arg(long, default_value_t = 0)]
+    pub skills: u32,
     /// How many times a browser tab of the owner opens the chat and polls
     /// after the messages. An open tab polls once a minute, so these
     /// requests repeat all day. The summary prints the cost of one page
@@ -118,6 +132,14 @@ pub struct DaemonArgs {
     /// `--idle`.
     #[arg(long)]
     pub durable: bool,
+    /// How many times the agent edits a checkout of a project and pushes its
+    /// branch, instead of the messages of `--messages`. The project is the
+    /// source of `littleguy-core`, behind a git proxy on a loopback port,
+    /// and a model server calls the tools. The build adds the `projects`
+    /// feature. The summary prints the cost of one push and of its scan for
+    /// the house keys.
+    #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "restart", "thread"])]
+    pub pushes: u32,
     /// How many seconds the daemon may take to open its socket. Valgrind
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
@@ -384,16 +406,22 @@ fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&sent.stdout).into_owned())
 }
 
+/// The features that the phases of `args` need past the default ones.
+fn extra_features(args: &DaemonArgs) -> Vec<&'static str> {
+    [
+        (args.durable, replica::FEATURE),
+        (args.pushes > 0, pushes::FEATURE),
+    ]
+    .into_iter()
+    .filter_map(|(on, feature)| on.then_some(feature))
+    .collect()
+}
+
 /// Runs `lg serve` under `args.tool`, sends `args.messages` messages, stops
 /// it, and writes a summary beside the profile.
 pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
-    let more: &[&str] = if args.durable {
-        &[replica::FEATURE]
-    } else {
-        &[]
-    };
-    let lg = build_lg_with(root, args.tool, more)?;
+    let lg = build_lg_with(root, args.tool, &extra_features(args))?;
     let out = out_dir(root);
     fs::create_dir_all(&out)?;
     let home = out.join("home");
@@ -409,13 +437,21 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     if args.durable {
         text.push_str(&replica::section(&home.join("replica")));
     }
+    let rig = (args.pushes > 0)
+        .then(|| pushes::Rig::start(root, &home))
+        .transpose()?;
+    if let Some(rig) = rig {
+        text.push_str(&rig.section());
+    }
     fs::write_string(&config, text)?;
+    recalls::add_skills(&home, recalls::skills(args.skills, args.recalls))?;
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
-    let model = match args.answer {
-        0 => Model::Offline,
-        pieces => Model::Streams(args.wire, answers::serve(args.wire, pieces)?),
+    let model = match (rig, args.answer) {
+        (Some(rig), _) => Model::Pushes(rig),
+        (None, 0) => Model::Offline,
+        (None, pieces) => Model::Streams(args.wire, answers::serve(args.wire, pieces)?),
     };
     let start = Instant::now();
     let limit = Duration::from_secs(args.start_secs);
@@ -441,33 +477,32 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     };
     wait_for(&socket, &mut daemon, limit)?;
     println!("socket open after {:.1}s", start.elapsed().as_secs_f64());
-    if !args.restart {
-        send(&lg, &home, &socket, args.messages, trip_message)?;
+    if rig.is_some() {
+        ask(&lg, &home, &socket, &["chat", pushes::SYNC])?;
+        send(&lg, &home, &socket, args.pushes, pushes::message)?;
+        pushes::check(&home, args.pushes)?;
+    } else if !args.restart {
+        let text = if args.recalls > 0 {
+            topic_message
+        } else {
+            trip_message
+        };
+        send(&lg, &home, &socket, args.messages, text)?;
     }
     println!(
         "{} messages after {:.1}s",
-        args.messages,
+        if rig.is_some() {
+            args.pushes
+        } else {
+            args.messages
+        },
         start.elapsed().as_secs_f64()
     );
-    if args.thread > 0 {
-        ask(&lg, &home, &socket, &["threads", "new", "Trip"])?;
-    }
-    for n in 0..args.thread {
-        let id = format!("cli-thread-{n}");
-        let text = trip_message(n);
-        let to = ["--thread", threads::FIRST, "--message-id", &id];
-        ask(&lg, &home, &socket, &[&["chat", &text][..], &to].concat())?;
-    }
-    for _ in 0..args.reads {
-        for (command, _) in OWNER_READS {
-            ask(&lg, &home, &socket, &[command])?;
-        }
-    }
-    if args.pages > 0 {
-        let mut tab = pages::Tab::sign_in(&ask(&lg, &home, &socket, &["ui"])?)?;
-        for _ in 0..args.pages {
-            tab.visit()?;
-        }
+    owner_phases(&lg, &home, &socket, args)?;
+    if args.recalls > 0 {
+        let search = |n| ask(&lg, &home, &socket, &["recall", &topic_message(n)]).map(drop);
+        let profiled = (args.tool == Tool::Callgrind).then_some((&out, daemon.child.id()));
+        recalls::run(args.recalls, profiled, search)?;
     }
     if args.idle > 0 {
         std::thread::sleep(Duration::from_secs(args.idle));
@@ -477,6 +512,31 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     summarize(&out, args)
 }
 
+/// Runs the messages to a side thread, the reads and the pages of `args`.
+fn owner_phases(lg: &Path, home: &Path, socket: &Path, args: &DaemonArgs) -> Result<()> {
+    if args.thread > 0 {
+        ask(lg, home, socket, &["threads", "new", "Trip"])?;
+    }
+    for n in 0..args.thread {
+        let id = format!("cli-thread-{n}");
+        let text = trip_message(n);
+        let to = ["--thread", threads::FIRST, "--message-id", &id];
+        ask(lg, home, socket, &[&["chat", &text][..], &to].concat())?;
+    }
+    for _ in 0..args.reads {
+        for (command, _) in OWNER_READS {
+            ask(lg, home, socket, &[command])?;
+        }
+    }
+    if args.pages > 0 {
+        let mut tab = pages::Tab::sign_in(&ask(lg, home, socket, &["ui"])?)?;
+        for _ in 0..args.pages {
+            tab.visit()?;
+        }
+    }
+    Ok(())
+}
+
 /// The model of the profiled daemon.
 #[derive(Debug, Clone, Copy)]
 enum Model {
@@ -484,6 +544,8 @@ enum Model {
     Offline,
     /// The server of `--answer` at this address.
     Streams(answers::Wire, std::net::SocketAddr),
+    /// The server of `--pushes`, which calls the tools of the project.
+    Pushes(pushes::Rig),
 }
 
 /// `lg serve` with `model` on the files of `home`, as arguments of
@@ -499,6 +561,7 @@ fn serve_command(
     match model {
         Model::Offline => runner.args(["--model", "offline"]),
         Model::Streams(wire, _) => runner.args(wire.args()),
+        Model::Pushes(_) => runner.args(pushes::Rig::args()),
     };
     runner
         .arg("--config")
@@ -516,8 +579,14 @@ fn serve_command(
         .stdin(Stdio::null())
         .stdout(File::create(log)?)
         .stderr(File::create(log)?.try_clone()?);
-    if let Model::Streams(wire, at) = model {
-        runner.envs(wire.env(at));
+    match model {
+        Model::Offline => {}
+        Model::Streams(wire, at) => {
+            runner.envs(wire.env(at));
+        }
+        Model::Pushes(rig) => {
+            runner.envs(rig.env());
+        }
     }
     Ok(runner)
 }
@@ -630,12 +699,17 @@ const PER_OP: [(&str, &str); 4] = [
 ];
 
 /// The work of one tick, each with its label: the read of the next wake
-/// of the runtime. An idle tick reads it to learn whether a wake fell
-/// due. The summary divides its cost by the ticks.
-const PER_TICK: [(&str, &str); 1] = [(
-    "wake read",
-    "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
-)];
+/// of the runtime, and the look at the skills folder. An idle tick reads
+/// the wake to learn whether one fell due, and looks at the folder to
+/// learn whether a skill changed. The summary divides each cost by the
+/// ticks.
+const PER_TICK: [(&str, &str); 2] = [
+    (
+        "wake read",
+        "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
+    ),
+    ("skills look", "lg::skills::stamp "),
+];
 
 /// The commit count of the runtime database, which the idle tick reads
 /// to learn whether anything changed since its last drive. A quiet tick
@@ -781,7 +855,11 @@ fn count_of(line: &str) -> Option<u64> {
 fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
     match args.tool {
         Tool::Callgrind => {
-            let profile = out.join("daemon.callgrind.out");
+            let profile = if args.recalls > 0 {
+                recalls::profile(out)
+            } else {
+                out.join("daemon.callgrind.out")
+            };
             let summary = sh::cmd("callgrind_annotate")
                 .args(["--inclusive=yes", "--threshold=99"])
                 .arg(&profile)
@@ -832,6 +910,8 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
                 .chain(pages::lines(&tree, args.pages))
                 .chain(threads::lines(&tree, args.thread))
                 .chain(replica::lines(&tree))
+                .chain(pushes::lines(&tree, args.pushes))
+                .chain(recalls::line(&tree, args.recalls))
             {
                 let _ = writeln!(head, "{line}");
             }

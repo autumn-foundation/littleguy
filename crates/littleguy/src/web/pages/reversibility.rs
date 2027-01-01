@@ -14,7 +14,7 @@ use autumn_web::prelude::*;
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
-use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
+use littleguy_core::reversibility::{OLD_COUNTS, PIVOT_LIMIT, Tally, cell_name};
 
 use crate::protocol::DemotedTool;
 
@@ -148,32 +148,32 @@ fn tally_body(tally: &Tally) -> Markup {
         @if tally.calls > 0 {
             p.muted {
                 (tally.attended) " calls ran while a person watched, over "
-                (tally.shadow_starts) " ops in shadow."
+                (tally.ops()) "."
             }
         }
         @if tally.stopped > 0 {
             div.table-wrap {
                 table {
-                    thead { tr { th { "Enforce would" } th { "Cell" } th { "Calls" } } }
+                    thead { tr { th { "The gate" } th { "Cell" } th { "Calls" } } }
                     tbody {
                         @for (cell, count) in &tally.would_ask {
                             tr data-rule="ask" {
-                                td { "ask" } td { (cell_name(*cell)) } td { (count) }
+                                td { "asks" } td { (cell_name(*cell)) } td { (count) }
                             }
                         }
                         @for (cell, count) in &tally.would_deny {
                             tr data-rule="deny" {
-                                td { "deny" } td { (cell_name(*cell)) } td { (count) }
+                                td { "denies" } td { (cell_name(*cell)) } td { (count) }
                             }
                         }
                         @if tally.pivot_asks > 0 {
                             tr data-rule="pivot" {
-                                td { "ask" } td { "after a pivot" } td { (tally.pivot_asks) }
+                                td { "asks" } td { "after a pivot" } td { (tally.pivot_asks) }
                             }
                         }
                         @if tally.other_rules > 0 {
                             tr data-rule="other" {
-                                td { "refuse or hold" } td { "another rule" }
+                                td { "refuses or holds" } td { "another rule" }
                                 td { (tally.other_rules) }
                             }
                         }
@@ -181,6 +181,7 @@ fn tally_body(tally: &Tally) -> Markup {
                 }
             }
         }
+        @if tally.over_counts_pivots() { p.muted #pivot-limit { (PIVOT_LIMIT) "." } }
         @if tally.units > 0 || tally.violations > 0 {
             p { "Units " (tally.units) ", violations " (tally.violations) "." }
         }
@@ -216,6 +217,10 @@ mod tests {
         assert_eq!(html.matches("data-rule=\"deny\"").count(), 1);
         assert!(html.contains("write, irreversible"));
         assert!(html.contains("Unknown outcomes: timeout 1"));
+        assert!(!html.contains("pivot-limit"), "no pivot ask, no limit");
+        counters.pivot_asks = 1;
+        let html = reversibility_body("shadow", Some(&counters), &[], None).into_string();
+        assert!(html.contains(PIVOT_LIMIT), "{html}");
     }
 
     #[test]

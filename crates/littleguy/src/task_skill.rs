@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
-    ContentPart, ErrorKind, FnTool, TokenUsage, Tool, ToolEffect,
+    ContentPart, FnTool, TokenUsage, Tool, ToolEffect,
 };
+use littleguy_core::refusal::refused;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::task_skills::{NewTaskSkill, WriteUsage};
 use serde_json::json;
@@ -294,20 +295,18 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
             let writer = writer.clone();
             async move {
                 let task = littleguy_core::tool_args::text(&input, "task")
-                    .map_err(|problem| AgentError::new(ErrorKind::Tool, problem))?
+                    .map_err(refused)?
                     .trim();
                 if task.is_empty() {
-                    return Err(AgentError::new(
-                        ErrorKind::Tool,
-                        "`task` is empty: name the task",
-                    ));
+                    return Err(refused("`task` is empty: name the task"));
                 }
                 let key = row_key(&ctx);
                 let at_ms = jiff::Timestamp::now().as_millisecond();
+                // The writer keeps the skill in one last step.
                 let text = writer
                     .write(&key, littleguy_stores::task_skills::FROM_TOOL, task, at_ms)
                     .await
-                    .map_err(|error| AgentError::new(ErrorKind::Tool, error))?;
+                    .map_err(refused)?;
                 Ok(json!({"task_skill": text}))
             }
         },

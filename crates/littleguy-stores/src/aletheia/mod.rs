@@ -209,6 +209,8 @@ pub struct AletheiaStores {
     /// The lock of each write. It also holds the episode log that the
     /// store wrote last, for the next change of that log.
     writer: tokio::sync::Mutex<Option<Written>>,
+    /// Shared by recall, connect and skill discovery, including after reload.
+    refresh: tokio::sync::Mutex<()>,
     /// The background fill of the vectors that wait.
     filler: fill::Filler,
     template: Mutex<Vec<MemoryBlock>>,
@@ -287,7 +289,11 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config.vector_metric = VectorMetric::Cosine;
     config.timeout_ms = u64::from(CLOCK_LIMIT_MS);
     config.auto_vector_index = true;
-    config.database = log_settings();
+    config.database = if config.is_in_memory() {
+        log_settings()
+    } else {
+        disk_settings()
+    };
     if history > 0 {
         let mut temporal = TemporalVectorSettings::default();
         // A snapshot at each write that changes a vector, as the fill
@@ -324,7 +330,7 @@ const _: () = assert!(edges::EDGES_PER_WRITE + 2 < LOG_ENTRIES);
 /// daemon is the only writer of the memory, and it writes a few times a
 /// message. So a batch holds one write, and the flusher spends most of an
 /// idle second. In both modes a write returns once its frames are synced.
-pub(super) fn log_settings() -> toml::Table {
+fn log_settings() -> toml::Table {
     let mut wal = toml::Table::new();
     wal.insert("durability_mode".into(), "Synchronous".into());
     wal.insert("num_stripes".into(), 1.into());
@@ -335,6 +341,23 @@ pub(super) fn log_settings() -> toml::Table {
     let mut database = toml::Table::new();
     database.insert("wal".into(), wal.into());
     database.insert("query_limits".into(), limits.into());
+    database
+}
+
+/// The engine settings of a memory directory: those of the log, and cold
+/// storage (ADR `old-history-goes-to-disk`).
+///
+/// The engine then moves old versions to `cold.redb.sorted` in the directory
+/// on a thread of its own, once a minute. Only a version that is one hour old
+/// moves, and the current one of each node and edge never does. Those limits
+/// are the defaults of the engine. Each open of a directory needs these
+/// settings: an engine without them still opens, but does not see the
+/// versions on disk.
+pub(super) fn disk_settings() -> toml::Table {
+    let mut historical = toml::Table::new();
+    historical.insert("enable_cold_storage".into(), true.into());
+    let mut database = log_settings();
+    database.insert("historical".into(), historical.into());
     database
 }
 
@@ -376,6 +399,16 @@ pub fn fleet_template(dimensions: u32, history: usize) -> AletheiaDbConfig {
     db_config(String::new(), dimensions, history)
 }
 
+/// Finishes the fleet open after the engine restores the directory. As
+/// on a plain open, avoid reinserting every vector into a full index.
+///
+/// # Errors
+///
+/// Returns an error if the live or temporal index cannot be opened.
+pub async fn ready_on_fleet(db: &AletheiaDb) -> Result<(), AletheiaDbError> {
+    index::ready(db).await.map(drop)
+}
+
 /// Removes the record of the temporal vector index from the directory at
 /// `path`, so the next open does not turn it on with old settings.
 fn forget_history(path: &str) -> std::io::Result<()> {
@@ -391,7 +424,7 @@ fn now() -> Result<AletheiaTime, AletheiaDbError> {
 }
 
 /// The time now, in epoch milliseconds.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -666,6 +699,7 @@ impl AletheiaStores {
             open_millis,
             embedder,
             writer: tokio::sync::Mutex::new(None),
+            refresh: tokio::sync::Mutex::new(()),
             filler: fill::Filler::default(),
             template: Mutex::new(MemoryBlock::defaults()),
             history_from_ms: AtomicI64::new(NO_HISTORY),
@@ -2165,6 +2199,8 @@ impl AletheiaStores {
     }
 }
 
+#[cfg(test)]
+mod cold_tests;
 #[cfg(test)]
 mod edges_tests;
 #[cfg(test)]

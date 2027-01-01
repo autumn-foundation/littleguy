@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use autumn_harvest_agent::{AgentModel, BoxFuture};
-use littleguy_core::thread_model::{Route, ThreadModel, route};
+use littleguy_core::thread_model::{Route, ThreadModel, from_main, route};
 
 use crate::subthreads::Models;
 use crate::window::Window;
@@ -27,9 +27,24 @@ pub struct Maker {
 
 impl Models for Maker {
     fn build(&self, choice: &ThreadModel) -> Result<Arc<dyn AgentModel>> {
-        build_model(&args_for(&self.args, choice)?, &self.db, |var| {
-            self.keys.get(var)
-        })
+        let args = args_for(&self.args, choice)?;
+        if let Some(why) = crate::refused_reasoning(args.model, args.reasoning) {
+            bail!("model.reasoning {why}");
+        }
+        let needs_name = (cfg!(feature = "openai")
+            && matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter))
+            || (cfg!(feature = "chatgpt-plan") && matches!(args.model, ModelChoice::ChatgptPlan));
+        if needs_name && args.model_name.is_none() {
+            bail!(
+                "provider {} needs a model name: set model.name in the thread request",
+                provider_word(args.model)
+            );
+        }
+        build_model(&args, &self.db, |var| self.keys.get(var))
+    }
+
+    fn filled(&self, choice: &ThreadModel) -> Result<ThreadModel> {
+        Ok(filled(&args_for(&self.args, choice)?))
     }
 
     fn window<'a>(&'a self, choice: &'a ThreadModel) -> BoxFuture<'a, Option<Window>> {
@@ -37,6 +52,28 @@ impl Models for Maker {
             let args = args_for(&self.args, choice).ok()?;
             model_window(&args, &self.db, &|var| self.keys.get(var)).await
         })
+    }
+}
+
+/// The choice that names each part of `args`, the flags of a thread. No later
+/// change of `[model]` moves it (ADR `a-new-thread-names-its-model`).
+fn filled(args: &ServeArgs) -> ThreadModel {
+    ThreadModel {
+        provider: Some(args.model.into()),
+        name: args
+            .model_name
+            .clone()
+            .or_else(|| default_name(args.model).map(str::to_owned)),
+        reasoning: args.reasoning.map(Into::into),
+    }
+}
+
+/// The model of `provider` when no one names one.
+const fn default_name(provider: ModelChoice) -> Option<&'static str> {
+    match provider {
+        #[cfg(feature = "claude")]
+        ModelChoice::Claude => Some(littleguy_models::claude::DEFAULT_MODEL),
+        _ => None,
     }
 }
 
@@ -56,7 +93,7 @@ fn args_for(main: &ServeArgs, choice: &ThreadModel) -> Result<ServeArgs> {
     let same = provider == main.model;
     let mut args = main.clone();
     args.model = provider;
-    if !same || choice.name.is_some() {
+    if !from_main(same, choice.name.is_some()) {
         args.model_name.clone_from(&choice.name);
         args.reasoning = None;
     }
@@ -147,6 +184,57 @@ mod tests {
         assert_eq!(same.reasoning, Some(ReasoningChoice::Low));
     }
 
+    /// Issue 811: a thread with a filled choice runs on it beside each later
+    /// main chat.
+    #[test]
+    fn a_filled_choice_stays_when_the_main_chat_moves() {
+        let mains = [
+            main_chat(&[]),
+            serve_args(&["lg", "serve", "--model", "claude"]),
+            serve_args(&["lg", "serve", "--model", "openai", "--model-name", "gpt-x"]),
+            serve_args(&["lg", "serve"]),
+        ];
+        let high = ThreadModel {
+            reasoning: Some(ModelReasoning::High),
+            ..ThreadModel::default()
+        };
+        for asked in [
+            high,
+            choice(None, Some("c/d")),
+            choice(Some(ModelProvider::OpenRouter), None),
+            choice(Some(ModelProvider::Claude), None),
+        ] {
+            for then in &mains[..3] {
+                let first = args_for(then, &asked).unwrap();
+                let kept = filled(&first);
+                if first.model == ModelChoice::OpenRouter && first.model_name.is_none() {
+                    // No model can run, so no thread opens.
+                    continue;
+                }
+                for later in &mains {
+                    let runs = args_for(later, &kept).unwrap();
+                    assert_eq!(filled(&runs), kept, "{asked:?}");
+                    assert_eq!((runs.model, runs.reasoning), (first.model, first.reasoning));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn a_filled_choice_names_the_default_model_of_claude() {
+        let main = serve_args(&["lg", "serve", "--model", "claude"]);
+        let harder = ThreadModel {
+            reasoning: Some(ModelReasoning::High),
+            ..ThreadModel::default()
+        };
+        let kept = filled(&args_for(&main, &harder).unwrap());
+        assert_eq!(
+            kept.line(),
+            format!("claude {} high", littleguy_models::claude::DEFAULT_MODEL)
+        );
+    }
+
     #[test]
     fn another_provider_goes_through_the_relay_or_nowhere() {
         let claude = choice(Some(ModelProvider::Claude), None);
@@ -175,6 +263,30 @@ mod tests {
         assert_eq!((own.base_url, own.claude_endpoint), (None, None));
     }
 
+    #[test]
+    fn a_thread_needs_the_provider_before_its_model_name() {
+        let maker = Maker {
+            args: serve_args(&["lg", "serve", "--model", "offline"]),
+            db: PathBuf::from("/d/lg.db"),
+            keys: Arc::new(house_keys::HouseKeys::env_only(Arc::new(|_: &str| None))),
+        };
+        for (provider, enabled) in [
+            (ModelProvider::OpenAi, cfg!(feature = "openai")),
+            (ModelProvider::OpenRouter, cfg!(feature = "openai")),
+            (ModelProvider::ChatgptPlan, cfg!(feature = "chatgpt-plan")),
+        ] {
+            let error = maker
+                .build(&choice(Some(provider), None))
+                .map(|_| ())
+                .unwrap_err();
+            let expected = if enabled { "model.name" } else { "feature" };
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{provider:?}: {error:#}"
+            );
+        }
+    }
+
     #[cfg(all(feature = "claude", feature = "openai"))]
     #[test]
     fn a_choice_that_cannot_run_says_why() {
@@ -197,10 +309,16 @@ mod tests {
         let high = Some(ModelReasoning::High);
         assert_eq!(
             built(ModelProvider::Claude, Some("claude-sonnet-5-5"), high),
-            Ok(Some(String::from("claude-sonnet-5-5+effort=high")))
+            Ok(Some(String::from("claude-sonnet-5-5+effort:high")))
         );
         let off = built(ModelProvider::Claude, None, Some(ModelReasoning::None));
-        assert!(off.unwrap_err().contains("no off switch"));
+        let why = off.unwrap_err();
+        assert!(
+            why.contains("no off switch") && why.contains("model.reasoning"),
+            "{why}"
+        );
+        let missing = built(ModelProvider::OpenAi, None, None).unwrap_err();
+        assert!(missing.contains("model.name"), "{missing}");
         let key = built(ModelProvider::OpenAi, Some("gpt-x"), None);
         assert!(key.unwrap_err().contains("OPENAI_API_KEY"));
         let name = built(ModelProvider::OpenRouter, None, None);

@@ -1,6 +1,6 @@
 //! The `run_code` tool of the host backend.
 
-use autumn_harvest_agent::RunId;
+use autumn_harvest_agent::{ErrorKind, RunId};
 use littleguy_core::{
     RunEnv, RunLimits, SandboxApprove, SandboxBackend as Kind, SandboxConfig, SandboxFiles,
     SandboxLimits,
@@ -99,19 +99,19 @@ async fn the_view_holds_each_stream_whole_and_the_exit_code() {
 }
 
 #[tokio::test]
-async fn a_bad_input_is_a_tool_error() {
+async fn a_bad_input_is_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let tool = HostCode::new(runtime(dir.path()), dir.path());
     let error = tool
         .execute(json!({"runtime": "sh", "nope": 1}), &ctx())
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Tool);
+    assert_eq!(error.kind(), ErrorKind::Refused);
     let denied = tool
         .execute(json!({"runtime": "cobol", "code": "x"}), &ctx())
         .await
         .unwrap_err();
-    assert_eq!(denied.kind(), ErrorKind::Tool, "{denied:?}");
+    assert_eq!(denied.kind(), ErrorKind::Refused, "{denied:?}");
 }
 
 // Regression: an empty call got "missing field `runtime`", and coder
@@ -130,7 +130,7 @@ async fn an_empty_call_says_what_it_needs_and_why_it_is_empty() {
         (json!({"runtime": " ", "code": "ls"}), "`runtime`"),
     ] {
         let error = tool.execute(input.clone(), &ctx()).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+        assert_eq!(error.kind(), ErrorKind::Refused, "{input}");
         let text = error.message();
         for part in [missing, "sh", "cut", "Do not send", "shorter"] {
             assert!(text.contains(part), "{input}: {part}: {text}");

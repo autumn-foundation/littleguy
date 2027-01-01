@@ -6,7 +6,7 @@
 //! environment (ADR 0040). The key never goes in the config file, and the
 //! log never shows it.
 //!
-//! The workspace lives in [`WORKSPACE_DIR`] beside the database. The engine
+//! The workspace lives beside the database ([`workspace_for`]). The engine
 //! saves each change of a successful tool call there as a snapshot, so the
 //! files survive a restart. [`crate::workspace_blobs`] opens the store.
 
@@ -42,8 +42,18 @@ use littleguy_tools::{FetchTool, SearchTool};
 /// - `confinement` and `builtin`. Each returns a sealed marker that binds
 ///   the concrete type. A forwarded marker grants nothing, so the default
 ///   `None` says the same.
+///
+/// `forward_tool!(but labels)` leaves out the labels, for a wrapper whose
+/// result can hold the text of another tool.
 macro_rules! forward_tool {
     () => {
+        fn labels(&self) -> &[String] {
+            self.inner.labels()
+        }
+
+        $crate::tools::forward_tool!(but labels);
+    };
+    (but labels) => {
         fn name(&self) -> &str {
             self.inner.name()
         }
@@ -58,10 +68,6 @@ macro_rules! forward_tool {
 
         fn effect(&self) -> autumn_harvest_agent::ToolEffect {
             self.inner.effect()
-        }
-
-        fn labels(&self) -> &[String] {
-            self.inner.labels()
         }
 
         fn interruptible(&self) -> bool {
@@ -143,15 +149,76 @@ pub(crate) use forward_tool;
 /// The variable that holds the Brave Search API key.
 pub const SEARCH_KEY_ENV: &str = "LG_BRAVE_API_KEY";
 
-/// The folder of the workspace snapshots, beside the database.
+/// The folder of the workspace snapshots of [`HOME_DB`], beside it. Before
+/// issue #678 it was the folder of each database there.
 pub const WORKSPACE_DIR: &str = "workspace";
 
-/// The workspace folder beside the database `db`.
+/// The default name of a database.
+const HOME_DB: &str = "lg.db";
+
+/// The end of the workspace folder of each database with another name.
+const OWN_WORKSPACE_END: &str = ".workspace";
+
+/// The workspace folder of the database `db`, beside it: `workspace` for
+/// `lg.db`, and `<name>.workspace` for each other name.
+///
+/// The snapshots of two databases have the same scope, and the engine
+/// deletes each older snapshot of a scope. So no two databases share a
+/// folder (ADR `each-database-has-its-own-workspace`).
 #[must_use]
 pub fn workspace_for(db: &Path) -> PathBuf {
-    db.parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(WORKSPACE_DIR)
+    let name = match db.file_name() {
+        Some(name) if name != HOME_DB => {
+            let mut own = name.to_owned();
+            own.push(OWN_WORKSPACE_END);
+            own
+        }
+        _ => WORKSPACE_DIR.into(),
+    };
+    db.parent().unwrap_or_else(|| Path::new(".")).join(name)
+}
+
+/// The folder that keeps the other snapshots of generation `generation`,
+/// beside the workspace `folder`.
+#[must_use]
+pub fn workspace_aside(folder: &Path, generation: u64) -> PathBuf {
+    let mut name = folder
+        .file_name()
+        .map_or_else(|| WORKSPACE_DIR.into(), std::ffi::OsStr::to_owned);
+    name.push(format!(".before-{generation:016x}"));
+    folder.with_file_name(name)
+}
+
+/// Whether `name` is a name that [`workspace_for`] or [`workspace_aside`]
+/// gives.
+fn is_workspace_name(name: &str) -> bool {
+    let name = name
+        .rsplit_once(".before-")
+        .filter(|(_, tag)| tag.len() == 16 && tag.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map_or(name, |(folder, _)| folder);
+    name == WORKSPACE_DIR || name.ends_with(OWN_WORKSPACE_END)
+}
+
+/// Each workspace folder of a database in the folder of `db`, with the
+/// folders that keep older snapshots, by name.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be read.
+pub fn workspaces_beside(db: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let home = db
+        .parent()
+        .filter(|home| !home.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(home)? {
+        let entry = entry?;
+        if is_workspace_name(&entry.file_name().to_string_lossy()) && entry.path().is_dir() {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// The search key of `keys`, when it is set and not empty.
@@ -335,12 +402,21 @@ pub struct Tools {
     workspace: Option<PathBuf>,
     /// The codecs of the workspace snapshots.
     codecs: PayloadCodecs,
+    hold: Arc<crate::workspace_blobs::Hold>,
     /// Follows the workspace for the source runs of `sweep` (ADR 0044).
     #[cfg(feature = "research")]
     newest: Option<Arc<crate::workspace_blobs::Newest>>,
     /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
     #[cfg(feature = "catalog")]
     catalog: Option<Arc<crate::catalog::Catalog>>,
+    /// The rules of the repositories that the tools work on (ADR
+    /// `a-repository-brings-its-rules`).
+    #[cfg(feature = "house-rules")]
+    house_rules: Option<Arc<crate::projects::house_rules::HouseRules>>,
+    /// The reflexes of the config. The policy tells them which skills a run
+    /// loads.
+    #[cfg(feature = "reflexes")]
+    reflexes: Option<Arc<crate::reflexes::Book>>,
 }
 
 impl Tools {
@@ -373,11 +449,34 @@ impl Tools {
             list: tools,
             workspace: config.files.then(|| workspace_for(db)),
             codecs: PayloadCodecs::default(),
+            hold: Arc::default(),
             #[cfg(feature = "research")]
             newest: None,
             #[cfg(feature = "catalog")]
             catalog: None,
+            #[cfg(feature = "house-rules")]
+            house_rules: None,
+            #[cfg(feature = "reflexes")]
+            reflexes: None,
         }
+    }
+
+    /// Lets the model stack tell `rules` what each request holds.
+    #[cfg(feature = "house-rules")]
+    #[must_use]
+    pub fn with_house_rules(
+        mut self,
+        rules: Arc<crate::projects::house_rules::HouseRules>,
+    ) -> Self {
+        self.house_rules = Some(rules);
+        self
+    }
+
+    /// The rules of the repositories, when the agent has projects.
+    #[cfg(feature = "house-rules")]
+    #[must_use]
+    pub fn house_rules(&self) -> Option<Arc<crate::projects::house_rules::HouseRules>> {
+        self.house_rules.clone()
     }
 
     /// Encodes each workspace snapshot with `codecs`. Without this call, the
@@ -388,10 +487,25 @@ impl Tools {
         self
     }
 
+    /// Lets `hold` stop each write of a workspace file.
+    #[must_use]
+    pub fn workspace_hold(mut self, hold: Arc<crate::workspace_blobs::Hold>) -> Self {
+        self.hold = hold;
+        self
+    }
+
     /// Adds `extra`, such as the tools of the MCP servers.
     #[must_use]
     pub fn with(mut self, extra: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
         self.list.extend(extra);
+        self
+    }
+
+    /// Each tool, as `wrap` returns it.
+    #[cfg(feature = "subthreads")]
+    #[must_use]
+    pub fn mapped(mut self, wrap: impl FnMut(Arc<dyn Tool>) -> Arc<dyn Tool>) -> Self {
+        self.list = self.list.into_iter().map(wrap).collect();
         self
     }
 
@@ -433,6 +547,25 @@ impl Tools {
             .map(|tool| crate::purpose::Purposed::wrap(tool, goals))
             .collect();
         self
+    }
+
+    /// Each tool, with the reflexes of `book` that can answer it (ADR
+    /// `a-reflex-answers-a-move`).
+    #[cfg(feature = "reflexes")]
+    #[must_use]
+    pub fn reflexed(mut self, book: Option<&Arc<crate::reflexes::Book>>) -> Self {
+        if let Some(book) = book {
+            self.list = self.list.into_iter().map(|tool| book.wrap(tool)).collect();
+            self.reflexes = Some(Arc::clone(book));
+        }
+        self
+    }
+
+    /// The reflexes of the config, when it has some.
+    #[cfg(feature = "reflexes")]
+    #[must_use]
+    pub fn reflexes(&self) -> Option<Arc<crate::reflexes::Book>> {
+        self.reflexes.clone()
     }
 
     /// The catalog of the meta tools, when the catalog is on.
@@ -546,7 +679,10 @@ impl Tools {
         harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile) {
-        let store = self.workspace.clone().map(|root| self.store(root));
+        let store = self.workspace.clone().map(|root| {
+            let hold = Arc::clone(&self.hold);
+            crate::workspace_blobs::holdable(&self.store(root), self.codecs.clone(), hold)
+        });
         let harness = harness.tools(self.list);
         match store {
             Some(store) => (harness.workspace(store), profile.workspace()),
@@ -682,6 +818,37 @@ mod tests {
     #[test]
     fn a_bare_database_name_keeps_the_workspace_beside_it() {
         assert_eq!(workspace_for(Path::new("lg.db")), Path::new("workspace"));
+        assert_eq!(
+            workspace_for(Path::new("one.db")),
+            Path::new("one.db.workspace")
+        );
+    }
+
+    #[test]
+    fn no_two_databases_of_a_folder_share_a_workspace() {
+        let names = ["lg.db", "lg", "one.db", "one", "one.sqlite", "workspace"];
+        let folders: std::collections::BTreeSet<_> = names
+            .iter()
+            .map(|name| workspace_for(&Path::new("/d").join(name)))
+            .collect();
+        assert_eq!(folders.len(), names.len(), "{folders:?}");
+    }
+
+    #[test]
+    fn the_workspaces_of_a_folder_are_found_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("one.db");
+        let own = workspace_for(&db);
+        let shared = dir.path().join(WORKSPACE_DIR);
+        let aside = workspace_aside(&shared, 7);
+        for folder in [&own, &shared, &aside] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        for other in ["workspace.old", "workspaces", "skills", "a.before-1"] {
+            std::fs::create_dir(dir.path().join(other)).unwrap();
+        }
+        std::fs::write(dir.path().join("two.db.workspace"), "a file").unwrap();
+        assert_eq!(workspaces_beside(&db).unwrap(), [own, shared, aside]);
     }
 
     #[cfg(feature = "mcp")]

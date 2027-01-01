@@ -179,7 +179,7 @@ async fn a_bad_name_runtime_or_description_is_refused() {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Tool, "{name} {runtime}");
+        assert_eq!(error.kind(), ErrorKind::Refused, "{name} {runtime}");
     }
     assert_eq!(bench.scripts.stores.script_drafts().unwrap(), []);
 }
@@ -829,12 +829,10 @@ async fn read_and_list_show_the_accepted_code_and_the_drafts() {
     // Both carry the usage, so a revision can keep the interface.
     assert_eq!(read["draft"]["usage"], open_usage());
     assert_eq!(listed["scripts"][0]["args"][0]["pattern"], ".*");
-    assert!(
-        bench
-            .call("read_script", json!({"name": "nope"}), "r2")
-            .await
-            .is_err()
-    );
+    for input in [json!({"name": "nope"}), json!({})] {
+        let error = bench.call("read_script", input, "r2").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
+    }
 }
 
 #[tokio::test]

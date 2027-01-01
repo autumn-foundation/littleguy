@@ -19,6 +19,7 @@ pub mod byte_cut;
 pub mod call_answer;
 pub mod call_purpose;
 pub mod catalog;
+pub mod change_review;
 pub mod changes;
 pub mod clock;
 pub mod coach;
@@ -34,12 +35,14 @@ pub mod embed;
 pub mod entity;
 pub mod explore;
 pub mod fact_key;
+pub mod fault;
 pub mod find;
 pub mod folder_path;
 pub mod gate;
 pub mod grant_reach;
 pub mod held;
 pub mod house_keys;
+pub mod house_rules;
 pub mod ics;
 pub mod ids;
 pub mod lately;
@@ -52,6 +55,7 @@ pub mod memory_room;
 pub mod memory_ship;
 pub mod metaskill;
 pub mod metaskill_gate;
+pub mod moves;
 pub mod mutant_gate;
 pub mod mutant_plan;
 pub mod no_change;
@@ -73,6 +77,10 @@ pub mod real_gate;
 pub mod recall_window;
 pub mod reembed;
 pub mod ref_clash;
+pub mod reflex;
+pub mod reflex_rules;
+pub mod reflex_verdict;
+pub mod refusal;
 pub mod reload;
 pub mod request_size;
 pub mod resend;
@@ -83,6 +91,7 @@ pub mod run_key;
 pub mod scope_rebuild;
 pub mod script_name;
 pub mod script_usage;
+pub mod secret_scan;
 pub mod sensitive_ops;
 pub mod session_case;
 pub mod shelf;
@@ -100,6 +109,7 @@ pub mod tag_end;
 pub mod task_skill;
 pub mod tenant_name;
 pub mod thread_model;
+pub mod thread_spend;
 pub mod tick_calls;
 pub mod tick_model;
 pub mod tick_target;
@@ -125,17 +135,18 @@ pub use config::{
     ModelProvider, ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig,
     PlanConfig, PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig,
     RefineDimension, RemoteSanMateo, RemoteToken, Replica, ResearchConfig, ReversibilityConfig,
-    ReversibilityMode, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
-    SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig,
-    SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig,
-    UserConfig, chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
-    san_mateo_integration, slack_sender, toml_as_json,
+    ReversibilityMode, ReviewConfig, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig,
+    SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits,
+    ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig,
+    UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal, is_rust_channel,
+    rust_channel, san_mateo_integration, slack_sender, toml_as_json,
 };
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;
 
 pub use ids::{
-    ChannelId, IdError, MessageId, OwnerName, SenderId, SessionCaseId, SubthreadId, call_key,
+    ChannelId, IdError, MessageId, OpRunId, OwnerName, SenderId, SessionCaseId, SubthreadId,
+    call_key,
 };
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};

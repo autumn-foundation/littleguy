@@ -21,9 +21,10 @@ pub mod github;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
+use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
 use littleguy_core::call_key;
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::patches::{NewPatch, Patch, PatchFor, PatchStatus};
 use serde_json::{Value, json};
@@ -48,8 +49,10 @@ pub struct Patches {
     pub secrets: Arc<Vec<String>>,
 }
 
+/// A refusal of a call that changed nothing. The store writes a patch in
+/// one last step.
 fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
+    littleguy_core::refusal::refused(message)
 }
 
 fn now_ms() -> i64 {
@@ -652,12 +655,15 @@ fn propose_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
                 let key = call_key(&ctx);
                 // A retried call answers with the patch that it stored,
                 // before a new preparation against a branch that moved.
-                if let Some(stored) = patches.stores.patch_by_key(&key)? {
+                if let Some(stored) = patches.stores.patch_by_key(&key).map_err(as_refusal)? {
                     return Ok(proposed(stored.id, &stored.new, &files_of(&stored.new.edits)));
                 }
-                let proposal = proposal_of(&input)?;
+                let proposal = proposal_of(&input).map_err(as_refusal)?;
                 let prepared = patches.prepare(proposal).await.map_err(refuse)?;
-                let id = patches.stores.add_patch(&key, &prepared.patch, now_ms())?;
+                let id = patches
+                    .stores
+                    .add_patch(&key, &prepared.patch, now_ms())
+                    .map_err(as_refusal)?;
                 let files: Vec<&str> = prepared.changes.iter().map(|c| c.path.as_str()).collect();
                 Ok(proposed(id, &prepared.patch, &files))
             }
@@ -708,11 +714,11 @@ fn read_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
             let patches = Arc::clone(&shared);
             async move {
                 let id = littleguy_core::tool_args::whole(&input["id"])
-                    .ok_or_else(|| refuse("`id` must be a whole number"))?;
+                    .ok_or_else(|| refused("`id` must be a whole number"))?;
                 let patch = patches
                     .stores
                     .patch(id)?
-                    .ok_or_else(|| refuse(format!("there is no patch {id}")))?;
+                    .ok_or_else(|| refused(format!("there is no patch {id}")))?;
                 Ok(patches.entry(&patch, true))
             }
         },
@@ -777,7 +783,11 @@ fn withdraw_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
             async move {
                 let id = littleguy_core::tool_args::whole(&input["id"])
                     .ok_or_else(|| refuse("`id` must be a whole number"))?;
-                if patches.stores.withdraw_patch(id, now_ms())? {
+                let withdrawn = patches
+                    .stores
+                    .withdraw_patch(id, now_ms())
+                    .map_err(as_refusal)?;
+                if withdrawn {
                     Ok(json!({"patch": id, "status": "withdrawn"}))
                 } else {
                     Err(refuse(format!("patch {id} does not wait for the owner")))

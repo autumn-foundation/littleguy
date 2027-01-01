@@ -46,7 +46,7 @@ use super::graph::{
     LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, Reads, SCOPE, SCRIPT, SKILL, TOOL, each_node, find_one,
     int, patch, text,
 };
-use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, log_settings, mirror, now_ms};
+use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, disk_settings, mirror, now_ms};
 
 /// Every label of the store. The check counts each one.
 const LABELS: [&str; 19] = [
@@ -457,11 +457,12 @@ fn copy_tree(from: &Path, to: &Path, at: &[String]) -> Result<(), MoveError> {
 
 /// Opens the directory at `path` with no vector index. The move takes the
 /// old vectors off in large commits, so it needs the log of the store.
+/// It reads the old versions on disk too.
 async fn open_raw(path: &Path) -> Result<AletheiaDb, AletheiaDbError> {
     let mut config = AletheiaDbConfig::default();
     config.path = path.to_string_lossy().into_owned();
     config.timeout_ms = CALL_TIMEOUT_MS;
-    config.database = log_settings();
+    config.database = disk_settings();
     AletheiaDb::open(config).await
 }
 

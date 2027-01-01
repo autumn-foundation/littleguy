@@ -55,12 +55,17 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   tick, and is not the owner's word for the reviewer (issue #657).
 - **An ask is remembered.** The engine keeps a signal outside the history
   until the run reads it. The stores keep the ask, so a card does not offer
-  a step twice, also after a restart.
+  a step twice, also after a restart. The card names the step whose undo
+  is on its way. When nobody can take the waiting call back, it also says
+  that an approval makes the undo come too late (issue #659).
+- **An undo is no call.** `lg lately` names the calls of a tick, and an undo
+  of the owner adds none.
 - **Unknown outcomes.** A call that failed after it went out holds the next
   call of its tool. Its card asks what happened: it ran, or it did not run.
   After more unknown calls than the engine keeps, only a clear of the hold
   is left. `lg reconcile <id> <ran|not-run|clear>` does the same.
-  The owner then decides the waiting call. The reviewer of `approve =
+  The owner then decides the waiting call. The answer holds across messages,
+  even if this op never calls the tool again (#710). The reviewer of `approve =
   "auto"` skips such a call and each point of no return.
 - **Two writes of one note.** Each undo of a note raises its version. So
   the undo of an older write saw another version, and gave `Conflict`. An
@@ -83,6 +88,12 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   ask. A tick that writes a note and reads once asks nothing. A second read
   waits for the owner. autumn-harvest#3191 asks for the fix. `lg` does not
   work around the rule. Until then, `enforce` asks often.
+- `update_plan` is the one read with an undo. The plan block asks for the
+  call after each step, so as a plain read it ended the undo of the steps
+  before it (issue #659). It changes nothing outside the op, so its undo has
+  nothing to put back, and no card lists it as a step. The plan text stays
+  in the conversation after an undo. The model updates it, as the note of
+  the engine tells it to read the state again.
 - A write that no undo takes back is also `(internal, irreversible)`, and
   only reads have a waiver. So a write of a file asks, in a chat and on a
   tick. More tools that compensate lower this load. `plan` compensates

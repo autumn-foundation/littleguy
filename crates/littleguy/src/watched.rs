@@ -19,7 +19,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::reversibility::{
     Classified, CompensationStatus, Executed, Reconciled, UndoToken,
 };
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::activity::activity;
 
 use crate::daemon::live::Live;
@@ -114,6 +114,11 @@ impl Watched {
             let call = littleguy_core::call_key(ctx);
             #[cfg(feature = "thread-steps")]
             let _step = asked.as_ref().map(|asked| self.live.step(&asked.about));
+            // An approved call runs before the next model call, so the call
+            // itself says that the op works. An undo is not work of the op.
+            if stoppable {
+                self.live.works(run_id);
+            }
             let mut start = piece(&call, name, effect, ToolPhase::Start);
             if let Some(asked) = asked {
                 start.about = Some(asked.about);
@@ -122,7 +127,7 @@ impl Watched {
             self.live.tool(run_id, start);
             // A stopped op runs no more tools. The model reads why.
             let result = match self.live.refusal(run_id) {
-                Some(why) if stoppable => Err(AgentError::new(ErrorKind::Tool, why)),
+                Some(why) if stoppable => Err(littleguy_core::refusal::refused(why)),
                 _ => run().await,
             };
             let (phase, output) = match &result {

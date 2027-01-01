@@ -225,18 +225,19 @@ impl ClaudeModel {
     }
 }
 
-/// The id of `model` with its settings. A response cache keys on it.
+/// The id of `model` with its settings. A response cache keys on it, and the
+/// cost ledger keeps it. The ledger takes no `=`, so a setting has a `:`.
 fn model_id(model: &str, reasoning: Option<Reasoning>) -> String {
     let effort = reasoning.map(Reasoning::as_str);
     if model == DEFAULT_MODEL {
         format!(
-            "{model}+effort={}+fallbacks=default",
+            "{model}+effort:{}+fallbacks:default",
             effort.unwrap_or(EFFORT)
         )
     } else {
         effort.map_or_else(
             || model.to_string(),
-            |effort| format!("{model}+effort={effort}"),
+            |effort| format!("{model}+effort:{effort}"),
         )
     }
 }
@@ -1616,7 +1617,20 @@ mod tests {
         assert!(body.get("output_config").is_none());
         assert!(body.get("fallbacks").is_none());
         assert_eq!(model_id("claude-haiku-5-5", None), "claude-haiku-5-5");
-        assert!(model_id(DEFAULT_MODEL, None).contains("effort=high"));
+        assert!(model_id(DEFAULT_MODEL, None).contains("effort:high"));
+    }
+
+    /// Issue 812: the ledger recorded an id that it refused as `unknown`.
+    #[test]
+    fn the_ledger_takes_each_model_id() {
+        for effort in [None, Some(Reasoning::Low), Some(Reasoning::Max)] {
+            for model in [DEFAULT_MODEL, "claude-sonnet-5-5"] {
+                let id = model_id(model, effort);
+                let call = autumn_harvest::llm_ledger::LlmCall::new(&id, 0, 0);
+                assert!(call.validate().is_ok(), "{id}");
+                assert_eq!(littleguy_core::thread_spend::model_name(&id), model);
+            }
+        }
     }
 
     #[test]
@@ -2321,7 +2335,7 @@ mod tests {
     #[test]
     fn the_default_model_is_priced_though_its_id_names_its_settings() {
         let model = ClaudeModel::new("sk-test");
-        assert!(model.model_id().unwrap().contains("+effort="));
+        assert!(model.model_id().unwrap().contains("+effort:"));
         assert_eq!(
             model.cost_usd_micros(&TokenUsage::new(1_000, 1_000)),
             Some(4_000 + 20_000)

@@ -3,11 +3,9 @@
 //!
 //! `memory.db` stays the record of each idea, goal and script, and the
 //! skills folder of each skill. Many writers change them: the plan tools,
-//! the reflection, the council and the owner's pages and commands. So the
-//! mirror does not follow each writer. `recall` and `connect` call
-//! [`Refresh::refresh`] before they search, and the refresh brings the
-//! mirror level with `memory.db`. Only a changed idea or goal costs an
-//! embedding call.
+//! the reflection, the council and the owner's pages and commands. They
+//! queue each changed version in SQLite. Before a search, replay those
+//! versions and reconcile with the records to catch outside edits too.
 //!
 //! A current idea is open, and a current goal is proposed or active. A
 //! current skill loads from the folder, and a current script is accepted.
@@ -21,13 +19,10 @@
 //! `catalogs-search-by-meaning`).
 
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
-use std::collections::BTreeMap;
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use std::sync::Arc;
 
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use autumn_harvest_agent::AgentError;
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::model::BoxFuture;
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
@@ -37,7 +32,7 @@ use littleguy_stores::aletheia::AletheiaStores;
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use littleguy_stores::aletheia::Mirrored;
 #[cfg(feature = "plans")]
-use littleguy_stores::plans::{Goal, Idea, Note};
+use littleguy_stores::plans::{goal_text, idea_text};
 
 /// Brings a mirror level with its record before a search.
 pub trait Refresh: Send + Sync {
@@ -46,14 +41,12 @@ pub trait Refresh: Send + Sync {
     fn refresh(&self) -> BoxFuture<'_, ()>;
 }
 
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 /// The scope of the mirrored ideas and goals of `owner`.
 #[must_use]
 pub fn plans_scope(owner: &str) -> MemoryScope {
     MemoryScope::new(format!("{}:plans", crate::recall::scope_of(owner).as_str()))
 }
 
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 /// The scope of the mirrored skills and scripts of `owner`.
 #[must_use]
 pub fn skills_scope(owner: &str) -> MemoryScope {
@@ -68,10 +61,6 @@ pub fn skills_scope(owner: &str) -> MemoryScope {
 /// `memory.db` and the skills folder.
 pub struct KnowledgeMirror {
     stores: Arc<AletheiaStores>,
-    #[cfg_attr(
-        not(any(feature = "plans", feature = "scripts")),
-        expect(dead_code, reason = "only the plans and the scripts read memory.db")
-    )]
     record: Arc<SqliteStores>,
     #[cfg_attr(
         not(feature = "plans"),
@@ -119,14 +108,29 @@ impl KnowledgeMirror {
     /// Returns an error when a store fails.
     #[cfg(feature = "skills")]
     pub async fn sync_skills(&self) -> Result<usize, AgentError> {
-        match self.skills()? {
-            Some(skills) => {
-                self.stores
-                    .reconcile_docs(Mirrored::Skill, &self.skills, &skills)
-                    .await
-            }
-            None => Ok(0),
-        }
+        let Some(dir) = self
+            .skills_dir
+            .as_ref()
+            .and_then(crate::plans::SkillsDir::get)
+        else {
+            return Ok(0);
+        };
+        self.stores
+            .refresh_docs(&self.record, Mirrored::Skill, &self.skills, || {
+                let _guard = lock_shelf();
+                let loaded = crate::skills::load(&dir).map_err(|error| {
+                    AgentError::new(
+                        autumn_harvest_agent::ErrorKind::Unavailable,
+                        error.to_string(),
+                    )
+                })?;
+                Ok(loaded
+                    .skills
+                    .iter()
+                    .map(|skill| (skill.name.clone(), skill_text(skill)))
+                    .collect())
+            })
+            .await
     }
 
     /// The refresh of the skills alone, for `discover_skills`.
@@ -146,24 +150,29 @@ impl KnowledgeMirror {
         let mut wrote = 0;
         #[cfg(feature = "plans")]
         {
-            let plans = self.record.current_plans()?;
-            let ideas: BTreeMap<String, String> = plans
-                .ideas
-                .iter()
-                .map(|idea| (idea.id.to_string(), idea_text(idea)))
-                .collect();
-            let goals: BTreeMap<String, String> = plans
-                .goals
-                .iter()
-                .map(|goal| (goal.id.to_string(), goal_text(goal)))
-                .collect();
             wrote += self
                 .stores
-                .reconcile_docs(Mirrored::Idea, &self.plans, &ideas)
+                .refresh_docs(&self.record, Mirrored::Idea, &self.plans, || {
+                    Ok(self
+                        .record
+                        .current_plans()?
+                        .ideas
+                        .iter()
+                        .map(|idea| (idea.id.to_string(), idea_text(idea)))
+                        .collect())
+                })
                 .await?;
             wrote += self
                 .stores
-                .reconcile_docs(Mirrored::Goal, &self.plans, &goals)
+                .refresh_docs(&self.record, Mirrored::Goal, &self.plans, || {
+                    Ok(self
+                        .record
+                        .current_plans()?
+                        .goals
+                        .iter()
+                        .map(|goal| (goal.id.to_string(), goal_text(goal)))
+                        .collect())
+                })
                 .await?;
         }
         #[cfg(feature = "skills")]
@@ -172,45 +181,24 @@ impl KnowledgeMirror {
         }
         #[cfg(feature = "scripts")]
         {
-            let scripts: BTreeMap<String, String> = self
-                .record
-                .scripts()?
-                .iter()
-                .map(|script| (script.name.clone(), script_text(script)))
-                .collect();
             wrote += self
                 .stores
-                .reconcile_docs(Mirrored::Script, &self.skills, &scripts)
+                .refresh_docs(&self.record, Mirrored::Script, &self.skills, || {
+                    Ok(self
+                        .record
+                        .scripts()?
+                        .iter()
+                        .map(|script| {
+                            (
+                                script.name.clone(),
+                                littleguy_stores::scripts::script_text(script),
+                            )
+                        })
+                        .collect())
+                })
                 .await?;
         }
         Ok(wrote)
-    }
-
-    /// The skills that load from the folder now, by name, or `None` when
-    /// no folder is set yet. A folder that fails to read is an error, so
-    /// a read error never ends every skill in the mirror.
-    #[cfg(feature = "skills")]
-    fn skills(&self) -> Result<Option<BTreeMap<String, String>>, AgentError> {
-        let Some(dir) = self
-            .skills_dir
-            .as_ref()
-            .and_then(crate::plans::SkillsDir::get)
-        else {
-            return Ok(None);
-        };
-        let loaded = crate::skills::load(&dir).map_err(|error| {
-            AgentError::new(
-                autumn_harvest_agent::ErrorKind::Unavailable,
-                error.to_string(),
-            )
-        })?;
-        Ok(Some(
-            loaded
-                .skills
-                .iter()
-                .map(|skill| (skill.name.clone(), skill_text(skill)))
-                .collect(),
-        ))
     }
 }
 
@@ -377,63 +365,38 @@ impl crate::discover::Meaning for MirrorSearch {
     }
 }
 
+/// Keep refresh from seeing a half-installed skill. Never held over an await.
+#[cfg(feature = "skills")]
+pub fn lock_shelf() -> std::sync::MutexGuard<'static, ()> {
+    static SHELF: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SHELF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A change to one folder may expose a duplicate or a skill beyond the limit.
+#[cfg(feature = "skills")]
+pub fn record_shelf(stores: &SqliteStores, before: &crate::skills::Shelf, dir: &std::path::Path) {
+    let docs = |shelf: &crate::skills::Shelf| {
+        shelf
+            .skills
+            .iter()
+            .map(|s| (s.name.clone(), skill_text(s)))
+            .collect()
+    };
+    // The file already changed. Do not skip validation and cleanup on failure.
+    let result = crate::skills::load(dir)
+        .and_then(|after| Ok(stores.record_skill_changes(&docs(before), &docs(&after))?));
+    if let Err(error) = result {
+        tracing::warn!(%error, "skill history missed a change; the next search repairs the current version");
+    }
+}
+
 /// The text of `skill` in the mirror: when to load it, then the know-how.
 #[cfg(feature = "skills")]
 #[must_use]
 pub fn skill_text(skill: &crate::skills::Skill) -> String {
     format!("{}\n\n{}", skill.description, skill.body)
-}
-
-/// The text of `script` in the mirror: its name, its runtime and what it
-/// does. The code stays out: code embeds poorly, and `read_script` shows it.
-#[cfg(feature = "scripts")]
-#[must_use]
-pub fn script_text(script: &littleguy_stores::scripts::Script) -> String {
-    format!(
-        "{} ({})\n\n{}",
-        script.name, script.runtime, script.description
-    )
-}
-
-#[cfg(feature = "plans")]
-/// The notes of a plan as a list under `heading`, or nothing.
-fn listed(heading: &str, notes: &[Note]) -> String {
-    if notes.is_empty() {
-        return String::new();
-    }
-    let mut text = format!("\n\n{heading}:");
-    for note in notes {
-        text.push_str("\n- ");
-        text.push_str(&note.text);
-    }
-    text
-}
-
-#[cfg(feature = "plans")]
-/// The text of `idea` in the mirror: its title, its body and its newest
-/// research notes.
-#[must_use]
-pub fn idea_text(idea: &Idea) -> String {
-    format!(
-        "{}\n\n{}{}",
-        idea.title,
-        idea.body,
-        listed("Research", &idea.notes)
-    )
-}
-
-#[cfg(feature = "plans")]
-/// The text of `goal` in the mirror: its title, why it matters, where it
-/// stands and its newest progress notes.
-#[must_use]
-pub fn goal_text(goal: &Goal) -> String {
-    format!(
-        "{}\n\n{}\n\nStatus: {}{}",
-        goal.title,
-        goal.why,
-        goal.status.as_str(),
-        listed("Progress", &goal.notes)
-    )
 }
 
 #[cfg(all(test, any(feature = "plans", feature = "skills", feature = "scripts")))]
@@ -445,7 +408,12 @@ mod tests {
     use super::*;
 
     async fn stores() -> anyhow::Result<(Arc<SqliteStores>, Arc<AletheiaStores>)> {
-        let record = Arc::new(SqliteStores::open_in_memory()?);
+        let record = SqliteStores::open_in_memory()?;
+        record.set_mirror_scopes(Some((
+            crate::mirror::plans_scope("mark"),
+            crate::mirror::skills_scope("mark"),
+        )));
+        let record = Arc::new(record);
         let stores = Arc::new(
             AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0).await?,
         );
@@ -457,6 +425,35 @@ mod tests {
             &json!({"query": query, "kind": kind}),
             &crate::recall::scope_of("mark"),
         )
+    }
+
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn versions_between_searches_keep_their_dates() {
+        let (record, stores) = stores().await.unwrap();
+        let id = record
+            .add_idea("first", "Walrus", "Rent a boat", 100)
+            .unwrap();
+        record
+            .research_idea("second", id, "Check the pier", 200)
+            .unwrap();
+        record.drop_idea(id).unwrap();
+        let mirror = KnowledgeMirror::new(&stores, &record, "mark");
+        mirror.sync().await.unwrap();
+        let mut query = recall("walrus", "ideas").unwrap();
+        query.window = littleguy_stores::aletheia::Window::Then(150);
+        let hits = stores.recall(&query).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].at_ms, 100);
+        assert!(!hits[0].current);
+        assert!(!hits[0].text.contains("pier"));
+        query.window = littleguy_stores::aletheia::Window::Then(200);
+        assert!(
+            stores.recall(&query).await.unwrap()[0]
+                .text
+                .contains("pier")
+        );
+        assert_eq!(mirror.sync().await.unwrap(), 0);
     }
 
     #[cfg(feature = "plans")]
@@ -492,8 +489,35 @@ mod tests {
     }
 
     #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn versions_between_searches_include_proposed_and_finished_goals() {
+        use littleguy_stores::aletheia::Window;
+        let (record, stores) = stores().await.unwrap();
+        let id = record
+            .propose_goal("proposal", "Walrus", "Visit the pier", None, None, 100)
+            .unwrap();
+        record.accept_goal(id, 200).unwrap();
+        record
+            .goal_progress("done", id, "Visited", true, 300)
+            .unwrap();
+        let mirror = KnowledgeMirror::new(&stores, &record, "mark");
+        mirror.sync().await.unwrap();
+        let mut query = recall("walrus", "goals").unwrap();
+        for (then, status) in [(100, "proposed"), (200, "active")] {
+            query.window = Window::Then(then);
+            let hits = stores.recall(&query).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].text.contains(status));
+            assert!(!hits[0].current);
+        }
+        query.window = Window::Then(300);
+        assert_eq!(stores.recall(&query).await.unwrap().len(), 0);
+    }
+
+    #[cfg(feature = "plans")]
     #[test]
     fn a_goal_text_names_its_status_and_progress() {
+        use littleguy_stores::plans::{Goal, Note};
         let goal = Goal {
             id: 4,
             status: littleguy_stores::plans::GoalStatus::Active,
@@ -585,22 +609,32 @@ mod tests {
             usage: String::new(),
         };
         assert!(record.accept_script_draft(id, &script).unwrap());
+        let mut changed = script.clone();
+        changed.description = "Sorts files by age.".into();
+        changed.accepted_ms = 5;
+        record.put_owner_script(&changed).unwrap();
         mirror.refresh().await;
         let hits = stores
             .recall(&recall("files of a repository by size", "scripts").unwrap())
             .await
             .unwrap();
         assert_eq!(hits[0].kind, RecallKind::Script);
+        assert_eq!(hits[0].at_ms, 2);
+        assert!(!hits[0].current);
         assert_eq!(hits[0].name.as_deref(), Some("walk-repo"));
         assert!(!hits[0].text.contains("import os"));
+        let mut query = recall("Sorts files by age", "scripts").unwrap();
+        query.window = littleguy_stores::aletheia::Window::Then(5);
+        let replacement = stores.recall(&query).await.unwrap();
+        assert_eq!(replacement[0].at_ms, 5);
+        assert!(replacement[0].text.contains("Sorts files by age"));
         record.retire_script("walk-repo").unwrap();
+        let gap = jiff::Timestamp::now().as_millisecond();
+        changed.accepted_ms = gap + 1;
+        record.put_owner_script(&changed).unwrap();
         mirror.refresh().await;
-        let hits = stores
-            .recall(&recall("files of a repository by size", "scripts").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert!(!hits[0].current, "the retire ended it");
+        query.window = littleguy_stores::aletheia::Window::Then(gap);
+        assert_eq!(stores.recall(&query).await.unwrap(), []);
     }
 }
 

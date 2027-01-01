@@ -158,14 +158,26 @@ pub fn base_files<'a>(
     Ok(files)
 }
 
+/// Why a batch did not write.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub struct WriteError {
+    /// The reason.
+    pub why: String,
+    /// Whether a write or a delete was tried. The files go back as they
+    /// were, but that is best effort.
+    pub touched: bool,
+}
+
 /// Writes `changes` to `root`: a new text, or a delete. All or none: a
 /// path that is also the folder of another path is refused before any
 /// write, and a write that fails puts back the files written before it.
 ///
 /// # Errors
 ///
-/// Returns why a file did not write.
-pub fn write(root: &Path, changes: &[Change]) -> Result<(), String> {
+/// Returns why a file did not write, and whether the call touched the
+/// checkout before that.
+pub fn write(root: &Path, changes: &[Change]) -> Result<(), WriteError> {
     let written: std::collections::BTreeSet<&str> = changes
         .iter()
         .filter(|change| change.after.is_some())
@@ -175,10 +187,10 @@ pub fn write(root: &Path, changes: &[Change]) -> Result<(), String> {
         let mut folder = Path::new(path).parent();
         while let Some(dir) = folder.filter(|dir| !dir.as_os_str().is_empty()) {
             if dir.to_str().is_some_and(|dir| written.contains(dir)) {
-                return Err(format!(
-                    "`{}` is a file and the folder of `{path}`",
-                    dir.display()
-                ));
+                return Err(WriteError {
+                    why: format!("`{}` is a file and the folder of `{path}`", dir.display()),
+                    touched: false,
+                });
             }
             folder = dir.parent();
         }
@@ -188,7 +200,8 @@ pub fn write(root: &Path, changes: &[Change]) -> Result<(), String> {
     for change in changes {
         if let Err(why) = write_one(root, change, &mut before, &mut made) {
             undo(&before, &made);
-            return Err(why);
+            let touched = !(before.is_empty() && made.is_empty());
+            return Err(WriteError { why, touched });
         }
     }
     Ok(())
@@ -218,8 +231,9 @@ fn write_one(
             missing.push(folder.to_path_buf());
             dir = folder.parent();
         }
-        std::fs::create_dir_all(parent).map_err(|e| format!("`{}`: {e}", change.path))?;
+        // The note comes first: a failure can leave some of the folders.
         made.extend(missing.into_iter().rev());
+        std::fs::create_dir_all(parent).map_err(|e| format!("`{}`: {e}", change.path))?;
     }
     // A parent made just now holds no link, but check again.
     inside(root, &change.path)?;

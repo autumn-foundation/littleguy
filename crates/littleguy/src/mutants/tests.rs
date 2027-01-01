@@ -35,6 +35,8 @@ struct Fake {
     limits: Mutex<Vec<u64>>,
     /// Whether each arm step ran one compiler.
     frugal: Mutex<Vec<bool>>,
+    /// Whether each arm step built without default features.
+    small: Mutex<Vec<bool>>,
 }
 
 impl std::fmt::Debug for Fake {
@@ -55,6 +57,7 @@ impl Fake {
             calls: Mutex::default(),
             limits: Mutex::default(),
             frugal: Mutex::default(),
+            small: Mutex::default(),
         })
     }
 
@@ -111,6 +114,7 @@ impl Shards for Fake {
         self.calls.lock().unwrap().push((key.to_owned(), kind));
         self.limits.lock().unwrap().push(step.limit_secs);
         self.frugal.lock().unwrap().push(step.frugal);
+        self.small.lock().unwrap().push(step.small);
         let answer = (self.act)(step.arm, step.names);
         let answer = if alive() {
             answer
@@ -436,20 +440,139 @@ fn fails_first(bad: u32, error: StepError) -> Arc<Fake> {
     })
 }
 
+/// Steps that need more memory than there is, but for the small build,
+/// which answers with `act`.
+fn fits_when_small(act: impl Fn(Arm, &[String]) -> ArmReport + Send + Sync + 'static) -> Arc<Fake> {
+    let done = AtomicU32::new(0);
+    Fake::new(names(2), move |arm, names| {
+        if done.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(StepError::Memory(String::from("90 of 8000 MB were free")));
+        }
+        Ok(act(arm, names))
+    })
+}
+
 #[tokio::test]
-async fn a_step_that_took_the_memory_goes_on_with_one_compiler() {
-    // The first one does not count, so three more tries end the run.
+async fn a_step_that_took_the_memory_goes_on_with_less() {
+    // One compiler first, and then no default features. Neither try counts
+    // as a failure, so three more end the run.
     let full = || StepError::Memory(String::from("90 of 8000 MB were free"));
-    let steps = fails_first(3, full());
+    let steps = fails_first(1, full());
     let run = end_of(&steps).await;
     assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
-    let frugal = steps.frugal.lock().unwrap().clone();
-    assert_eq!(frugal, [false, true, true, true, true]);
+    assert_eq!(run.reason, "");
+    assert_eq!(*steps.frugal.lock().unwrap(), [false, true, true]);
+    assert_eq!(*steps.small.lock().unwrap(), [false; 3]);
+
+    let steps = fails_first(4, full());
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    let small = steps.small.lock().unwrap().clone();
+    assert_eq!(small, [false, false, true, true, true, true]);
+
     let steps = fails_first(u32::MAX, full());
     let run = end_of(&steps).await;
     assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
     assert!(run.reason.contains("needs more memory"), "{}", run.reason);
-    assert_eq!(steps.frugal.lock().unwrap().len(), 4);
+    assert_eq!(steps.frugal.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_small_build_shows_a_gain_and_says_what_it_left_out() {
+    let run = end_of(&fits_when_small(gains)).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    for part in [
+        "without default features",
+        "database code, was not measured",
+    ] {
+        assert!(run.reason.contains(part), "{}", run.reason);
+    }
+}
+
+/// A mutant in code that the small build leaves out ends as missed in both
+/// arms. So a small run never holds back a branch.
+#[tokio::test]
+async fn a_small_build_never_says_no_gain() {
+    let loses = |arm, names: &[String]| {
+        all(names, |_| match arm {
+            Arm::Old => Outcome::Caught,
+            Arm::New => Outcome::Missed,
+        })
+    };
+    for steps in [fits_when_small(misses), fits_when_small(loses)] {
+        let run = end_of(&steps).await;
+        assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+        assert!(run.reason.contains("without default features"), "{run:?}");
+        assert!(run.reason.contains("shows a gain"), "{run:?}");
+    }
+    // Nobody built these mutants for sure, so none of them is a survivor.
+    let run = end_of(&fits_when_small(misses)).await;
+    assert_eq!((run.counted, run.missed), (0, 0));
+    assert_eq!(run.survivors, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_run_never_mixes_two_builds() {
+    // The new arm fits, so the memory that the old arm lacks later is no
+    // reason to build another set of features.
+    let done = AtomicU32::new(0);
+    let steps = Fake::new(names(2), move |arm, names| {
+        match done.fetch_add(1, Ordering::SeqCst) {
+            1..=3 => Err(StepError::Memory(String::from("full"))),
+            _ => Ok(gains(arm, names)),
+        }
+    });
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    assert_eq!(*steps.small.lock().unwrap(), [false; 5]);
+}
+
+/// A push restarts the measure, and the next run has the same memory. It
+/// must not take the memory of the machine twice again to learn that.
+#[tokio::test]
+async fn a_later_run_starts_with_the_build_that_fitted() {
+    let (rig, stores, _, _proxy) = queued().await;
+    let steps = fits_when_small(gains);
+    let settings = setup(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    assert_eq!(
+        *steps.small.lock().unwrap(),
+        [false, false, true, true],
+        "the first run learns it"
+    );
+    let next = |project: &str, head: &str| NewMutantRun {
+        project: String::from(project),
+        branch: String::from("lg/mark/calc"),
+        head: String::from(head),
+        fork: String::new(),
+        files: vec![String::from("src/calc.rs")],
+        tests: vec![String::from("src/calc/tests.rs")],
+    };
+    let id = stores.queue_mutant_run(&next("app", "newer"), 5).unwrap();
+    let steps = Fake::new(names(2), ok(gains));
+    let settings = setup(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 2_000).await.unwrap(), Pass::Ended);
+    assert_eq!(*steps.small.lock().unwrap(), [true; 2]);
+    assert_eq!(*steps.frugal.lock().unwrap(), [true; 2]);
+    // The verdict still says what the small build left out.
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert!(run.reason.contains("without default features"), "{run:?}");
+}
+
+/// The build fitted before, so its size is not the cause.
+#[tokio::test]
+async fn a_build_that_fitted_before_blames_what_runs_beside_it() {
+    let done = AtomicU32::new(0);
+    let steps = Fake::new(names(SHARD + 1), move |arm, names| {
+        if done.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Ok(misses(arm, names));
+        }
+        Err(StepError::Memory(String::from("90 of 8000 MB were free")))
+    });
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+    assert!(run.reason.contains("beside it"), "{}", run.reason);
+    assert!(!run.reason.contains("needs more"), "{}", run.reason);
 }
 
 #[tokio::test]
@@ -476,6 +599,7 @@ fn the_progress_of_an_older_version_still_reads() {
     .unwrap();
     let fields = old.as_object_mut().unwrap();
     fields.remove("frugal").unwrap();
+    fields.remove("small").unwrap();
     fields.remove("unwatched").unwrap();
     let read: super::Progress = serde_json::from_value(old).unwrap();
     assert_eq!(read.step, 4);

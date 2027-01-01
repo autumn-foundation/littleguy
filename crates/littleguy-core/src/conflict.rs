@@ -121,12 +121,12 @@ pub fn date_of(entry: &str) -> Option<&str> {
     (len > 0).then(|| &text[text.len() - len + 2..text.len() - 1])
 }
 
-/// `entry` with the date `date`, `YYYY-MM-DD`, after its text. A date that
-/// the entry has already goes, so an entry never holds two.
+/// Add the write date to new text, before any tag and episode list.
+/// A date already in the text belongs to the entry. Only a stored entry
+/// has a write stamp, which [`without_date`] removes once.
 #[must_use]
 pub fn with_date(entry: &str, date: &str) -> String {
     let (text, tag, episodes) = split(entry);
-    let text = &text[..text.len() - date_len(text)];
     format!("{text} ({date}){tag}{episodes}")
 }
 

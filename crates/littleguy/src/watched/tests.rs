@@ -323,6 +323,7 @@ async fn a_stopped_op_runs_no_effect_call_but_still_takes_one_back() {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains(STOPPED));
+    assert_eq!(refused.kind(), autumn_harvest_agent::ErrorKind::Refused);
     let status = tool.compensate(&token, &ctx).await.unwrap();
     assert_eq!(status, CompensationStatus::Restored);
     let ends: Vec<ToolPhase> = std::iter::from_fn(|| rx.try_recv().ok())

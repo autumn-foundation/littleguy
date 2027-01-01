@@ -237,6 +237,22 @@ pub fn verdict(baseline_ok: bool, counted: u32, lost: u32, gained: u32) -> (r: V
     // mirror-end verdict
 }
 
+// mirror: crates/littleguy-core/src/mutant_gate.rs part_verdict
+pub fn part_verdict(baseline_ok: bool, counted: u32, lost: u32, gained: u32) -> (r: Verdict)
+    ensures
+        // A run of a part of the code never holds a branch back.
+        r != Verdict::NoGain,
+        // It shows a gain on the same terms as a whole run.
+        r == Verdict::Gain <==> (baseline_ok && counted > 0 && lost == 0 && gained > 0),
+{
+    // mirror-begin part_verdict
+    match verdict(baseline_ok, counted, lost, gained) {
+        Verdict::Gain => Verdict::Gain,
+        _ => Verdict::Unmeasured,
+    }
+    // mirror-end part_verdict
+}
+
 /// At the bounds of the config (`max_mutants` of 2,000 at most), each count
 /// is exact, and a lost and a gained kill never pass the counted mutants.
 pub proof fn lemma_counts_are_exact(old: Seq<Outcome>, new: Seq<Outcome>)

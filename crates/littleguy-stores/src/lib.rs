@@ -63,6 +63,8 @@ pub mod backup_facts;
 pub mod batches;
 #[cfg(feature = "camel")]
 pub mod camel_replies;
+#[cfg(feature = "change-reviews")]
+pub mod change_reviews;
 pub mod conflict;
 #[cfg(feature = "history")]
 pub mod conversations;
@@ -97,6 +99,8 @@ pub mod patches;
 pub mod plans;
 #[cfg(feature = "prompts")]
 pub mod prompt_evals;
+#[cfg(feature = "reflexes")]
+pub mod reflex_log;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
 pub mod runtime_reads;
@@ -145,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 54;
+pub const SCHEMA_VERSION: i64 = 60;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -214,7 +218,10 @@ CREATE TABLE IF NOT EXISTS subthreads (
     stopping   INTEGER NOT NULL DEFAULT 0,
     base       TEXT,
     project    TEXT,
-    model      TEXT
+    model      TEXT,
+    failures_before INTEGER,
+    segments_before INTEGER,
+    last_turn_failed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS subthread_asks (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -233,6 +240,15 @@ CREATE TABLE IF NOT EXISTS kept_answers (
     tries    INTEGER NOT NULL DEFAULT 0,
     next_ms  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mirror_changes (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    kind  TEXT NOT NULL,
+    name  TEXT NOT NULL,
+    text  TEXT,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mirror_changes_kind ON mirror_changes(scope, kind, id);
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     title      TEXT NOT NULL,
@@ -612,6 +628,47 @@ CREATE TABLE IF NOT EXISTS kept_jobs (
     seat       INTEGER NOT NULL,
     started_ms INTEGER NOT NULL
 );
+-- Version 59 (ADR `background-jobs`): the results that wakes can read.
+CREATE TABLE IF NOT EXISTS job_results (
+    id INTEGER PRIMARY KEY,
+    job TEXT NOT NULL UNIQUE,
+    wake_key TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+-- Version 55 (ADR `fresh-eyes-before-a-pr`): the reviews of the pushed
+-- branches, with what `eg risk` measured.
+CREATE TABLE IF NOT EXISTS change_reviews (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    branch  TEXT NOT NULL,
+    head    TEXT NOT NULL,
+    fork    TEXT NOT NULL,
+    round   INTEGER NOT NULL,
+    risk    TEXT NOT NULL,
+    angles  TEXT NOT NULL,
+    at_ms   INTEGER NOT NULL,
+    pr_url  TEXT
+);
+-- Version 57 (ADR `a-reflex-answers-a-move`): the ops that a reflex met,
+-- and the switches of the owner. `texts` counts what it said in the op, or
+-- would have said when it was held back. `later` counts the times that the
+-- thing came which the text should make needless.
+CREATE TABLE IF NOT EXISTS reflex_log (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms   INTEGER NOT NULL,
+    reflex  TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    run     TEXT NOT NULL,
+    held    INTEGER NOT NULL,
+    chars   INTEGER NOT NULL,
+    texts   INTEGER NOT NULL,
+    later   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (run, reflex, version)
+);
+CREATE TABLE IF NOT EXISTS reflex_switches (
+    reflex   TEXT PRIMARY KEY,
+    position TEXT NOT NULL
+);
 -- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
 CREATE TABLE IF NOT EXISTS verdicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -637,6 +694,14 @@ CREATE TABLE IF NOT EXISTS mutant_run_starts (
 CREATE TABLE IF NOT EXISTS mutant_progress (
     run_id     INTEGER PRIMARY KEY,
     progress   TEXT NOT NULL
+);
+-- Version 60 (ADR `mutants-run-in-shards`): the build that fits in the
+-- memory of the machine that builds the project.
+CREATE TABLE IF NOT EXISTS mutant_builds (
+    project    TEXT PRIMARY KEY,
+    frugal     INTEGER NOT NULL,
+    small      INTEGER NOT NULL,
+    learned_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -835,6 +900,8 @@ CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
 CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
 CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
+CREATE INDEX IF NOT EXISTS change_reviews_branch ON change_reviews (project, branch, id);
+CREATE INDEX IF NOT EXISTS reflex_log_reflex ON reflex_log (reflex, version, at_ms);
 CREATE INDEX IF NOT EXISTS verdicts_run ON verdicts (run_id, project);
 CREATE INDEX IF NOT EXISTS verdicts_project ON verdicts (project, id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
@@ -886,8 +953,10 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-/// `kept_jobs` is not copied for that reason too. A move then loses the
-/// alert of a job that runs at that moment.
+/// `kept_jobs` and `job_results` stay behind for that reason too. A move
+/// loses the alert of a running job and the results of ended jobs.
+/// `reflex_log` and `reflex_switches` are not copied. Each search changes a
+/// row after the copy. A reflex is then measured again from zero.
 /// `note_marks` and `note_priors` are not copied. A prior only serves the
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
@@ -895,6 +964,7 @@ impl From<rusqlite::Error> for StoreError {
 const TABLES: &[&str] = &[
     "memory_scopes",
     "memory_edits",
+    "mirror_changes",
     "episode_logs",
     "sent_reports",
     "episode_clears",
@@ -940,6 +1010,7 @@ const TABLES: &[&str] = &[
     "fact_checks",
     "fact_ends",
     "verdicts",
+    "change_reviews",
 ];
 
 /// Where the stores get a connection.
@@ -966,6 +1037,8 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
+    #[cfg(feature = "aletheia")]
+    mirror_scopes: Arc<std::sync::Mutex<Option<(String, String)>>>,
     source: Arc<Source>,
     /// The side thread that uses these stores, or none for the main chat.
     /// It only scopes the approvals ([`approvals`]).
@@ -1029,6 +1102,8 @@ impl SqliteStores {
                 path,
                 kept: KeptConnection::default(),
             }),
+            #[cfg(feature = "aletheia")]
+            mirror_scopes: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -1084,6 +1159,8 @@ impl SqliteStores {
         prepare(&conn)?;
         Ok(Self {
             source: Arc::new(Source::Held(Mutex::new(conn))),
+            #[cfg(feature = "aletheia")]
+            mirror_scopes: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -1994,6 +2071,16 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 54 (ADR `a-thread-picks-its-model`): the model that the thread
     // asked for, as JSON. A thread on the model of the main chat has none.
     ("subthreads", "model", "TEXT"),
+    // Version 56: the failure count at the start of a side thread turn.
+    // Older turns have no baseline.
+    ("subthreads", "failures_before", "INTEGER"),
+    // Version 58: show the last turn outcome without opening the runtime.
+    ("subthreads", "segments_before", "INTEGER"),
+    (
+        "subthreads",
+        "last_turn_failed",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

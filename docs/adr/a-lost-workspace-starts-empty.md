@@ -37,6 +37,10 @@ Two causes give that error.
 - **A start clears a lost workspace.** `Daemon::know_marks` runs before the
   first drive. When the head is not in the store, it sends
   `Control::ResetWorkspace` once per head. The file tools then work.
+- **The first write can still be waiting** (#712). If its op pauses for
+  approval, the committed state has no head yet. When the files disappear
+  before restart, the next message after the decision must be able to save
+  a file without another restart.
 - **A newer snapshot is no loss.** A stop in the gap above leaves the old
   head in the state and the new snapshot on the disk. The op resumes and
   brings it in. So the start clears nothing while the store holds a newer
@@ -68,8 +72,9 @@ Two causes give that error.
   `[durability]`. With it, they ship and come back
   ([ADR](the-workspace-ships-to-the-replica.md)), and this decision stays as
   the fallback.
-- Two databases in one folder still share `workspace/` (issue #678). A
-  start there finds the newer snapshot of the other database and clears
-  nothing. The Files page of the older one then shows those files.
+- Two databases in one folder shared `workspace/` (issue #678). Now each one
+  has its own folder, and a newer snapshot counts only when the run of this
+  database recorded it
+  ([ADR](each-database-has-its-own-workspace.md)).
 - A snapshot that is there and does not decode, such as with a wrong key,
   is not a loss. The start leaves it.

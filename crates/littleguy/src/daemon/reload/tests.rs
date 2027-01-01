@@ -1165,6 +1165,7 @@ fn run_log_opens_the_store_for_the_verdicts_of_projects() {
     assert!(!run_log_opens_store(&config));
     config.projects = Some(littleguy_core::ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),

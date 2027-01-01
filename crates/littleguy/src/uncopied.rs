@@ -11,7 +11,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::reversibility::{
     Classified, CompensationStatus, Executed, Reconciled, UndoToken,
 };
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext};
 use serde_json::Value;
 
 /// What the model reads when it copies a placeholder.
@@ -36,7 +36,7 @@ impl Uncopied {
 /// The refusal of `input`, when it copies a placeholder.
 fn check(input: &Value) -> Result<(), AgentError> {
     if crate::masking::copies_placeholder(input) {
-        return Err(AgentError::new(ErrorKind::Tool, COPIED));
+        return Err(littleguy_core::refusal::refused(COPIED));
     }
     Ok(())
 }
@@ -114,6 +114,7 @@ mod tests {
         });
         let error = tool.execute(copied.clone(), &ctx).await.unwrap_err();
         assert!(error.message().contains("Give the full text"), "{error}");
+        assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
         assert!(tool.execute_effect(copied, &ctx).await.is_err());
         assert_eq!(ran.load(Ordering::SeqCst), 0);
         tool.execute(json!({"text": "real"}), &ctx).await.unwrap();

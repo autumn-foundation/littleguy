@@ -21,11 +21,15 @@ use std::sync::{Arc, PoisonError, RwLock};
 use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
+#[cfg(feature = "self-debug")]
+use littleguy_core::thread_spend::model_name;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::runtime_reads::{RuntimeFile as _, RuntimeReads};
 use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use super::conversation::{Conversation, spine_of};
+#[cfg(feature = "self-debug")]
+use crate::protocol::ModelSpend;
 use crate::protocol::{Request, Response, WorkspaceEntry};
 
 /// Everything that a read needs, as the daemon had it after its last job.
@@ -58,6 +62,8 @@ pub struct View {
     /// The reader of the state of the assistant, which the daemon keeps.
     pub(super) state_reader: Arc<StateReader<Conversation>>,
     pub(super) assistant: AgentId,
+    /// The op that runs now, and its stop.
+    pub(super) live: Arc<super::live::Live>,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
     #[cfg(feature = "refine")]
@@ -527,7 +533,7 @@ impl View {
     }
 
     /// The look-ahead list, the look-back list, the shelf, the
-    /// reversibility counters or the sources, for a request of one of
+    /// reversibility counters, the reflexes or the sources, for a request of one of
     /// them. `None` for any other request, and for a state that the
     /// snapshot cannot give.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
@@ -537,6 +543,7 @@ impl View {
             Request::Shelf { days } => Some(self.shelf(*days)),
             Request::Reversibility => self.reversibility(),
             Request::Sources { days } => Some(self.sources(*days)),
+            Request::Reflexes => Some(super::reflex_list(&self.config, self.stores.as_deref())),
             _ => None,
         }
     }
@@ -649,6 +656,7 @@ impl View {
             | Request::Lately { .. }
             | Request::Shelf { .. }
             | Request::Reversibility
+            | Request::Reflexes
             | Request::Sources { .. } => {
                 return self.looks(request);
             }
@@ -700,8 +708,26 @@ impl View {
             #[cfg(not(feature = "scripts"))]
             Request::Scripts => Ok(super::scripts::off(request)),
             Request::Pairs => Ok(self.pairs.clone()),
+            // The op holds the loop while it runs, so neither one can go
+            // through the loop.
+            Request::Running => Ok(self.running()),
+            Request::StopRun { run } => Ok(self.stop_run(run)),
             _ => return None,
         })
+    }
+
+    /// The op that runs now.
+    fn running(&self) -> Response {
+        Response::Running {
+            op: self.live.running(),
+        }
+    }
+
+    /// Stops the op of `run`, when it runs now.
+    fn stop_run(&self, run: &littleguy_core::OpRunId) -> Response {
+        Response::Stopped {
+            stopped: self.live.stop_run(run),
+        }
     }
 
     /// What waits on each tab of the workspace page: the counts of the
@@ -1067,9 +1093,7 @@ fn decode_snapshot(text: &str) -> Result<Committed> {
 #[cfg(feature = "self-debug")]
 const SPEND_LAG_MS: i64 = 60_000;
 
-/// What the assistant spent since `since_ms`. The ledger read blocks,
-/// so it runs on a blocking thread. The purge of `[runs] keep_days` takes
-/// the calls of an old run, so an older window says that it is partial.
+/// What the assistant spent since `since_ms`.
 #[cfg(feature = "self-debug")]
 async fn spend(
     runtime: &Arc<RuntimeReads>,
@@ -1077,6 +1101,26 @@ async fn spend(
     since_ms: i64,
     keep_days: u32,
 ) -> Result<Response> {
+    let (mut models, partial) = ledger_spend(runtime, since_ms, keep_days).await?;
+    models.extend(trial_spend(stores, since_ms)?);
+    Ok(Response::Spend {
+        since_ms,
+        models,
+        partial,
+        threads: Vec::new(),
+    })
+}
+
+/// The calls since `since_ms` in the cost ledger of `runtime`, one row for
+/// each model, and whether older ones may be gone. The ledger read blocks,
+/// so it runs on a blocking thread. The purge of `[runs] keep_days` takes
+/// the calls of an old run, so an older window says that it is partial.
+#[cfg(feature = "self-debug")]
+pub(super) async fn ledger_spend(
+    runtime: &Arc<RuntimeReads>,
+    since_ms: i64,
+    keep_days: u32,
+) -> Result<(Vec<ModelSpend>, bool)> {
     let log = littleguy_stores::runlog::RunLog::over(Arc::clone(runtime));
     let (rows, first_ms) = tokio::task::spawn_blocking(move || {
         Ok::<_, autumn_harvest_agent::AgentError>((log.usage(since_ms)?, log.first_call_ms()?))
@@ -1087,26 +1131,55 @@ async fn spend(
     let asked_ms = jiff::Timestamp::now()
         .as_millisecond()
         .saturating_sub(SPEND_LAG_MS);
+    let partial = super::runs::lost(since_ms, asked_ms, keep_days, || {
+        anyhow::Ok(first_ms.is_some_and(|first| first <= since_ms))
+    })?;
+    Ok((costly_first(by_model(rows.iter().map(ledger_row))), partial))
+}
+
+/// A row of the cost ledger as the protocol shows it, under the name of its
+/// model.
+#[cfg(feature = "self-debug")]
+pub(super) fn ledger_row(row: &littleguy_stores::runlog::Usage) -> ModelSpend {
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
-    let models = rows
-        .into_iter()
-        .map(|row| crate::protocol::ModelSpend {
-            calls: count(row.calls),
-            input_tokens: count(row.input_tokens),
-            output_tokens: count(row.output_tokens),
-            cost_usd_micros: count(row.cost_usd_micros),
-            unpriced_calls: count(row.unpriced),
-            model: row.model,
-        })
-        .chain(trial_spend(stores, since_ms)?)
-        .collect();
-    Ok(Response::Spend {
-        since_ms,
-        models,
-        partial: super::runs::lost(since_ms, asked_ms, keep_days, || {
-            anyhow::Ok(first_ms.is_some_and(|first| first <= since_ms))
-        })?,
-    })
+    ModelSpend {
+        model: model_name(&row.model).to_owned(),
+        calls: count(row.calls),
+        input_tokens: count(row.input_tokens),
+        output_tokens: count(row.output_tokens),
+        cost_usd_micros: count(row.cost_usd_micros),
+        unpriced_calls: count(row.unpriced),
+    }
+}
+
+/// `rows` with one row for each model, in the order of their first rows.
+#[cfg(feature = "self-debug")]
+pub(super) fn by_model(rows: impl IntoIterator<Item = ModelSpend>) -> Vec<ModelSpend> {
+    let mut models: Vec<ModelSpend> = Vec::new();
+    for row in rows {
+        match models.iter_mut().find(|sum| sum.model == row.model) {
+            Some(sum) => {
+                sum.calls += row.calls;
+                sum.input_tokens += row.input_tokens;
+                sum.output_tokens += row.output_tokens;
+                sum.cost_usd_micros += row.cost_usd_micros;
+                sum.unpriced_calls += row.unpriced_calls;
+            }
+            None => models.push(row),
+        }
+    }
+    models
+}
+
+/// `rows` with the most expensive one first.
+#[cfg(feature = "self-debug")]
+pub(super) fn costly_first(mut rows: Vec<ModelSpend>) -> Vec<ModelSpend> {
+    rows.sort_by(|a, b| {
+        (b.cost_usd_micros, b.calls)
+            .cmp(&(a.cost_usd_micros, a.calls))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    rows
 }
 
 /// The model calls since `since_ms` that the cost ledger does not hold,
@@ -1117,22 +1190,19 @@ async fn spend(
 fn trial_spend(
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
-) -> Result<Vec<crate::protocol::ModelSpend>> {
+) -> Result<Vec<ModelSpend>> {
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
-    Ok(stores
-        .off_ledger_spend(littleguy_stores::off_ledger::ALL, since_ms)?
-        .into_iter()
-        .map(|(label, row)| crate::protocol::ModelSpend {
-            model: format!("{} ({label})", row.model),
-            calls: row.calls,
-            input_tokens: row.input_tokens,
-            output_tokens: row.output_tokens,
-            cost_usd_micros: row.cost_usd_micros,
-            unpriced_calls: row.unpriced,
-        })
-        .collect())
+    let rows = stores.off_ledger_spend(littleguy_stores::off_ledger::ALL, since_ms)?;
+    Ok(by_model(rows.into_iter().map(|(label, row)| ModelSpend {
+        model: format!("{} ({label})", model_name(&row.model)),
+        calls: row.calls,
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+        cost_usd_micros: row.cost_usd_micros,
+        unpriced_calls: row.unpriced,
+    })))
 }
 
 /// The spend answer of a build without the run log, which reads no ledger.
@@ -1150,6 +1220,55 @@ async fn spend(
     Ok(Response::Off {
         message: crate::features::missing("the spend read", "self-debug"),
     })
+}
+
+#[cfg(all(test, feature = "self-debug"))]
+mod spend_tests {
+    use super::*;
+
+    /// Issue 812: one row for each model, whatever its effort.
+    #[test]
+    fn each_model_has_one_row_whatever_its_effort() {
+        let row = |model: &str, cost, unpriced| littleguy_stores::runlog::Usage {
+            model: model.to_owned(),
+            calls: 1,
+            input_tokens: 10,
+            output_tokens: 2,
+            cost_usd_micros: cost,
+            unpriced,
+            mean_latency_ms: 1,
+            max_latency_ms: 1,
+        };
+        let rows = costly_first(by_model(
+            [
+                row("claude-opus-5-5+effort:high+fallbacks:default", 50, 0),
+                row("claude-sonnet-5-5+effort:high", 40, 0),
+                row("claude-sonnet-5-5+effort:low", 0, 1),
+                row("claude-sonnet-5-5", 30, 0),
+            ]
+            .iter()
+            .map(ledger_row),
+        ));
+        let brief: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    &*row.model,
+                    row.calls,
+                    row.cost_usd_micros,
+                    row.unpriced_calls,
+                )
+            })
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                ("claude-sonnet-5-5", 3, 70, 1),
+                ("claude-opus-5-5", 1, 50, 0)
+            ]
+        );
+        assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (30, 6));
+    }
 }
 
 #[cfg(all(test, feature = "self-debug", feature = "skills"))]

@@ -27,7 +27,7 @@ use super::{Daemon, harness, routing, warn_unreachable};
 use crate::brief::BriefDelivery;
 use crate::chats::Chats;
 use crate::protocol::{HeldSections, Response};
-#[cfg(any(feature = "heartbeat", feature = "reflection"))]
+#[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
 use crate::wake::Due;
 use crate::wake::Wake;
 
@@ -181,13 +181,21 @@ pub(super) struct Kit {
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
     pub(super) live: Arc<super::live::Live>,
+    /// Stops each write of a workspace file while the files of another
+    /// database there have no copy.
+    pub(super) workspace_hold: Arc<crate::workspace_blobs::Hold>,
     /// The kind of the armed wake. The delivery of the assistant reads it.
     pub(super) armed_kind: Arc<crate::wake::ArmedKind>,
     /// What the wake tools share with the daemon.
     #[cfg(feature = "followups")]
     pub(super) wake_links: crate::plans::WakeLinks,
-    /// What the precheck decided for the last heartbeat, for the tick log.
-    #[cfg(feature = "heartbeat")]
+    /// The time of the wake that the engine timer runs next, for the
+    /// precheck of a follow-up.
+    #[cfg(feature = "followups")]
+    pub(super) tick_time: Arc<crate::wake::TickTime>,
+    /// What the precheck decided for the last heartbeat or follow-up, for
+    /// the tick log.
+    #[cfg(any(feature = "heartbeat", feature = "followups"))]
     pub(super) verdict: Arc<crate::wake::Verdict>,
     /// The pass whose reflection may still run. It lives across reloads.
     #[cfg(feature = "reflection")]
@@ -211,6 +219,9 @@ pub(super) struct Kit {
     /// measure of the load rate.
     #[cfg(feature = "gate")]
     pub(super) gate_print: Option<String>,
+    /// The gate of the work of a tick (ADR `a-tick-asks-the-gate-too`).
+    #[cfg(feature = "gate")]
+    pub(super) work_gate: Arc<crate::gate::work::WorkGate>,
     /// The gate line of the message that the daemon sends next. The send
     /// takes it.
     #[cfg(feature = "gate")]
@@ -434,12 +445,29 @@ impl Kit {
         merge
     }
 
+    #[cfg(feature = "aletheia")]
+    fn configure_capture(&self, record: &SqliteStores) {
+        if !self.is_seated() {
+            let owner = self.config.owner.as_str();
+            let enabled = self.config.memory.enabled
+                && (self.aletheia.is_some() || self.memory_down.is_some());
+            record.set_mirror_scopes(enabled.then(|| {
+                (
+                    crate::mirror::plans_scope(owner),
+                    crate::mirror::skills_scope(owner),
+                )
+            }));
+        }
+    }
+
     /// The memory store. It opens at the first call.
     pub(super) fn stores(&mut self) -> Result<Arc<SqliteStores>> {
         if let Some(stores) = &self.stores {
             return Ok(Arc::clone(stores));
         }
         let stores = crate::memory::open(&self.db, self.tenant.as_deref())?;
+        #[cfg(feature = "aletheia")]
+        self.configure_capture(&stores);
         self.stores = Some(Arc::clone(&stores));
         Ok(stores)
     }
@@ -469,6 +497,7 @@ impl Kit {
             fetch_log,
         )
         .workspace_codecs(self.keys.workspace_codecs())
+        .workspace_hold(Arc::clone(&self.workspace_hold))
         .with(self.mcp.clone())
         .with(outside);
         // A fresh reading of the time inside a long run (ADR 0065).
@@ -663,29 +692,25 @@ impl Kit {
         #[cfg(feature = "skills")]
         self.share_skill_context(config);
         if config.tools.plans {
-            tools = tools.with(crate::plans::tools(
+            let plans = crate::plans::tools(
                 &self.stores()?,
                 #[cfg(feature = "followups")]
                 &self.wake_links,
                 // With no `[refine]`, the owner cannot accept a draft.
                 #[cfg(feature = "skills")]
                 config.refine.is_some().then_some(&self.skills_dir),
-            ));
+            );
+            // A tick reads its work with `list_plans`, so the gate answers
+            // there (ADR `a-tick-asks-the-gate-too`).
+            #[cfg(feature = "gate")]
+            let plans = plans.into_iter().map(|tool| {
+                crate::gate::work::Worked::wrap(tool, &self.work_gate, &self.presence.watched)
+            });
+            tools = tools.with(plans);
         }
         #[cfg(feature = "subthreads")]
-        if let Some(seat) = &self.seat {
-            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
-        }
-        #[cfg(feature = "subthreads")]
-        if let Some(host) = self.thread_host.clone() {
-            let main = super::subthreads::tools::Main {
-                stores: self.stores()?,
-                host,
-                mark: Arc::clone(&self.untrusted),
-                watched: Arc::clone(&self.presence.watched),
-                reports: cfg!(feature = "followups") && config.tools.plans,
-            };
-            tools = tools.with(super::subthreads::tools::tools(&main, config.tools.files));
+        {
+            tools = self.thread_tools(config, tools)?;
         }
         #[cfg(feature = "patches")]
         {
@@ -697,6 +722,10 @@ impl Kit {
         #[cfg(feature = "projects")]
         if let Some(projects) = self.projects_of(config) {
             tools = tools.with(crate::projects::tools(&projects));
+            #[cfg(feature = "house-rules")]
+            if let Some(rules) = &projects.house_rules {
+                tools = tools.with_house_rules(Arc::clone(rules));
+            }
         }
         #[cfg(feature = "scripts")]
         {
@@ -762,6 +791,40 @@ impl Kit {
         #[cfg(feature = "aletheia")]
         {
             tools = self.memory_tools(config, tools)?;
+        }
+        Ok(tools)
+    }
+
+    /// `tools` and the tools of the side threads: the lookup of a thread in
+    /// the main chat, and the threads of the main chat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "subthreads")]
+    fn thread_tools(
+        &mut self,
+        config: &Config,
+        mut tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        use super::subthreads::handoff::Handoff;
+        if let Some(seat) = &self.seat {
+            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
+        }
+        if let Some(host) = self.thread_host.clone() {
+            let main = super::subthreads::tools::Main {
+                stores: self.stores()?,
+                host,
+                mark: Arc::clone(&self.untrusted),
+                watched: Arc::clone(&self.presence.watched),
+                reports: cfg!(feature = "followups") && config.tools.plans,
+            };
+            // A heartbeat reads its due goals with `list_plans`, so the hint
+            // to share them out is there (ADR
+            // `a-heartbeat-hands-goals-to-threads`).
+            tools = tools
+                .mapped(|tool| Handoff::wrap(tool, config, main.reports, &main.watched))
+                .with(super::subthreads::tools::tools(&main, config.tools.files));
         }
         Ok(tools)
     }
@@ -909,6 +972,15 @@ impl Kit {
         // of its project (the route kernel of each tool).
         let projects =
             projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
+        // The rules of each repository join the results of its tools (ADR
+        // `a-repository-brings-its-rules`).
+        #[cfg(feature = "house-rules")]
+        let projects = projects.map(|projects| {
+            let mark = Arc::clone(&self.untrusted);
+            projects.with_house_rules(Arc::new(crate::projects::house_rules::HouseRules::new(
+                mark,
+            )))
+        });
         // Each conversation has a checkout of its own.
         #[cfg(feature = "subthreads")]
         let projects = projects
@@ -923,6 +995,20 @@ impl Kit {
             Ok(stores) => projects.with_verdicts(stores),
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "no_change_needed is off");
+                projects
+            }
+        });
+        // The reviews keep their rounds in the store too (ADR
+        // `fresh-eyes-before-a-pr`).
+        #[cfg(feature = "change-review")]
+        let projects = projects.map(|projects| match self.stores() {
+            Ok(stores) => projects.with_reviews(crate::projects::change_review::Reviews {
+                stores,
+                model: Arc::clone(&self.model),
+                find_eg: crate::projects::change_review::risk::find_eg,
+            }),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "review_change is off");
                 projects
             }
         });
@@ -1083,19 +1169,24 @@ impl Kit {
         self.is_seated() || (cfg!(feature = "followups") && config.tools.plans)
     }
 
-    /// Whether a project has a project Sprite, where a job runs with no
-    /// `[jobs]` section.
-    #[cfg(feature = "jobs")]
-    #[cfg_attr(
-        not(feature = "project-sprite"),
-        expect(clippy::unused_self, reason = "this build has no project Sprites")
-    )]
+    /// A configured Sprite can run jobs. Saved results remain readable
+    /// even after the last Sprite is removed.
+    #[cfg(all(feature = "jobs", feature = "project-sprite"))]
+    fn jobs_on_sprites(&mut self) -> bool {
+        // Probing for old results must not create a fresh memory file.
+        self.sprite_projects.is_some()
+            || ((self.stores.is_some()
+                || self.tenant.is_some()
+                || crate::memory::path_for(&self.db).is_file())
+                && self
+                    .stores()
+                    .is_ok_and(|stores| stores.has_job_results().unwrap_or(false)))
+    }
+
+    #[cfg(all(feature = "jobs", not(feature = "project-sprite")))]
+    #[expect(clippy::unused_self, reason = "this build has no project Sprites")]
     const fn jobs_on_sprites(&self) -> bool {
-        #[cfg(feature = "project-sprite")]
-        let sprites = self.sprite_projects.is_some();
-        #[cfg(not(feature = "project-sprite"))]
-        let sprites = false;
-        sprites
+        false
     }
 
     /// The background jobs of `config`, when it has a `[jobs]` section and
@@ -1148,7 +1239,7 @@ impl Kit {
     #[cfg(all(feature = "jobs", feature = "project-sprite"))]
     fn resume_jobs(&mut self, jobs: &Arc<crate::jobs::Jobs>) {
         // The main chat keeps and follows the jobs of each side thread.
-        if self.sprite_projects.is_none() || self.is_seated() {
+        if self.is_seated() {
             return;
         }
         if !jobs.is_kept() {
@@ -1161,10 +1252,10 @@ impl Kit {
             }
         }
         // A command that opens the daemon with no async runtime runs no job.
-        if let Some(projects) = &self.sprite_projects
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            crate::projects::sprite_jobs::resume(jobs, projects, |seat| self.starter_of(seat));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::projects::sprite_jobs::resume(jobs, self.sprite_projects.as_ref(), |seat| {
+                self.starter_of(seat)
+            });
         }
     }
 
@@ -1287,18 +1378,26 @@ impl Kit {
 
     /// The precheck of the ticks. A heartbeat tick asks first whether a goal
     /// is due or an idea waits. A reflection tick asks whether its pass is
-    /// still pending (ADR 0045).
-    #[cfg(any(feature = "heartbeat", feature = "reflection"))]
+    /// still pending (ADR 0045). A follow-up tick asks whether a booked wake
+    /// is due (ADR `an-undone-wake-asks-no-model`).
+    #[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
     fn precheck(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Due {
-        // Only the heartbeat reads the config and the store.
+        // Only the heartbeat reads the config. The follow-up reads the store
+        // too.
         #[cfg(not(feature = "heartbeat"))]
-        let _ = (config, stores);
+        let _ = config;
+        #[cfg(not(any(feature = "heartbeat", feature = "followups")))]
+        let _ = stores;
         Due {
             #[cfg(feature = "heartbeat")]
             plans: stores.cloned().filter(|_| config.tools.plans),
             #[cfg(feature = "heartbeat")]
             research: config.heartbeat.as_ref().is_some_and(|beat| beat.research),
-            #[cfg(feature = "heartbeat")]
+            #[cfg(feature = "followups")]
+            wakes: stores.cloned(),
+            #[cfg(feature = "followups")]
+            tick_time: Arc::clone(&self.tick_time),
+            #[cfg(any(feature = "heartbeat", feature = "followups"))]
             verdict: Arc::clone(&self.verdict),
             #[cfg(feature = "reflection")]
             pass: Arc::clone(&self.pending_pass),
@@ -1306,13 +1405,18 @@ impl Kit {
     }
 
     /// The guard of `config`: the tools and rules that make a call wait.
-    fn guard(
+    /// `tools` are the tools of the assistant, before the catalog hides
+    /// any: one of them can reach the index of the owner.
+    pub(super) fn guard(
         &self,
         config: &Config,
         flow: autumn_harvest_agent::flow::FlowRules,
         sandbox: Option<crate::sandbox::Runtime>,
         always: crate::guard::Always,
+        tools: &[Arc<dyn autumn_harvest_agent::Tool>],
     ) -> crate::guard::Guard {
+        #[cfg(not(feature = "index-reflex"))]
+        let _ = tools;
         crate::guard::Guard {
             timeout: Duration::from_secs(config.approvals.timeout_secs),
             flow,
@@ -1341,8 +1445,46 @@ impl Kit {
                     alerts: self.job_alerts(config),
                     waker: self.thread_bell(),
                 }),
+            #[cfg(feature = "index-reflex")]
+            index: crate::reflexes::index::Index::of(tools, &self.untrusted)
+                .filter(|_| super::reflexes::index_is_built_in(&config.reflex))
+                .map(Arc::new),
+            #[cfg(feature = "index-reflex")]
+            measure: crate::reflexes::measure::Measure::new(self.stores.clone()),
+            #[cfg(feature = "reflexes")]
+            book: None,
             live: Arc::clone(&self.live),
         }
+    }
+
+    /// The reflexes of `config` over `tools`, before the catalog hides any
+    /// (ADR `a-reflex-answers-a-move`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store, which holds their switches,
+    /// does not open.
+    #[cfg(feature = "reflexes")]
+    fn reflexes(
+        &mut self,
+        config: &Config,
+        tools: &[Arc<dyn autumn_harvest_agent::Tool>],
+    ) -> Result<Option<Arc<crate::reflexes::Book>>> {
+        if config.reflex.is_empty() {
+            return Ok(None);
+        }
+        let measure = crate::reflexes::measure::Measure::new(Some(self.stores()?));
+        let repos = config
+            .projects
+            .iter()
+            .flat_map(|projects| &projects.projects)
+            .map(|project| (project.name.clone(), project.repo.clone()))
+            .collect();
+        let book =
+            crate::reflexes::Book::new(&config.reflex, tools, repos, measure, &self.untrusted);
+        #[cfg(feature = "skills")]
+        let book = book.map(|book| book.with_skills(&self.skills_dir));
+        Ok(book.map(Arc::new))
     }
 
     /// Sets the configured block sizes, for new scopes and the stored ones.
@@ -1465,16 +1607,28 @@ impl Kit {
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
+        #[cfg(feature = "reflexes")]
+        let book = self.reflexes(config, tools.all())?;
         let guard = approvals
             .is_some()
-            .then(|| self.guard(config, flow, runtime, always));
+            .then(|| self.guard(config, flow, runtime, always, tools.all()));
+        // The guard adds `run_code` after the other tools.
+        #[cfg(feature = "reflexes")]
+        let guard = guard.map(|guard| crate::guard::Guard {
+            book: book.clone(),
+            ..guard
+        });
+        // The reflexes wrap the tools before the catalog, so a call through
+        // a meta tool gets them too.
+        #[cfg(feature = "reflexes")]
+        let tools = tools.reflexed(book.as_ref());
         let approver = config.approvals.approver.clone();
         // The main chat warns once for the threads too.
         if !self.is_seated() {
             warn_unreachable(config, &self.services);
         }
         refuse_left_out(config)?;
-        #[cfg(any(feature = "heartbeat", feature = "reflection"))]
+        #[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
         let precheck = self.precheck(config, stores.as_ref());
         #[cfg(feature = "aletheia")]
         let aletheia = self.aletheia.clone();
@@ -1555,11 +1709,17 @@ impl Kit {
         #[cfg(not(feature = "refine"))]
         let _ = model;
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);
-        #[cfg(any(feature = "heartbeat", feature = "reflection"))]
+        #[cfg(any(feature = "heartbeat", feature = "reflection", feature = "followups"))]
         let assistant = assistant.precheck(Arc::new(precheck));
         #[cfg(feature = "gate")]
         {
-            (self.gate, self.gate_tools) = armed;
+            self.work_gate.arm(
+                config,
+                armed.gate.clone(),
+                armed.tick_tools,
+                &self.skills_dir,
+            );
+            (self.gate, self.gate_tools) = (armed.gate, armed.tools);
         }
         // The steps of a skill record name these tools (ADR
         // `skills-consolidate-before-accept`).
@@ -1598,12 +1758,16 @@ const fn gate_asks_procedure(_config: &Config, _keys: &crate::house_keys::HouseK
     false
 }
 
-/// A context gate and the name and summary of each catalog tool.
+/// A context gate and the catalog tools that it asks about.
 #[cfg(feature = "gate")]
-type Armed = (
-    Option<Arc<dyn littleguy_core::gate::Gate>>,
-    Vec<(String, String)>,
-);
+struct Armed {
+    /// The gate, or `None` when none runs.
+    gate: Option<Arc<dyn littleguy_core::gate::Gate>>,
+    /// The name and summary of each catalog tool.
+    tools: Vec<(String, String)>,
+    /// The tools of `tools` that a tick may call.
+    tick_tools: Vec<(String, String)>,
+}
 
 /// The context gate of `config`, and the name and summary of each catalog
 /// tool of `tools` that it asks about (ADR `a-gate-picks-the-context`).
@@ -1637,7 +1801,31 @@ fn arm_gate(
         let _ = tools;
         Vec::new()
     };
-    (gate, listed)
+    // A tick may not call each tool. A line that names a refused tool costs
+    // the tick a call.
+    #[cfg(feature = "catalog")]
+    let tick_tools = {
+        let projects = crate::ticks::ProjectTicks::of_config(config);
+        let acts = config.unattended_acts();
+        let may = |name: &str| {
+            tools.all().iter().any(|tool| {
+                tool.name() == name
+                    && crate::ticks::may_call(tool.as_ref(), &config.permissions, &projects, acts)
+            })
+        };
+        listed
+            .iter()
+            .filter(|(name, _): &&(String, String)| may(name))
+            .cloned()
+            .collect()
+    };
+    #[cfg(not(feature = "catalog"))]
+    let tick_tools = Vec::new();
+    Armed {
+        gate,
+        tools: listed,
+        tick_tools,
+    }
 }
 
 /// Whether a tool of `config` can ask for a connect: a local San Mateo, or
@@ -1972,6 +2160,10 @@ impl Daemon {
             self.refine = built.refine;
         }
         let old = std::mem::replace(&mut self.kit.config, config);
+        #[cfg(feature = "aletheia")]
+        if let Some(record) = &self.kit.stores {
+            self.kit.configure_capture(record);
+        }
         // Two reloads can come before the engine reads the profile again.
         // The engine then still runs on the first config.
         self.profile_read.get_or_insert_with(|| Box::new(old));

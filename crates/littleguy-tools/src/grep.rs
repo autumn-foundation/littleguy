@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
+use littleguy_core::refusal::as_refusal;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
@@ -243,7 +244,7 @@ pub fn grep_files_tool() -> Arc<dyn Tool> {
             },
             "required": ["pattern"],
         }),
-        |input, ctx| async move { grep(&input, &ctx) },
+        |input, ctx| async move { grep(&input, &ctx).map_err(as_refusal) },
     )
     .effect(ToolEffect::ReadOnly)
     .idempotent()

@@ -32,12 +32,15 @@ const BIG_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(ad
 /// A `cargo` with a `mutants` command. Its tests catch the mutant of `add`
 /// when the tests name `add`, and the one of `big` when they name `big`. It
 /// leaves its mutant in the tree, as a kill mid-way does.
-const CARGO: &str = r#"#!/bin/bash
+/// Reset SIGINT before Bash starts: background runners can pass down
+/// `SIG_IGN`, which Bash cannot override with a trap (unlike cargo-mutants).
+const CARGO: &str = r#"#!/usr/bin/env -S --default-signal=INT /bin/bash
 case "$*" in
   "mutants --version") echo "cargo-mutants 27.1.0"; exit 0 ;;
   "fetch --locked") exit 0 ;;
   "mutants --list "*) printf '%s\n' "src/calc.rs:2:7: replace + with - in add" "src/calc.rs:6:7: replace > with == in big"; exit 0 ;;
 esac
+flags=$*
 while [ $# -gt 0 ]; do
   case $1 in
     --output) out=$2; shift ;;
@@ -46,6 +49,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 echo "$CARGO_TARGET_DIR $CARGO_NET_OFFLINE" >>"$out/../seen"
+echo "$flags" >>"$out/../flags"
 echo "$CARGO_BUILD_JOBS $RUST_TEST_THREADS ${CARGO_INCREMENTAL:-}" >>"$out/../width"
 mkdir -p "$out/mutants.out/log"
 if grep -q MUTATED src/calc.rs; then echo "the tree is not clean"; exit 1; fi
@@ -65,6 +69,7 @@ one add "src/calc.rs:2:7: replace + with - in add"
 echo "{\"outcomes\":[$rows]}" >"$out/mutants.out/outcomes.json"
 if grep -q slow src/calc/tests.rs; then
   trap 'echo ended >"$out/../ended"; exit 130' INT TERM
+  : >"$out/../trap-ready"
   while :; do sleep 0.1; done
 fi
 one big "src/calc.rs:6:7: replace > with == in big"
@@ -187,9 +192,12 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
         names: &ready.names,
         limit_secs,
         frugal: false,
+        small: false,
     };
+    // Bash counts whole seconds. A one-second limit can expire at the
+    // first clock tick, before the fake cargo installs its trap.
     let late = steps
-        .arm(&run, "k:1", step(Arm::New, &run.head, 1), &alive)
+        .arm(&run, "k:1", step(Arm::New, &run.head, 3), &alive)
         .await
         .unwrap();
     assert!(late.cut && late.baseline_ok, "{late:?}");
@@ -223,21 +231,80 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
     assert_eq!(gone, Err(StepError::Unprepared));
 }
 
+/// A restart of the Sprite can cut the files of a build that the disk did not
+/// hold yet. Cargo takes such a file for a good one, so each later build of
+/// the arm fails and the run says that the branch does not build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_a_build_drops_what_it_built() {
+    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
+    let steps = shards(&rig);
+    let alive = || true;
+    let ready = steps.prepare(&run, "k:0", &alive).await.unwrap();
+    let step = |arm, tree, limit_secs| ArmStep {
+        arm,
+        tree,
+        names: &ready.names,
+        limit_secs,
+        frugal: false,
+        small: false,
+    };
+    let home = folder(&fake);
+    let built = home.join("target-old/built");
+    std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+    std::fs::write(&built, "cut").unwrap();
+
+    // Nothing says that a step ended after this build.
+    let old = |key| steps.arm(&run, key, step(Arm::Old, &ready.old, 60), &alive);
+    old("k:1").await.unwrap();
+    assert!(!built.exists(), "the step builds on what a restart cut");
+
+    // A step that ended keeps its build for the next one.
+    std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+    std::fs::write(&built, "whole").unwrap();
+    old("k:2").await.unwrap();
+    assert!(built.exists(), "the step threw a good build away");
+
+    // While a build runs, a restart finds no word that it ended.
+    let whole = home.join("whole-new");
+    std::fs::write(&whole, "").unwrap();
+    let width = home.join("width");
+    let lines = || std::fs::read_to_string(&width).map_or(0, |text| text.lines().count());
+    let before = lines();
+    let during = async {
+        while lines() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        whole.exists()
+    };
+    let new = steps.arm(&run, "k:3", step(Arm::New, &run.head, 3), &alive);
+    let (ended, there) = tokio::join!(new, during);
+    assert!(ended.unwrap().cut);
+    assert!(!there, "a build that runs counts as one that ended");
+    assert!(whole.exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_head_stops_the_step_on_the_sprite() {
     let (rig, _stores, run, fake) = branch("// slow\n", false).await;
     let steps = shards(&rig);
     let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
-    let begun = std::time::Instant::now();
-    let alive = move || begun.elapsed() < Duration::from_secs(1);
+    // Supersede the job only once the fake cargo can catch the signal.
+    let marker = folder(&fake).join("trap-ready");
+    let alive = || !marker.exists();
     let step = ArmStep {
         arm: Arm::New,
         tree: &run.head,
         names: &ready.names,
         limit_secs: 600,
         frugal: false,
+        small: false,
     };
-    let stopped = steps.arm(&run, "k:1", step, &alive).await;
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(30),
+        steps.arm(&run, "k:1", step, &alive),
+    )
+    .await
+    .expect("the fake cargo never started");
     assert_eq!(stopped, Err(StepError::Superseded));
     for _ in 0..100 {
         if folder(&fake).join("ended").exists() {
@@ -267,6 +334,7 @@ async fn a_build_that_takes_the_memory_is_ended_first() {
         names: &ready.names,
         limit_secs: 600,
         frugal: true,
+        small: false,
     };
     let width = folder(&fake).join("width");
     let shrink = async {
@@ -295,6 +363,7 @@ async fn a_compiler_that_the_kernel_ended_is_no_failed_test() {
         names: &ready.names,
         limit_secs: 60,
         frugal: false,
+        small: false,
     };
     let ended = steps.arm(&run, "k:1", step, &|| true).await;
     assert!(matches!(ended, Err(StepError::Memory(_))), "{ended:?}");
@@ -375,4 +444,107 @@ async fn the_gate_accepts_a_full_list_but_not_a_prefix() {
     std::fs::write(path, list).unwrap();
     let result = steps.names(&run.project, "overflow").await;
     assert!(matches!(result, Err(StepError::Refused(_))));
+}
+
+/// A page of the list counts bytes, because an answer has a bound of bytes.
+/// 500 long names pass that bound.
+#[tokio::test]
+async fn a_list_of_long_names_reads_whole() {
+    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
+    let steps = shards(&rig);
+    std::fs::create_dir_all(folder(&fake)).unwrap();
+    let path = folder(&fake).join("list.txt");
+    // The two-byte letters fall on both sides of a page end.
+    let names: Vec<String> = (0..2_000)
+        .map(|n| format!("src/calc.rs:{n}: {}", "é".repeat(300 + n % 100)))
+        .collect();
+    let list = names.join("\n");
+    std::fs::write(&path, format!("{list}\n")).unwrap();
+    assert_eq!(steps.names(&run.project, "long").await.unwrap(), names);
+    // The last name counts with no newline after it.
+    std::fs::write(&path, &list).unwrap();
+    assert_eq!(steps.names(&run.project, "bare").await.unwrap(), names);
+    // A full last page is not the end of the list by itself.
+    let line = "n".repeat(super::PAGE_BYTES / 4 - 1);
+    std::fs::write(&path, format!("{line}\n").repeat(4)).unwrap();
+    assert_eq!(
+        steps.names(&run.project, "full").await.unwrap(),
+        [&*line; 4]
+    );
+
+    // No page can hold this name, so the read ends and does not turn.
+    std::fs::write(&path, "n".repeat(super::PAGE_BYTES + 1)).unwrap();
+    let endless = steps.names(&run.project, "endless").await;
+    assert!(matches!(endless, Err(StepError::Failed(_))), "{endless:?}");
+    // A list that is gone is not a list with no mutant.
+    std::fs::remove_file(&path).unwrap();
+    let gone = steps.names(&run.project, "gone").await;
+    assert!(matches!(gone, Err(StepError::Failed(_))), "{gone:?}");
+}
+
+/// Only a step that asks for the small build leaves the default features out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_step_builds_without_default_features() {
+    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
+    let steps = shards(&rig);
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    for (key, small) in [("k:1", false), ("k:2", true)] {
+        let step = ArmStep {
+            arm: Arm::New,
+            tree: &run.head,
+            names: &ready.names,
+            limit_secs: 60,
+            frugal: true,
+            small,
+        };
+        steps.arm(&run, key, step, &|| true).await.unwrap();
+    }
+    let flags = std::fs::read_to_string(folder(&fake).join("flags")).unwrap();
+    let small: Vec<bool> = flags
+        .lines()
+        .map(|line| line.contains(" --no-default-features "))
+        .collect();
+    assert_eq!(small, [false, true], "{flags}");
+    // The diff names the line of each mutant of the shard, and no other.
+    assert!(flags.lines().all(|line| line.contains(" --in-diff ")));
+    let diff = std::fs::read_to_string(folder(&fake).join("out-new/only.diff")).unwrap();
+    let shown: Vec<&str> = diff.lines().filter(|line| line.starts_with("+ ")).collect();
+    assert_eq!(shown, ["+    a + b", "+    a > 10"], "{diff}");
+}
+
+/// The real tool runs each mutant that deletes a field, unless a diff leaves
+/// it out. Each shard would run all of them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_real_tool_runs_only_the_mutants_of_the_shard() {
+    if !host_has_cargo_mutants() {
+        eprintln!("this host has no cargo-mutants, so the real run is not measured here");
+        return;
+    }
+    let point = "#[derive(Default)]\npub struct P {\n    pub x: i32,\n    pub y: i32,\n}\n\n\
+                 pub fn at() -> P {\n    P {\n        x: 1,\n        y: 2,\n        \
+                 ..P::default()\n    }\n}\n\n";
+    let (rig, stores, _run, fake) = branch(BIG_TEST, true).await;
+    let code = format!("{point}{CALC}");
+    let files = [
+        ("src/calc.rs", code.as_str()),
+        ("src/calc/tests.rs", BIG_TEST),
+    ];
+    let pushed = push(&rig, &fake, "point", &files).await;
+    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    let steps = shards(&rig);
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    let field = |name: &&String| name.contains("delete field");
+    assert_eq!(ready.names.iter().filter(field).count(), 2);
+    let names: Vec<String> = ready.names.iter().filter(field).take(1).cloned().collect();
+    let step = ArmStep {
+        arm: Arm::New,
+        tree: &run.head,
+        names: &names,
+        limit_secs: 60,
+        frugal: false,
+        small: false,
+    };
+    let report = steps.arm(&run, "k:1", step, &|| true).await.unwrap();
+    assert_eq!(report.mutants.keys().collect::<Vec<_>>(), [&names[0]]);
 }

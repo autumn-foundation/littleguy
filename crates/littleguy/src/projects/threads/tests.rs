@@ -35,8 +35,16 @@ impl Chat {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
+    /// The text of a refusal. The call changed nothing, so its kind says so
+    /// (ADR `a-refused-call-holds-nothing`).
     async fn refused(&self, name: &str, input: Value) -> String {
-        self.call(name, input).await.unwrap_err().to_string()
+        let error = self.call(name, input).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            autumn_harvest_agent::ErrorKind::Refused,
+            "{name}: {error}"
+        );
+        error.to_string()
     }
 
     /// Writes a new file.

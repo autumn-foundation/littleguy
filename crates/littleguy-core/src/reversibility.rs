@@ -130,6 +130,8 @@ pub struct Tally {
     pub unknown: Vec<(&'static str, u64)>,
     /// The ops that started under `Shadow`.
     pub shadow_starts: u64,
+    /// The ops that started under `Enforce`.
+    pub enforce_starts: u64,
 }
 
 impl Tally {
@@ -158,6 +160,7 @@ impl Tally {
             violations: counters.violations,
             unknown: causes(&counters.unknown),
             shadow_starts: counters.shadow_starts,
+            enforce_starts: counters.enforce_starts,
         }
     }
 
@@ -168,24 +171,56 @@ impl Tally {
         format!("{}.{}%", per_mille / 10, per_mille % 10)
     }
 
-    /// One line that says what `Enforce` would do to the calls so far.
+    /// One line that says what `Enforce` did, or would do, to the calls so
+    /// far. The starts say which: the counters stay over a change of the
+    /// mode, so the mode of now does not (issue #659).
     #[must_use]
     pub fn headline(&self) -> String {
         if self.calls == 0 {
-            return String::from("no tool call has run in shadow yet");
+            return String::from("no tool call has counted yet");
         }
         format!(
-            "{} of {} calls would have stopped under enforce ({})",
+            "{} of {} calls {} under enforce ({})",
             self.stopped,
             self.calls,
+            match (self.shadow_starts, self.enforce_starts) {
+                (_, 0) => "would have stopped",
+                (0, _) => "stopped",
+                _ => "stopped or would have stopped",
+            },
             Self::percent(self.stopped_per_mille)
         )
+    }
+
+    /// Whether [`PIVOT_LIMIT`] applies: the pivot rule counted a call, and
+    /// some ops ran in shadow. An op in enforce keeps its undo.
+    #[must_use]
+    pub const fn over_counts_pivots(&self) -> bool {
+        self.pivot_asks > 0 && self.shadow_starts > 0
+    }
+
+    /// The ops behind the counts, by the mode that they started in, such as
+    /// `2 ops in shadow and 3 ops in enforce`.
+    #[must_use]
+    pub fn ops(&self) -> String {
+        let (shadow, enforce) = (self.shadow_starts, self.enforce_starts);
+        match (shadow, enforce) {
+            (_, 0) => format!("{shadow} ops in shadow"),
+            (0, _) => format!("{enforce} ops in enforce"),
+            _ => format!("{shadow} ops in shadow and {enforce} ops in enforce"),
+        }
     }
 }
 
 /// The line for counts that no op adds to now, because the mode is `off`.
 pub const OLD_COUNTS: &str =
     "the mode is off: these counts are from earlier ops, and no new call counts";
+
+/// The limit of the count of the pivot rule. A shadow run keeps no undo, so
+/// the engine counts a write as final though its tool can take it back (ADR
+/// `a-note-takes-back-its-own-write`).
+pub const PIVOT_LIMIT: &str = "the pivot asks can be too many: shadow keeps no undo, so it also \
+     counts a call after a write that enforce could take back";
 
 /// A cell as the owner reads it, such as `write, irreversible`.
 #[must_use]
@@ -214,7 +249,7 @@ mod tests {
     fn empty_counters_have_no_call_and_say_so() {
         let tally = Tally::of(&RevCounters::default());
         assert_eq!(tally, Tally::default());
-        assert_eq!(tally.headline(), "no tool call has run in shadow yet");
+        assert_eq!(tally.headline(), "no tool call has counted yet");
     }
 
     #[test]
@@ -249,6 +284,33 @@ mod tests {
         assert_eq!(
             tally.headline(),
             "6 of 8 calls would have stopped under enforce (75.0%)"
+        );
+    }
+
+    /// Issue #659: the counts of `enforce` do not read as a forecast.
+    #[test]
+    fn the_words_follow_the_mode_of_the_ops() {
+        let words = |shadow, enforce| {
+            let mut counters = RevCounters::default();
+            counters.calls.declared.write_irreversible = 4;
+            counters.would_ask.write_irreversible = 1;
+            counters.shadow_starts = shadow;
+            counters.enforce_starts = enforce;
+            let tally = Tally::of(&counters);
+            format!("{}, {}", tally.headline(), tally.ops())
+        };
+        assert_eq!(
+            words(2, 0),
+            "1 of 4 calls would have stopped under enforce (25.0%), 2 ops in shadow"
+        );
+        assert_eq!(
+            words(0, 3),
+            "1 of 4 calls stopped under enforce (25.0%), 3 ops in enforce"
+        );
+        assert_eq!(
+            words(2, 3),
+            "1 of 4 calls stopped or would have stopped under enforce (25.0%), \
+             2 ops in shadow and 3 ops in enforce"
         );
     }
 

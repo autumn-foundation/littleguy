@@ -6,7 +6,7 @@
 //! takes long warns. A step that never ends stops lg, so the service
 //! starts it again.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The step that opens the memory. A move to new embeddings runs only in it.
@@ -36,29 +36,57 @@ const WARN_AT: [Duration; 3] = [
     Duration::from_mins(20),
 ];
 
-/// The step that runs, and when it began.
+/// The steps of one start: the one that runs, and those that ended.
 #[derive(Debug, Default)]
-pub struct Steps(Mutex<Option<(&'static str, Instant)>>);
+pub struct Steps(Mutex<Log>);
+
+/// What [`Steps`] holds.
+#[derive(Debug, Default)]
+struct Log {
+    /// The step that runs, and when it began.
+    now: Option<(&'static str, Instant)>,
+    /// Each step that ended, with how long it took, the first one first.
+    done: Vec<(&'static str, Duration)>,
+}
+
+impl Log {
+    /// Ends the step that runs, if one does.
+    fn end(&mut self) {
+        if let Some((name, since)) = self.now.take() {
+            self.done.push((name, since.elapsed()));
+        }
+    }
+}
 
 impl Steps {
     /// Begins the step `name`, which ends the one before it.
     pub fn enter(&self, name: &'static str) {
         tracing::info!(step = name, "the start of lg begins a step");
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((name, Instant::now()));
+        let mut log = self.log();
+        log.end();
+        log.now = Some((name, Instant::now()));
     }
 
     /// Ends the last step.
     pub fn end(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.log().end();
     }
 
     /// The step that runs, with its age.
     #[must_use]
     pub fn now(&self) -> Option<(&'static str, Duration)> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .map(|(name, since)| (name, since.elapsed()))
+        self.log().now.map(|(name, since)| (name, since.elapsed()))
+    }
+
+    /// The steps that ended, with how long each took, the first one first.
+    #[must_use]
+    pub fn done(&self) -> Vec<(&'static str, Duration)> {
+        self.log().done.clone()
+    }
+
+    fn log(&self) -> MutexGuard<'_, Log> {
+        // A panic while the lock is held leaves steps that are still whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -198,6 +226,10 @@ mod tests {
         assert_eq!(steps.now().unwrap().0, "the open of the daemon");
         steps.end();
         assert_eq!(steps.now(), None);
+        // A second end adds no step.
+        steps.end();
+        let done: Vec<_> = steps.done().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(done, ["the open of the memory", "the open of the daemon"]);
     }
 
     #[test]

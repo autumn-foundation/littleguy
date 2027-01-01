@@ -580,7 +580,8 @@ impl Projects {
             forget_marks(&git, seat).await;
             #[cfg(not(feature = "project-sprite"))]
             let _ = seat;
-            remove(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
+            // A folder can lose files before its removal fails.
+            remove(&git.work_tree).map_err(|e| littleguy_core::refusal::unsure(e.to_string()))?;
         }
         Ok(writes)
     }

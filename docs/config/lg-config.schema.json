@@ -1,5 +1,27 @@
 {
   "$defs": {
+    "Ask": {
+      "additionalProperties": false,
+      "description": "A tool call that a reflex makes for its text.",
+      "properties": {
+        "tool": {
+          "description": "The name of the tool. It must only read.",
+          "type": "string"
+        },
+        "with": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "The arguments, each one a text. `{symbols}`, `{pattern}`, `{path}`,\n`{command}` and `{repo}` take their values from the call that the\nreflex answers.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "type": "object"
+    },
     "CouncilAccepts": {
       "description": "What a council may decide for the owner (ADR 0027).",
       "oneOf": [
@@ -46,6 +68,41 @@
         {
           "const": "until_approved",
           "description": "One approval releases the rule for the rest of the op.",
+          "type": "string"
+        }
+      ]
+    },
+    "Kind": {
+      "description": "What the agent did.",
+      "oneOf": [
+        {
+          "const": "searches",
+          "description": "It searched files for a text.",
+          "type": "string"
+        },
+        {
+          "const": "reads",
+          "description": "It read a file.",
+          "type": "string"
+        },
+        {
+          "const": "edits",
+          "description": "It changed a file.",
+          "type": "string"
+        },
+        {
+          "const": "runs",
+          "description": "It ran a command.",
+          "type": "string"
+        },
+        {
+          "const": "fails",
+          "description": "It ran a command in a script that failed.",
+          "type": "string"
+        },
+        {
+          "const": "calls",
+          "description": "It called a tool.",
           "type": "string"
         }
       ]
@@ -314,6 +371,62 @@
           "type": "string"
         }
       ]
+    },
+    "RawAim": {
+      "additionalProperties": false,
+      "description": "A move that should come after a reflex, or no longer come. Each field\nthat is set must match.",
+      "properties": {
+        "command": {
+          "description": "For `runs` and `fails`: the command. A `*` stands for any text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "move": {
+          "$ref": "#/$defs/Kind",
+          "description": "What the agent does: `searches`, `reads`, `edits`, `runs`, `fails`\nor `calls`."
+        },
+        "output": {
+          "description": "For `runs` and `fails`: a regular expression that the output\nmatches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "For `searches`, `reads` and `edits`: the path. A `*` stands for any\ntext.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "description": "For `searches`: a regular expression that the searched text matches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "description": "For `searches`: true takes only a search of code for a name. False\ntakes only the other searches.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tool": {
+          "description": "For `calls`: the name of the tool. A `*` stands for any text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "move"
+      ],
+      "type": "object"
     },
     "RawApi": {
       "additionalProperties": false,
@@ -931,7 +1044,7 @@
     },
     "RawGate": {
       "additionalProperties": false,
-      "description": "The context gate. Before the agent answers a message, a fast decision\nmodel picks the few skills and tools that fit it, and a short note at\nthe top of the message suggests them to the agent.",
+      "description": "The context gate. Before the agent answers a message, a fast decision\nmodel picks the few skills and tools that fit it, and a short note at\nthe top of the message suggests them to the agent. On a heartbeat, it\ndoes the same for each goal, idea or wake that the agent works on.",
       "properties": {
         "at_least": {
           "default": 0,
@@ -1860,6 +1973,17 @@
           },
           "type": "array"
         },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The review of a branch before its PR (ADR `fresh-eyes-before-a-pr`)."
+        },
         "tools": {
           "anyOf": [
             {
@@ -1912,6 +2036,52 @@
           "description": "The prompt optimizer: runs that diagnose failed trials, write one\noverlay per cause and judge it on held-out cases."
         }
       },
+      "type": "object"
+    },
+    "RawReflex": {
+      "additionalProperties": false,
+      "description": "One reflex: when the agent does this, its result also gets that.",
+      "properties": {
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawAim"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the agent should do after it, in the same task. It shows\nwhether the text changes anything. A reflex with a skill expects\nthat the agent loads it."
+        },
+        "expect_none": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawAim"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the agent should no longer do after it, in the same task."
+        },
+        "name": {
+          "description": "The name, of lower case letters, digits, `_` and `-`. Its switch and\nits numbers on the Reflexes page belong to it.",
+          "type": "string"
+        },
+        "then": {
+          "$ref": "#/$defs/RawThen",
+          "description": "What it adds to the result."
+        },
+        "when": {
+          "$ref": "#/$defs/RawWhen",
+          "description": "The move that it answers."
+        }
+      },
+      "required": [
+        "name",
+        "when",
+        "then"
+      ],
       "type": "object"
     },
     "RawRemote": {
@@ -2067,6 +2237,27 @@
         "mode": {
           "$ref": "#/$defs/RawMode",
           "description": "`off` (the default), `shadow` or `enforce`. Run `shadow` first: its\ncounts show how many calls `enforce` would stop. A change waits for\nthe next start."
+        }
+      },
+      "type": "object"
+    },
+    "RawReview": {
+      "additionalProperties": false,
+      "description": "The `[projects.review]` section as the file holds it.",
+      "properties": {
+        "on": {
+          "description": "Whether a pushed branch needs a review before `open_pr` opens it.\nFour reviewers that did not see the work read the change, each from\nits own angle. Off: no `review_change`, and `open_pr` works as\nbefore. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "risk": {
+          "description": "Whether the review also runs `eg risk` on the change, and the PR\nstates the result. It needs `eg` beside `lg` or on the PATH, and the\nPR says so when `eg` is missing. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -2630,6 +2821,38 @@
       ],
       "type": "object"
     },
+    "RawThen": {
+      "additionalProperties": false,
+      "description": "What a reflex adds to the result: exactly one of the three.",
+      "properties": {
+        "ask": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ask"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The answer of a tool that only reads."
+        },
+        "say": {
+          "description": "A fixed text of at most 600 characters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skill": {
+          "description": "The name of a skill. The result then names it and says what it is\nfor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawTools": {
       "additionalProperties": false,
       "description": "The built-in tools of the assistant.",
@@ -2741,6 +2964,72 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "RawWhen": {
+      "additionalProperties": false,
+      "description": "A move that a reflex looks for. Each field that is set must match.",
+      "properties": {
+        "command": {
+          "description": "For `runs` and `fails`: the command, such as `cargo *`. A `*` stands\nfor any text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "move": {
+          "$ref": "#/$defs/Kind",
+          "description": "What the agent does: `searches`, `reads`, `edits`, `runs`, `fails`\nor `calls`."
+        },
+        "output": {
+          "description": "For `runs` and `fails`: a regular expression that the output\nmatches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "For `searches`, `reads` and `edits`: the path. A `*` stands for any\ntext.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "description": "For `searches`: a regular expression that the searched text matches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "description": "For `searches`: true takes only a search of code for a name, such as\n`route_gate`. False takes only the other searches.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "times": {
+          "description": "The reflex speaks at this move on the same subject in one task, such\nas the third edit of one file. The default is the first.",
+          "format": "uint32",
+          "maximum": 20,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tool": {
+          "description": "For `calls`: the name of the tool. A `*` stands for any text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "move"
+      ],
       "type": "object"
     },
     "RefineDimension": {
@@ -3175,6 +3464,13 @@
         }
       ],
       "description": "The refine loop, when the config has the section."
+    },
+    "reflex": {
+      "description": "The reflexes: each one notices what the agent does, and adds a short\ntext to the result (ADR `a-reflex-answers-a-move`).",
+      "items": {
+        "$ref": "#/$defs/RawReflex"
+      },
+      "type": "array"
     },
     "research": {
       "anyOf": [

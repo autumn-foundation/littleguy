@@ -36,6 +36,8 @@ mod find;
 #[cfg(feature = "lately")]
 mod lately;
 mod metaskill;
+#[cfg(feature = "reflexes")]
+mod reflexes;
 #[cfg(feature = "reversibility")]
 mod reversibility;
 #[cfg(feature = "rhythm")]
@@ -157,6 +159,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(brief_wait_routes())
     .chain(shelf_routes())
     .chain(reversibility_routes())
+    .chain(reflex_routes())
     .chain(sources_routes())
     .chain(thread_routes())
     .collect()
@@ -276,6 +279,18 @@ fn reversibility_routes() -> Vec<autumn_web::Route> {
 /// No Reversibility page in a build without reversibility.
 #[cfg(not(feature = "reversibility"))]
 const fn reversibility_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The routes of the Reflexes page (ADR `a-reflex-answers-a-move`).
+#[cfg(feature = "reflexes")]
+fn reflex_routes() -> Vec<autumn_web::Route> {
+    routes![reflexes::reflexes_page, reflexes::set_reflex]
+}
+
+/// No Reflexes page in a build without reflexes.
+#[cfg(not(feature = "reflexes"))]
+const fn reflex_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -724,7 +739,7 @@ struct ManageLink {
 }
 
 /// The read-only pages that Manage links to, in the order it shows them.
-const MANAGE_LINKS: [ManageLink; 9] = [
+const MANAGE_LINKS: [ManageLink; 10] = [
     ManageLink {
         on: cfg!(feature = "ahead"),
         heading: "Ahead",
@@ -766,6 +781,13 @@ const MANAGE_LINKS: [ManageLink; 9] = [
         href: "/sources",
         link: "What the assistant reads on the web",
         rest: ": each host that web_fetch read, the pages that came back thin, and whether a browser would help.",
+    },
+    ManageLink {
+        on: cfg!(feature = "reflexes"),
+        heading: "Reflexes",
+        href: "/reflexes",
+        link: "What the assistant gets unasked",
+        rest: ": each short text that joins the result of a tool call, whether it changes anything, and its switch.",
     },
     ManageLink {
         on: cfg!(feature = "reversibility"),
@@ -3142,6 +3164,9 @@ fn extras(entry: &ApprovalEntry, base: &str, target: &str, query: &str) -> Marku
                 }
             }
         }
+        @if let Some(asked) = &entry.undo_asked {
+            p.note { (crate::approvals::undo_on_its_way(asked)) }
+        }
         @if !entry.undo.is_empty() {
             div.undo {
                 p { "Undo back to a step. It also undoes each step above it." }
@@ -3153,11 +3178,12 @@ fn extras(entry: &ApprovalEntry, base: &str, target: &str, query: &str) -> Marku
                         }
                     }
                 }
-                @if entry.approval_ends_undo {
-                    p.note { "Nobody can take the call of this request back, so an approval \
-                              ends the undo of these steps. To undo, ask for the undo, then \
-                              deny this request." }
-                }
+            }
+        }
+        @if entry.approval_ends_undo {
+            p.note {
+                "Nobody can take the call of this request back. "
+                (crate::approvals::approval_ends(entry.undo_asked.is_some()))
             }
         }
     }
@@ -3685,6 +3711,7 @@ mod tests {
             tool: String::from("send"),
             text: String::from("send it"),
             undo: Vec::new(),
+            undo_asked: None,
             approval_ends_undo: false,
             happened: Vec::new(),
             connect: None,
@@ -3708,6 +3735,15 @@ mod tests {
         entry.approval_ends_undo = true;
         let ends = extras(&entry, "/approvals", "#approvals", "").into_string();
         assert!(ends.contains("deny this request"), "{ends}");
+        // Issue #659: an undo that is on its way stays on the card.
+        entry.undo_asked = entry.undo.pop();
+        let asked = extras(&entry, "/approvals", "#approvals", "").into_string();
+        assert!(
+            asked.contains("undo back to 6:0 note is on its way"),
+            "{asked}"
+        );
+        assert!(asked.contains("come too late"), "{asked}");
+        assert!(!asked.contains("Undo back to here"), "{asked}");
     }
 
     /// Issue #501: a connect request does not show as an approval.
@@ -3720,6 +3756,7 @@ mod tests {
             text: String::from("Connect `acme`, then the call goes on."),
             connect,
             undo: Vec::new(),
+            undo_asked: None,
             approval_ends_undo: false,
             happened: Vec::new(),
         };

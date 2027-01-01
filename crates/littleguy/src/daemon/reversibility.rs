@@ -160,7 +160,7 @@ fn answer_key(exec: &str, signal: &str) -> String {
 }
 
 /// What an undo reaches while the run `exec` waits on `signal`, less each
-/// step whose undo is on its way.
+/// step whose undo is on its way. It names the oldest such step.
 fn reach(
     stores: &SqliteStores,
     events: &[WorkflowEvent],
@@ -181,7 +181,13 @@ fn reach(
     if asked.is_empty() {
         return Ok(all);
     }
-    Ok(undo_steps::reach_of(events, signal, &asked, now_ms))
+    let mut left = undo_steps::reach_of(events, signal, &asked, now_ms);
+    // The steps are newest first.
+    left.asked = all
+        .steps
+        .into_iter()
+        .rfind(|step| asked.contains(&step.place));
+    Ok(left)
 }
 
 /// The unknown outcome that holds `record`, unless its answer is on its
@@ -219,7 +225,9 @@ pub(super) fn extras(
         });
     match found {
         Ok((reach, unsure)) => Extras {
-            approval_ends_undo: reach.approval_ends && !reach.steps.is_empty(),
+            approval_ends_undo: reach.approval_ends
+                && (reach.asked.is_some() || !reach.steps.is_empty()),
+            undo_asked: reach.asked.as_ref().map(entry),
             undo: reach.steps.iter().map(entry).collect(),
             happened: match unsure {
                 None => Vec::new(),
@@ -381,6 +389,7 @@ impl Daemon {
         let answer = ReconcileAnswer::new(verdict(happened)).answered_by(by);
         self.rt
             .send_signal(exec, &unsure.signal, serde_json::to_value(answer)?)?;
+        stores.mark_sent(&format!("answered:{run}"))?;
         stores.mark_sent(&answer_key(&run, &unsure.signal))?;
         tracing::info!(
             approval = id,
@@ -388,6 +397,55 @@ impl Daemon {
             "the owner answered an unknown outcome"
         );
         Ok(Ok(format!("Noted. Now approve or deny request #{id}.")))
+    }
+
+    /// Harvest 0.12 drains answers at op start and before a call of the
+    /// same tool. An answer after the last such check stays in the history
+    /// of the old run. Give it to the next op if the checkpoint still holds
+    /// its entry (#710). A run can have several waits, so check all its
+    /// answers when the final wait closes.
+    pub(super) fn carry_answers(
+        &mut self,
+        stores: &SqliteStores,
+        previous: &str,
+        current: &str,
+    ) -> Result<()> {
+        if !stores.was_sent(&format!("answered:{previous}"))? {
+            return Ok(());
+        }
+        let events = self.rt.load_history(previous.parse()?)?;
+        let Some(last @ WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. }) = events.last()
+        else {
+            return Ok(());
+        };
+        if new_exec_id.to_string() != current {
+            return Ok(());
+        }
+        let Some(state) = super::one_shot::state_in(last) else {
+            return Ok(());
+        };
+        for pending in state.unresolved.values() {
+            for entry in pending.entries.iter().chain(&pending.overflow_signal) {
+                let key = answer_key(previous, &entry.signal);
+                if stores.was_sent(&key)?
+                    && let Some(payload) = events.iter().find_map(|event| match event {
+                        WorkflowEvent::SignalReceived {
+                            signal_name,
+                            payload,
+                        } if *signal_name == entry.signal => Some(payload),
+                        _ => None,
+                    })
+                {
+                    self.rt.send_signal_idempotent(
+                        *new_exec_id,
+                        &entry.signal,
+                        payload.clone(),
+                        Some(&key),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `lg reversibility clear`: trusts the class of `tool` again. The

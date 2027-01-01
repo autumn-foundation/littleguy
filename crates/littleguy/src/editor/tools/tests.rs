@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use autumn_harvest_agent::{RunId, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{ErrorKind, RunId, Tool, ToolContext, ToolEffect};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -408,13 +408,15 @@ async fn an_edit_that_does_not_apply_writes_nothing() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("a.rs"), "{error}");
+    assert_eq!(error.kind(), ErrorKind::Refused);
     for bad in [
         json!({"edits": [{"path": "a.rs", "delete": true}]}),
         json!({"edits": [{"path": "../a.rs", "create": "x"}]}),
         json!({"edits": []}),
         json!({}),
     ] {
-        assert!(edit.execute(bad, &ctx()).await.is_err());
+        let error = edit.execute(bad, &ctx()).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
     }
     live.forget("m-1");
     assert_eq!(seen.await.unwrap().len(), 1, "only the read went out");
@@ -439,14 +441,54 @@ async fn a_refused_or_failed_write_is_an_error_and_a_reader_never_writes() {
     let create = json!({"edits": [{"path": "n.rs", "create": "x"}]});
     let refused = edit.execute(create.clone(), &ctx()).await.unwrap_err();
     assert!(refused.to_string().contains("refused"));
+    assert_eq!(refused.kind(), ErrorKind::Refused);
     let failed = edit.execute(create.clone(), &ctx()).await.unwrap_err();
     assert!(failed.to_string().contains("disk full"));
+    assert_eq!(failed.kind(), ErrorKind::Tool, "a file may have changed");
     let (live, _rx) = attached(Some(folder(false)));
     let error = tool(&live, "editor_edit")
         .execute(create, &ctx())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("does not let"));
+    assert_eq!(error.kind(), ErrorKind::Refused);
+}
+
+/// A read that fails before the write changed nothing. A write whose
+/// editor goes may have landed.
+#[tokio::test]
+async fn an_editor_that_goes_leaves_only_a_write_unknown() {
+    for (reads, kind) in [(0, ErrorKind::Refused), (1, ErrorKind::Tool)] {
+        let (live, mut rx) = attached(Some(folder(true)));
+        let answering = Arc::clone(&live);
+        let gone = async move {
+            let mut answered = 0;
+            while let Some(piece) = rx.recv().await {
+                let Piece::EditorCall(call) = piece else {
+                    continue;
+                };
+                // The reader goes with this call open.
+                if answered == reads {
+                    break;
+                }
+                answered += 1;
+                assert!(answering.answer(&call.call, EditorAnswer::Missing));
+            }
+        };
+        let call = json!({"edits": [{"path": "n.rs", "create": "x"}]});
+        let (error, ()) = tokio::join!(
+            async {
+                tool(&live, "editor_edit")
+                    .execute(call, &ctx())
+                    .await
+                    .unwrap_err()
+            },
+            gone
+        );
+        assert!(error.to_string().contains("went away"), "{error}");
+        assert_eq!(error.kind(), kind, "{reads}: {error}");
+        live.forget("m-1");
+    }
 }
 
 #[tokio::test]
@@ -554,6 +596,7 @@ async fn a_command_fails_without_a_terminal_a_command_or_the_owner() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("no terminal"), "{error}");
+    assert_eq!(error.kind(), ErrorKind::Refused);
     live.forget("m-1");
 
     let (live, rx) = attached(Some(folder(false)));
@@ -562,13 +605,11 @@ async fn a_command_fails_without_a_terminal_a_command_or_the_owner() {
         json!({"command": "  "}),
         json!({"command": "ls", "args": "-l"}),
     ] {
-        assert!(
-            tool(&live, "editor_run")
-                .execute(wrong.clone(), &ctx())
-                .await
-                .is_err(),
-            "{wrong}"
-        );
+        let error = tool(&live, "editor_run")
+            .execute(wrong.clone(), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{wrong}: {error}");
     }
     let long = json!({"command": "echo", "args": ["x".repeat(MAX_COMMAND_CHARS)]});
     let error = tool(&live, "editor_run")
@@ -582,6 +623,7 @@ async fn a_command_fails_without_a_terminal_a_command_or_the_owner() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("refused"), "{error}");
+    assert_eq!(error.kind(), ErrorKind::Refused);
     live.forget("m-1");
 }
 

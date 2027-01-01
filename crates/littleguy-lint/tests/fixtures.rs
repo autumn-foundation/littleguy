@@ -265,3 +265,134 @@ fn a_tool_of_one_word_counts_in_a_charter() {
         assert_eq!(count(kind, "Use the `find_mail` tool.").unwrap(), 1);
     }
 }
+
+/// Whether `rule` finds something in `text` as a charter.
+fn fires(rule: Rule, text: &str) -> bool {
+    ids(&lint_text(Kind::Charter, "charter", text)).contains(rule.id())
+}
+
+/// An error needs a proof. A brace with more than a name in it is an
+/// output shape, and it never changes (issue 679).
+#[test]
+fn an_output_shape_is_no_hole_of_a_template() {
+    for shape in [
+        "Reply with {date: string}.",
+        "Reply with {date, title}.",
+        "Reply with {date (ISO 8601), title}.",
+        "Reply with {date | null}.",
+        "Reply with {\n  time: string,\n  plan: string[]\n}.",
+        "Reply with {plan[]}.",
+        "Reply with {date(ISO 8601)}.",
+        "Reply with {{date: string}}.",
+        "Example:\n\n```js\nconst x = `${date}`;\n```\n\nBe brief.",
+    ] {
+        assert!(!fires(Rule::Cache001, shape), "{shape}");
+    }
+    for shape in [
+        "Reply with {search_results: string[]}.",
+        "Reply with {tool_output, error}.",
+    ] {
+        assert!(!fires(Rule::Sec001, shape), "{shape}");
+    }
+}
+
+#[test]
+fn each_form_of_a_hole_is_found() {
+    for hole in [
+        "{now}",
+        "{ now }",
+        "${date}",
+        "${now()}",
+        "${{ now }}",
+        "${now('UTC')}",
+        "${now(zone)}",
+        "${memory['text']}",
+        "${memory?.text}",
+        "{now('UTC')}",
+        "{memory['text']}",
+        "{now:%Y-%m-%d}",
+        "{now!s}",
+        "{memory.text}",
+        "{memory[0]}",
+        "{{now}}",
+        "{{- now -}}",
+        "{{ now() }}",
+        "{{ now('UTC') }}",
+        "{{ current_date | upper }}",
+        "{{ now | strftime('%Y') }}",
+        "{{ memory.text }}",
+        "<%= now %>",
+        "<% now %>",
+        "<%= date.today %>",
+    ] {
+        let text = format!("It is {hole}. Be brief.");
+        assert!(fires(Rule::Cache001, &text), "{hole}");
+        let found = lint_text(Kind::Charter, "charter", &text);
+        let span = &found[0].span;
+        assert_eq!(&text[span.start..span.end], hole);
+    }
+    for hole in [
+        "{board_feed}",
+        "${web_page['text']}",
+        "{{ search_results[0].text }}",
+        "<%= email_body %>",
+        // A fence around a hole does not hold the text that fills it.
+        "\n```\n{web_page}\n```\n",
+    ] {
+        assert!(fires(Rule::Sec001, &format!("Read {hole} now.")), "{hole}");
+    }
+}
+
+/// The messages of a tool with one optional property `q`.
+fn of_property(description: &str) -> Result<Vec<String>> {
+    let bundle = serde_json::json!({"tools": [{"name": "t", "input_schema":
+        {"properties": {"q": {"description": description}}}}]});
+    let bundle: PromptBundle = serde_json::from_value(bundle)?;
+    Ok(lint(&bundle).into_iter().map(|f| f.message).collect())
+}
+
+/// The schema is right to leave out a property that only some calls need
+/// (issue 679).
+#[test]
+fn a_condition_is_no_missing_requirement() {
+    for conditional in [
+        "Required when id is empty.",
+        "Required only when id is empty.",
+        "Required if `id` is empty.",
+        "(Required unless id is given) The query.",
+        "Required for `send`.",
+        "Required: for `send` only.",
+        "Required by the action `send`.",
+        "Required with `id`.",
+        "Required in create mode.",
+        "Required to send a mail.",
+        "Required query when id is empty.",
+        "Required. Leave it out if id is given.",
+        "Required: no",
+    ] {
+        assert_eq!(
+            of_property(conditional).unwrap(),
+            Vec::<String>::new(),
+            "{conditional}"
+        );
+    }
+    for plain in [
+        "Required",
+        "required.",
+        "(required) The query.",
+        "Required query",
+        "Required. The text to look for.",
+        "Required: the form of the answer.",
+    ] {
+        assert_eq!(of_property(plain).unwrap().len(), 1, "{plain}");
+    }
+}
+
+/// An editor on Windows can put a byte order mark before the front matter.
+#[test]
+fn front_matter_after_a_byte_order_mark_is_no_prose() {
+    let text = "---\nname: a\nversion: 1.2.3\n---\nBe brief.\n";
+    assert_eq!(lint_text(Kind::Skill, "SKILL.md", text), []);
+    let marked = format!("\u{feff}{text}");
+    assert_eq!(lint_text(Kind::Skill, "SKILL.md", &marked), []);
+}

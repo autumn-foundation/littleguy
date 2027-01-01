@@ -102,7 +102,7 @@ impl MemoryFleet {
         config: &DurabilityConfig,
         root: &Path,
         owner: &OwnerName,
-        template: AletheiaDbConfig,
+        mut template: AletheiaDbConfig,
         destination: &Arc<dyn ReplicaDestination>,
         tenants: &DatabaseFleet,
     ) -> Result<Self> {
@@ -110,6 +110,8 @@ impl MemoryFleet {
         // Only littleguy fills this folder, so no other user reads it.
         crate::paths::private_folder(&root)?;
         crate::paths::close_folder(&root)?;
+        // MemoryEngine checks the restored index before filling it.
+        template.auto_vector_index = false;
         let engine =
             MemoryEngine::new(AletheiaDbEngine::new(template).ship_every(ship_every(config)));
         let fleet = DatabaseFleet::with_engine(&fleet_config(&root)?, engine).map_err(|error| {
@@ -147,6 +149,7 @@ impl MemoryFleet {
             .context("starting the replication of the memory")?;
         #[cfg(feature = "otel")]
         super::freshness::watch(super::MEMORY, &replication);
+        super::ship_hold::watch(&replication);
         Ok(Self {
             fleet,
             replication,

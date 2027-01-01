@@ -137,13 +137,14 @@ mod tests {
                 arguments: serde_json::json!({}),
             }],
         };
-        let denied = ChatMessage {
+        let result = |text: &str| ChatMessage {
             role: ChatRole::Tool,
             content: vec![ContentPart::ToolResult {
                 tool_call_id: String::from("same"),
-                content: READ_ONLY.to_owned(),
+                content: text.to_owned(),
             }],
         };
+        let denied = result(READ_ONLY);
         let mut request = ChatRequest {
             messages: vec![
                 tick.clone(),
@@ -161,9 +162,13 @@ mod tests {
             .messages
             .extend([tick, call("write_file"), call("send"), denied.clone()]);
         assert!(TickHints::shown(&writes, &request).is_none());
+        request
+            .messages
+            .extend([call("write_file"), result("saved")]);
+        assert!(TickHints::shown(&writes, &request).is_none());
         request.messages.extend([call("write_file"), denied]);
         let shown = TickHints::shown(&writes, &request).unwrap();
-        assert_eq!(shown.messages[..9], request.messages[..9]);
-        assert_ne!(shown.messages[9], request.messages[9]);
+        assert_eq!(shown.messages[..11], request.messages[..11]);
+        assert_ne!(shown.messages[11], request.messages[11]);
     }
 }

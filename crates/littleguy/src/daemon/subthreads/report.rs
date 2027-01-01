@@ -69,7 +69,6 @@ fn note(
     error: Option<&str>,
     changed: &[String],
     marked: bool,
-    workspace: bool,
 ) -> String {
     if marked && error.is_some() {
         return format!(
@@ -86,13 +85,12 @@ fn note(
     let files = if changed.is_empty() {
         String::new()
     } else {
-        let how = if workspace {
-            "You can use take_thread_files on this wake to bring them into your workspace."
-        } else {
-            "The files stay in the thread. For take_thread_files, wait until the owner writes \
-             again. To allow it on a wake, the owner adds \"workspace\" to [permissions] unattended."
-        };
-        format!(" It changed files: {}. {how}", listed(changed))
+        format!(
+            " It changed files: {}. The files stay in the thread. Use take_thread_files on \
+             this wake only if [permissions] unattended includes \"workspace\". Otherwise, wait \
+             until the owner writes again.",
+            listed(changed)
+        )
     };
     format!(
         "Your side thread {id} ({name}) ended its turn.{files} read_thread shows all of it. Go on \
@@ -139,7 +137,6 @@ impl Threads {
                 error,
                 &changed,
                 marked,
-                self.seed()?.view.config.permissions.workspace,
             );
             let key = format!("thread:{}:{}", thread.folder(), state.segments);
             daemon.tell_main(stores, &key, &text)?;
@@ -192,16 +189,11 @@ mod tests {
         let id = SubthreadId::new(3).unwrap();
         let paths: Vec<String> = (0..25).map(|n| format!("f{n:02}")).collect();
         let done = state(&"é".repeat(ANSWER_CHARS + 1), AgentStop::Completed);
-        let text = note(id, "Docs", &done, None, &paths, false, false);
+        let text = note(id, "Docs", &done, None, &paths, false);
         assert!(text.contains("side thread #3 (Docs)"), "{text}");
         assert!(text.contains("f19 and 5 more"), "{text}");
-        assert!(text.contains("wait until the owner writes"), "{text}");
-        assert!(text.contains("[permissions] unattended"), "{text}");
-        let granted = note(id, "Docs", &done, None, &paths, false, true);
-        assert!(
-            granted.contains("take_thread_files on this wake"),
-            "{granted}"
-        );
+        assert!(text.contains("only if [permissions] unattended"), "{text}");
+        assert!(text.contains("until the owner writes again"), "{text}");
         assert!(text.ends_with("é…"), "{text}");
         let plain = note(
             id,
@@ -210,11 +202,10 @@ mod tests {
             None,
             &[],
             false,
-            false,
         );
         assert!(plain.ends_with("Its answer: done"), "{plain}");
         assert!(!plain.contains("take_thread_files"), "{plain}");
-        let marked = note(id, "Docs", &done, None, &paths, true, false);
+        let marked = note(id, "Docs", &done, None, &paths, true);
         assert!(marked.contains("read_thread"), "{marked}");
         assert!(!marked.contains('é') && !marked.contains("f01"), "{marked}");
     }
@@ -239,7 +230,6 @@ mod tests {
             error,
             &[],
             true,
-            false,
         );
         assert!(
             marked.contains("failed") && !marked.contains("no model"),

@@ -35,7 +35,7 @@ struct TickHints {
 impl TickHints {
     /// Copy only on a match. A call id can recur, so each result takes
     /// the newest call of its id in this tick.
-    fn shown(&self, request: &ChatRequest) -> Option<ChatRequest> {
+    fn shown(writes: &BTreeSet<String>, request: &ChatRequest) -> Option<ChatRequest> {
         let messages = &request.messages;
         let start = messages.iter().rposition(crate::engine_note::opens_turn)?;
         if !matches!(messages[start].content.first(), Some(ContentPart::Text(text)) if crate::wake::is_tick(text))
@@ -50,7 +50,7 @@ impl TickHints {
                     ContentPart::ToolCall { id, name, .. }
                         if message.role == ChatRole::Assistant =>
                     {
-                        if self.writes.contains(name) {
+                        if writes.contains(name) {
                             pending.insert(id);
                         } else {
                             pending.remove(id);
@@ -91,7 +91,7 @@ impl AgentModel for TickHints {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            match self.shown(request) {
+            match Self::shown(&self.writes, request) {
                 Some(request) => self.inner.chat(&request).await,
                 None => self.inner.chat(request).await,
             }
@@ -112,10 +112,58 @@ impl AgentModel for TickHints {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            match self.shown(request) {
+            match Self::shown(&self.writes, request) {
                 Some(request) => self.inner.chat_stream(&request, on_delta).await,
                 None => self.inner.chat_stream(request, on_delta).await,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autumn_harvest_agent::ChatMessage;
+
+    #[test]
+    fn only_the_current_tick_and_latest_call_of_an_id_get_the_hint() {
+        let writes = BTreeSet::from([String::from("write_file")]);
+        let tick = ChatMessage::text(ChatRole::User, crate::wake::HEARTBEAT_MARK);
+        let call = |name: &str| ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: String::from("same"),
+                name: name.to_owned(),
+                arguments: serde_json::json!({}),
+            }],
+        };
+        let denied = ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: String::from("same"),
+                content: READ_ONLY.to_owned(),
+            }],
+        };
+        let mut request = ChatRequest {
+            messages: vec![
+                tick.clone(),
+                call("write_file"),
+                denied.clone(),
+                ChatMessage::text(ChatRole::User, "hello"),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        assert!(TickHints::shown(&writes, &request).is_none());
+        request
+            .messages
+            .extend([tick, call("write_file"), call("send"), denied.clone()]);
+        assert!(TickHints::shown(&writes, &request).is_none());
+        request.messages.extend([call("write_file"), denied]);
+        let shown = TickHints::shown(&writes, &request).unwrap();
+        assert_eq!(shown.messages[..9], request.messages[..9]);
+        assert_ne!(shown.messages[9], request.messages[9]);
     }
 }

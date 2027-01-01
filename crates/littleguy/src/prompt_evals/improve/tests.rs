@@ -496,3 +496,37 @@ fn the_kind_routing_comes_from_the_trials_and_not_from_the_model() {
     assert_eq!(kind(Kind::Routing, &["t2"]), Kind::Rule);
     assert_eq!(kind(Kind::Format, &[]), Kind::Format, "two of four");
 }
+
+#[tokio::test]
+async fn a_refused_skill_diagnosis_releases_the_waiting_prompt_run() {
+    use super::super::tests::optimize;
+    use autumn_harvest_agent::{AgentError, ErrorKind};
+
+    let home = Home::new(3);
+    let first = home.queue().unwrap();
+    let next = optimize(&home.stores);
+    let (mind, script) = crate::refine::tests::refine(&[]);
+    *script.failure.lock().unwrap() = Some(AgentError::new(
+        ErrorKind::Provider,
+        "HTTP 400: bad request private-detail",
+    ));
+    let result = pass(
+        &home.stores,
+        &home.settings(),
+        &|| home.settings(),
+        Some(&mind),
+        &Fake::default(),
+        || 1_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, Pass::Ended);
+    let run = home.stores.prompt_run(first).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
+    let note = run.note.unwrap();
+    assert!(note.contains("diagnosis"));
+    assert!(note.contains("Provider"));
+    assert!(!note.contains("window_full"));
+    assert!(!note.contains("private-detail"));
+    assert_eq!(home.stores.next_prompt_run().unwrap().unwrap().id, next);
+}

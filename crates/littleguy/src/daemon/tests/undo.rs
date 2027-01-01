@@ -999,7 +999,7 @@ async fn reconcile_probe(restart: bool) {
         .await;
     assert!(
         reply_text(&next) == "Done.",
-        "expected completion after approval, got {next:?}"
+        "expected completion after approval"
     );
     assert!(model.answered("reached"));
 }

@@ -742,3 +742,34 @@ async fn a_measure_with_too_few_held_out_cases_is_unmeasured() {
     assert_eq!(run.state, "unmeasured");
     assert!(run.note.unwrap().contains("3 held-out cases"));
 }
+
+#[tokio::test]
+async fn a_diagnosis_retries_an_outage_but_ends_on_a_window_refusal() {
+    use autumn_harvest_agent::ErrorKind;
+
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 3, 3);
+    let (mind, script) = crate::refine::tests::refine(&[]);
+    let trials = Fake::new("good");
+    let id = optimize(&stores);
+    *script.failure.lock().unwrap() = Some(autumn_harvest_agent::AgentError::new(
+        ErrorKind::Unavailable,
+        "outage",
+    ));
+    assert!(
+        pass(&stores, &settings(), &settings, Some(&mind), &trials, now)
+            .await
+            .is_err()
+    );
+    assert_eq!(stores.next_prompt_run().unwrap().unwrap().id, id);
+    *script.failure.lock().unwrap() = Some(littleguy_models::windows::refusal(
+        400,
+        "context_length_exceeded",
+        ErrorKind::Provider,
+    ));
+    let run = drive(&stores, &settings(), Some(&mind), &trials).await;
+    assert_eq!(run.state, "unmeasured");
+    assert!(run.note.unwrap().contains("window_full"));
+    assert_eq!(script.requests().len(), 2);
+    assert!(stores.next_prompt_run().unwrap().is_none());
+}

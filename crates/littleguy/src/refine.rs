@@ -815,6 +815,7 @@ pub mod tests {
     #[derive(Debug, Default)]
     pub struct Script {
         replies: Mutex<Vec<String>>,
+        pub failure: Mutex<Option<AgentError>>,
         seen: Mutex<Vec<ChatRequest>>,
     }
 
@@ -823,6 +824,7 @@ pub mod tests {
             Arc::new(Self {
                 replies: Mutex::new(replies.iter().rev().map(|&r| r.to_owned()).collect()),
                 seen: Mutex::new(Vec::new()),
+                failure: Mutex::default(),
             })
         }
 
@@ -838,6 +840,9 @@ pub mod tests {
         ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
             Box::pin(async move {
                 self.seen.lock().unwrap().push(request.clone());
+                if let Some(error) = self.failure.lock().unwrap().take() {
+                    return Err(error);
+                }
                 let text = self.replies.lock().unwrap().pop().unwrap_or_default();
                 Ok(ChatResponse {
                     content: vec![ContentPart::Text(text)],

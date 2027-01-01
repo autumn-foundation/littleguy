@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use autumn_harvest_agent::{BoxFuture, ProfileOverlay};
+use autumn_harvest_agent::{AgentError, BoxFuture, ProfileOverlay};
 use littleguy_core::MessageId;
 use littleguy_core::config::{OptimizeConfig, SkillEvalsConfig, SkillImproveConfig};
 use littleguy_core::prompt_gate::{self, CaseScores, Judgement, Side, Verdict};
@@ -1100,10 +1100,27 @@ impl Step<'_> {
             "best_trials": best,
             "earlier_runs": earlier,
         });
-        let answer = self
-            .subject
-            .diagnose(&serde_json::to_string_pretty(&brief)?)
-            .await?;
+        let brief = serde_json::to_string_pretty(&brief)?;
+        let answer = match self.subject.diagnose(&brief).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                let Some(model) = error
+                    .downcast_ref::<AgentError>()
+                    .filter(|e| !e.kind().is_retryable())
+                else {
+                    return Err(error);
+                };
+                // The next pass would send the same brief and block every later run.
+                // Keep the provider's response body out of the stored note.
+                let code = littleguy_models::windows::WINDOW_FULL;
+                let note = if model.message().starts_with(code) {
+                    format!("{code}: the diagnosis request was too long for the model")
+                } else {
+                    format!("the model refused the diagnosis ({:?})", model.kind())
+                };
+                return Ok(Some(Flow::end(Verdict::Unmeasured.label(), note)));
+            }
+        };
         self.report.hypotheses = routed(hypotheses(&answer), &self.worst());
         self.report.diagnosed = true;
         self.save()?;

@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use tokio::sync::OwnedMutexGuard;
 
+use super::code::Place;
 use super::git::{Git, TempIndex};
 use super::zerg::{Put, RunCall, Zerg, ZergError};
 use super::{Projects, files, refuse, text};
@@ -70,7 +71,7 @@ const MAX_COMMENT: usize = 200;
 const MAX_EDIT_FILE: u64 = 8 * 1024 * 1024;
 
 /// The runtimes of a run on a project Sprite.
-pub const RUNTIMES: [&str; 4] = ["bash", "sh", "python3", "node"];
+pub use super::code::RUNTIMES;
 
 /// The default wall clock of a run on a project Sprite, in seconds.
 const DEFAULT_TIMEOUT_SECS: u64 = if cfg!(feature = "jobs") { 240 } else { 600 };
@@ -801,32 +802,9 @@ fn timeout_of(input: &Value) -> Result<u64, AgentError> {
     }
 }
 
-/// Refuses `input` when it has a field of the sandbox that a project Sprite
-/// does not take.
+/// Refuses `input` when it has a field that a project Sprite does not take.
 pub(super) fn refuse_fields(projects: &Projects, input: &Value) -> Result<(), AgentError> {
-    for field in ["args", "stdin", "files", "env", "outputs", "workspace"] {
-        let given = match &input[field] {
-            Value::Null => false,
-            Value::Array(items) => !items.is_empty(),
-            Value::Object(items) => !items.is_empty(),
-            Value::String(text) => !text.is_empty(),
-            _ => true,
-        };
-        if given {
-            // The shell mode has no project_edit, so the hint names it only
-            // where it is.
-            let write = if projects.config.tools == littleguy_core::ProjectTools::Typed {
-                "write files with project_edit or with the code"
-            } else {
-                "write files with the code"
-            };
-            return Err(refuse(format!(
-                "`{field}` does not go to a project Sprite. With `project`, send `runtime`, \
-                 `code` and `timeout_secs`, and {write}"
-            )));
-        }
-    }
-    Ok(())
+    super::code::refuse_fields(projects, input, "a project Sprite")
 }
 
 /// Checks that `runtime` is one of a project Sprite.
@@ -900,41 +878,41 @@ async fn run(
     Ok(answer)
 }
 
-/// The `run_code` tool when a project has a project Sprite.
-///
-/// It keeps the name `run_code`, so each gate holds it as it holds the
-/// engine tool. A call with `project` runs on the project Sprite of that
-/// project. A call without `project` goes to `inner`, the tool of
-/// `[sandbox]`, exactly as before. With no `[sandbox]`, such a call is
-/// refused.
+/// The place of each project with a project Sprite.
 pub struct SpriteCode {
-    inner: Option<Arc<dyn Tool>>,
     projects: Arc<Projects>,
     /// Where a long run goes.
     #[cfg(feature = "jobs")]
     background: Option<super::sprite_jobs::Background>,
-    description: String,
-}
-
-impl std::fmt::Debug for SpriteCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpriteCode")
-            .field("local", &self.inner.is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 impl SpriteCode {
-    /// The tool, with `inner` for a call without `project`.
+    /// The project Sprites of `projects`.
     #[must_use]
-    pub fn new(inner: Option<Arc<dyn Tool>>, projects: Arc<Projects>) -> Self {
-        let names: Vec<&str> = projects
-            .config
-            .projects
-            .iter()
-            .filter(|project| project.sprite)
-            .map(|project| project.name.as_str())
-            .collect();
+    pub const fn new(projects: Arc<Projects>) -> Self {
+        Self {
+            projects,
+            #[cfg(feature = "jobs")]
+            background: None,
+        }
+    }
+
+    /// The place that runs `cargo` and each long run as a job of
+    /// `background`.
+    #[cfg(feature = "jobs")]
+    #[must_use]
+    pub fn with_jobs(mut self, background: Option<super::sprite_jobs::Background>) -> Self {
+        self.background = background;
+        self
+    }
+}
+
+impl Place for SpriteCode {
+    fn takes(&self, project: &Project) -> bool {
+        project.sprite
+    }
+
+    fn told(&self, names: &[&str]) -> String {
         let own = format!(
             "With `project`, the code runs in the work tree of that project on its project \
              Sprite ({}), as the user `sprite`, with `runtime` ({}), `code` and \
@@ -944,119 +922,36 @@ impl SpriteCode {
             names.join(", "),
             RUNTIMES.join(", "),
         );
-        let description = inner.as_ref().map_or_else(
-            || format!("Run code on the project Sprite of a project. {own}"),
-            |inner| {
-                format!(
-                    "{} Without `project`, the call runs as described here. {own}",
-                    inner.description()
-                )
-            },
-        );
-        let description = projects.told_rules(description);
-        Self {
-            inner,
-            projects,
-            #[cfg(feature = "jobs")]
-            background: None,
-            description,
-        }
-    }
-
-    /// The tool that runs `cargo` and each long run as a job of
-    /// `background`.
-    #[cfg(feature = "jobs")]
-    #[must_use]
-    pub fn with_jobs(mut self, background: Option<super::sprite_jobs::Background>) -> Self {
-        if background.is_some() {
-            let _ = std::fmt::Write::write_fmt(
-                &mut self.description,
-                format_args!(
-                    " With `project`, a cargo build, test or lint, and a run with a \
-                     `timeout_secs` of more than {MAX_TIMEOUT_SECS}, becomes a background job: {} \
-                     seconds at most, an hour by default. When it does not end within seconds, \
-                     the answer is its job id, and job_status shows its output. Cargo inside \
-                     a script or `bash -c` may go undetected. Editor Stop ends the turn, not the \
-                     job. Use job_status to list jobs and job_cancel to stop one.",
-                    super::sprite_jobs::MAX_SECS
-                ),
+        #[cfg(feature = "jobs")]
+        if self.background.is_some() {
+            return format!(
+                "{own} With `project`, a cargo build, test or lint, and a run with a \
+                 `timeout_secs` of more than {MAX_TIMEOUT_SECS}, becomes a background job: {} \
+                 seconds at most, an hour by default. When it does not end within seconds, \
+                 the answer is its job id, and job_status shows its output. Cargo inside \
+                 a script or `bash -c` may go undetected. Editor Stop ends the turn, not the \
+                 job. Use job_status to list jobs and job_cancel to stop one.",
+                super::sprite_jobs::MAX_SECS
             );
         }
-        self.background = background;
-        self
+        own
     }
 
-    /// The longest `timeout_secs` of a run on a project Sprite.
-    const fn most_secs(&self) -> u64 {
+    fn longest_secs(&self) -> u64 {
         #[cfg(feature = "jobs")]
         if self.background.is_some() {
             return super::sprite_jobs::MAX_SECS;
         }
-        #[cfg(not(feature = "jobs"))]
-        let _ = self;
         MAX_TIMEOUT_SECS
     }
 
-    /// Wraps the tool in an `Arc` for a harness.
-    #[must_use]
-    pub fn shared(self) -> Arc<dyn Tool> {
-        Arc::new(self)
-    }
-}
-
-impl Tool for SpriteCode {
-    fn name(&self) -> &str {
-        crate::sandbox::TOOL
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn input_schema(&self) -> Value {
-        let mut schema = self.inner.as_ref().map_or_else(
-            || {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "runtime": {"type": "string", "enum": RUNTIMES},
-                        "code": {"type": "string"},
-                    },
-                    "required": ["project", "runtime", "code"],
-                })
-            },
-            |inner| inner.input_schema(),
-        );
-        if let Some(properties) = schema["properties"].as_object_mut() {
-            properties.insert(
-                String::from("project"),
-                json!({"type": "string", "description": "A project with a project Sprite: the code runs there."}),
-            );
-            properties.insert(
-                String::from("timeout_secs"),
-                json!({"type": "integer", "minimum": 1, "maximum": self.most_secs(),
-                       "description": "The wall clock of a run on a project Sprite."}),
-            );
-        }
-        schema
-    }
-
-    fn execute<'a>(
+    fn run<'a>(
         &'a self,
+        project: &'a Project,
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
-            let Some(name) = input.get("project").and_then(Value::as_str) else {
-                let Some(inner) = &self.inner else {
-                    return Err(refuse(
-                        "name `project`: without [sandbox], run_code runs only on a project \
-                         Sprite",
-                    ));
-                };
-                return inner.execute(input, ctx).await;
-            };
-            let project = self.projects.project(name)?;
             #[cfg(feature = "jobs")]
             if let Some(background) = &self.background
                 && super::sprite_jobs::takes(&input, MAX_TIMEOUT_SECS)
@@ -1068,23 +963,6 @@ impl Tool for SpriteCode {
             let _work_tree = self.projects.pin(project).await;
             run(&self.projects, project, &input, ctx).await
         })
-    }
-
-    fn uses_workspace(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|inner| inner.uses_workspace())
-    }
-
-    /// A run on a project Sprite reaches the package registries.
-    fn effect(&self) -> ToolEffect {
-        ToolEffect::External
-    }
-
-    /// The output of a run comes from code of the repository.
-    fn labels(&self) -> &[String] {
-        static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        LABELS.get_or_init(|| vec![String::from(labels::UNTRUSTED_INPUT)])
     }
 }
 

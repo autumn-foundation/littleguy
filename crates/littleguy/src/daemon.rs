@@ -2045,6 +2045,8 @@ impl Daemon {
             projects: None,
             #[cfg(feature = "project-sprite")]
             sprite_projects: None,
+            #[cfg(all(feature = "projects", feature = "sandbox"))]
+            local_projects: None,
             #[cfg(all(feature = "mutants", feature = "subthreads"))]
             mutants: seat
                 .as_ref()

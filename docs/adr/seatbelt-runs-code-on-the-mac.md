@@ -7,7 +7,9 @@ launches each code call under Seatbelt with a deny-by-default profile.
 The owner names an absolute `work_dir` and may name read-only directories.
 The child can read those directories and the system runtime. It can write
 regular files only in the work folder and its per-call scratch folder. The
-profile permits stat calls for path resolution. With `network = true`, it
+profile permits stat calls for path resolution. The child can also read the
+name, the kernel version and the processor type of the Mac, because Node does
+not start without them. With `network = true`, it
 allows IP connections and access to the system DNS resolver. The owner
 socket and other Unix sockets stay outside the profile. Secrets must live
 outside the work folder and the read-only directories. Code with network

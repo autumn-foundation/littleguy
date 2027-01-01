@@ -78,7 +78,8 @@ enum Command {
     /// Sprite. Every part of littleguy runs with no control plane.
     Boundary(boundary::BoundaryArgs),
     /// Build `lg` with all features, and start it on
-    /// `docs/config/laptop.toml` with no control plane. CI runs it on macOS.
+    /// `docs/config/laptop.toml` with no control plane. Then it runs code in a
+    /// checkout on the sandbox of this system. CI runs it on macOS.
     Laptop,
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.

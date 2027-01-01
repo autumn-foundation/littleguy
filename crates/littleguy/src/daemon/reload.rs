@@ -127,6 +127,10 @@ pub(super) struct Kit {
     /// project Sprite. The guard gives them `run_code` with `project`.
     #[cfg(feature = "project-sprite")]
     pub(super) sprite_projects: Option<Arc<crate::projects::Projects>>,
+    /// The project tools of the last assembly, for the code that runs in a
+    /// checkout on this machine.
+    #[cfg(all(feature = "projects", feature = "sandbox"))]
+    pub(super) local_projects: Option<Arc<crate::projects::Projects>>,
     /// The link to the mutant runner (ADR `a-test-proves-its-kills`).
     #[cfg(feature = "mutants")]
     pub(super) mutants: crate::mutants::Link,
@@ -947,6 +951,12 @@ impl Kit {
                 .clone()
                 .filter(|projects| projects.config.any_sprite());
         }
+        #[cfg(feature = "sandbox")]
+        {
+            self.local_projects = projects
+                .clone()
+                .filter(|projects| projects.config.projects.iter().any(|p| !p.sprite));
+        }
         projects
     }
 
@@ -1429,6 +1439,22 @@ impl Kit {
         }
     }
 
+    /// The sandbox of the checkouts on this machine, when `[sandbox]` started
+    /// and its backend shares a folder with the code.
+    #[cfg(all(feature = "projects", feature = "sandbox"))]
+    fn checkouts(
+        &self,
+        config: &Config,
+        started: bool,
+    ) -> Option<crate::sandbox::checkout::Checkouts> {
+        self.local_projects.as_ref()?;
+        let section = config.sandbox.as_ref().filter(|_| started)?;
+        let secrets = config.secret_vars();
+        crate::sandbox::checkout::Checkouts::new(section, secrets, &self.toolchains)
+            .inspect_err(|why| tracing::warn!(%why, "no code runs in the checkout of a project"))
+            .ok()
+    }
+
     /// The guard of `config`: the tools and rules that make a call wait.
     /// `tools` are the tools of the assistant, before the catalog hides
     /// any: one of them can reach the index of the owner.
@@ -1442,6 +1468,14 @@ impl Kit {
     ) -> crate::guard::Guard {
         #[cfg(not(feature = "index-reflex"))]
         let _ = tools;
+        #[cfg(all(feature = "projects", feature = "sandbox"))]
+        let checkouts = self.checkouts(config, sandbox.is_some());
+        #[cfg(all(feature = "projects", feature = "sandbox"))]
+        let projects = checkouts.as_ref().and_then(|_| self.local_projects.clone());
+        #[cfg(all(feature = "project-sprite", not(feature = "sandbox")))]
+        let projects = None;
+        #[cfg(feature = "project-sprite")]
+        let projects = projects.or_else(|| self.sprite_projects.clone());
         crate::guard::Guard {
             timeout: Duration::from_secs(config.approvals.timeout_secs),
             flow,
@@ -1459,8 +1493,13 @@ impl Kit {
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
             preapproved: Arc::clone(self.untrusted.preapproved()),
-            #[cfg(feature = "project-sprite")]
-            projects: self.sprite_projects.clone(),
+            #[cfg(any(
+                feature = "project-sprite",
+                all(feature = "projects", feature = "sandbox")
+            ))]
+            projects,
+            #[cfg(all(feature = "projects", feature = "sandbox"))]
+            checkouts,
             #[cfg(all(feature = "project-sprite", feature = "jobs"))]
             background: self
                 .jobs

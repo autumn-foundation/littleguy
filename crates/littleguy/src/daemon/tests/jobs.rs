@@ -287,3 +287,54 @@ async fn a_code_search_on_a_project_sprite_gets_the_answer_of_the_index() {
     assert!(text.contains("`a` is at src/lib.rs:1."), "{text}");
     assert!(daemon.kit.untrusted.seen());
 }
+
+/// With `[projects]` and `[sandbox]`, and nothing else, `run_code` runs in the
+/// checkout on this machine.
+#[cfg(all(
+    feature = "host-code",
+    feature = "projects",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_laptop_runs_code_in_its_own_checkout() {
+    use autumn_harvest_agent::{RunId, ToolContext};
+
+    let dir = tempfile::tempdir().unwrap();
+    let text = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n";
+    let config = Config::parse(text).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+    )
+    .unwrap();
+    let rig = crate::projects::tests::rig(false);
+    rig.ok("project_sync", serde_json::json!({"project": "app"}))
+        .await;
+    daemon.kit.local_projects = Some(Arc::clone(&rig.projects));
+    let run_code = |sandbox: Option<crate::sandbox::Runtime>| {
+        let always = crate::guard::Always::default();
+        let guard = daemon
+            .kit
+            .guard(&config, config.flow.rules(), sandbox, always, &[]);
+        guard.run_code()
+    };
+    let code = run_code(daemon.kit.sandbox.clone()).unwrap();
+    let call = |input: serde_json::Value| {
+        let code = Arc::clone(&code);
+        async move {
+            let ctx = ToolContext::new(RunId::new("r"), "c");
+            code.execute(input, &ctx).await.unwrap()
+        }
+    };
+    let input = serde_json::json!({"project": "app", "runtime": "sh", "code": "cat src/lib.rs"});
+    assert_eq!(call(input).await["stdout"], "fn a() {}\nfn b() {}\n");
+    // A call with no project still runs in the work folder.
+    let input = serde_json::json!({"runtime": "sh", "code": "pwd"});
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(call(input).await["stdout"], format!("{}\n", here.display()));
+    // A sandbox that did not start runs nothing.
+    assert!(run_code(None).is_none());
+}

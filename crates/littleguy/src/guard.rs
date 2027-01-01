@@ -199,12 +199,12 @@ impl Untrusted {
             .extend(clean.iter().map(|tool| tool.name().to_owned()));
     }
 
-    /// Marks the conversation before a call of `name` runs, when the call
+    /// Marks the conversation before `call` runs, when the call
     /// brings outside text. A tool that the daemon does not know counts, as
     /// in [`Self::reset`].
-    pub fn see_call(&self, name: &str, tool: Option<&dyn Tool>) {
-        let outside = tool.map_or_else(|| self.marks_name(name), brings_outside_text);
-        if outside {
+    pub fn see_call(&self, call: &ToolCall, tool: Option<&dyn Tool>) {
+        let outside = tool.map_or_else(|| self.marks_name(&call.name), brings_outside_text);
+        if outside && !is_own_code(&call.name, &call.arguments) {
             self.see();
         }
     }
@@ -227,7 +227,9 @@ impl Untrusted {
             .iter()
             .flat_map(|message| &message.content)
             .any(|part| match part {
-                ContentPart::ToolCall { name, .. } => marks(name),
+                ContentPart::ToolCall {
+                    name, arguments, ..
+                } => marks(name) && !is_own_code(name, arguments),
                 ContentPart::ToolResult { content, .. } => holds_added(content),
                 ContentPart::Text(_) => false,
             });
@@ -313,6 +315,13 @@ pub const COLLEAGUE_REASON: &str = "a colleague, not the owner, wrote in this co
 pub const COLLEAGUE_REFUSED: &str = "a colleague, not the owner, wrote in this conversation, \
      and this assistant has no approval gate, so it may only read";
 
+/// Whether the call runs code of the model itself: `run_code` with no
+/// `project`. The tool carries the label of outside text for the code of a
+/// repository, and only a call with `project` runs that.
+fn is_own_code(name: &str, arguments: &serde_json::Value) -> bool {
+    name == crate::sandbox::TOOL && arguments.get("project").is_none_or(|p| !p.is_string())
+}
+
 /// Whether `tool` brings outside text.
 fn brings_outside_text(tool: &dyn Tool) -> bool {
     tool.labels()
@@ -366,11 +375,18 @@ pub struct Guard {
     pub colleague: Arc<Colleague>,
     /// The code calls that an unattended grant approved ahead of time.
     pub preapproved: Arc<Preapproved>,
-    /// The project tools, when a project has a project Sprite. `run_code`
-    /// with such a `project` then runs there, unasked (ADR
-    /// `a-project-runs-on-its-own-sprite`).
-    #[cfg(feature = "project-sprite")]
+    /// The project tools, when `run_code` reaches a project: on its project
+    /// Sprite, unasked (ADR `a-project-runs-on-its-own-sprite`), or with
+    /// `checkouts`.
+    #[cfg(any(
+        feature = "project-sprite",
+        all(feature = "projects", feature = "sandbox")
+    ))]
     pub projects: Option<Arc<crate::projects::Projects>>,
+    /// The sandbox of the checkouts on this machine. Such a run waits as each
+    /// other `run_code` call does (ADR `code-runs-in-the-local-checkout`).
+    #[cfg(all(feature = "projects", feature = "sandbox"))]
+    pub checkouts: Option<crate::sandbox::checkout::Checkouts>,
     /// The jobs that a long run on a project Sprite goes to.
     #[cfg(all(feature = "project-sprite", feature = "jobs"))]
     pub background: Option<crate::projects::sprite_jobs::Background>,
@@ -435,19 +451,21 @@ impl Guard {
             })
     }
 
-    /// The `run_code` tool: the tool of `[sandbox]`, which a project
-    /// Sprite wraps when a project has one.
+    /// The `run_code` tool: the tool of `[sandbox]`, wrapped when code can
+    /// run in a project.
     fn code_tool(&self) -> Option<Arc<dyn Tool>> {
         let local = crate::sandbox::tool(
             crate::sandbox::share(self.sandbox.as_ref()),
             self.host.as_deref(),
             self.seatbelt,
         );
-        #[cfg(feature = "project-sprite")]
+        #[cfg(any(
+            feature = "project-sprite",
+            all(feature = "projects", feature = "sandbox")
+        ))]
         if let Some(projects) = &self.projects {
-            let code = crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects));
-            #[cfg(feature = "jobs")]
-            let code = code.with_jobs(self.background.clone());
+            let code =
+                crate::projects::code::ProjectCode::new(local, Arc::clone(projects), self.places());
             let code = code.shared();
             #[cfg(feature = "house-rules")]
             let code = crate::projects::house_rules::ruled(code, projects);
@@ -465,6 +483,33 @@ impl Guard {
             return Some(code);
         }
         local
+    }
+
+    /// Each place that runs the code of a project.
+    #[cfg(any(
+        feature = "project-sprite",
+        all(feature = "projects", feature = "sandbox")
+    ))]
+    fn places(&self) -> Vec<Box<dyn crate::projects::code::Place>> {
+        let mut places: Vec<Box<dyn crate::projects::code::Place>> = Vec::new();
+        let Some(projects) = &self.projects else {
+            return places;
+        };
+        #[cfg(all(feature = "projects", feature = "sandbox"))]
+        if let Some(checkouts) = &self.checkouts {
+            places.push(Box::new(crate::projects::local::LocalCode::new(
+                Arc::clone(projects),
+                checkouts.clone(),
+            )));
+        }
+        #[cfg(feature = "project-sprite")]
+        if projects.config.any_sprite() {
+            let place = crate::projects::sprite::SpriteCode::new(Arc::clone(projects));
+            #[cfg(feature = "jobs")]
+            let place = place.with_jobs(self.background.clone());
+            places.push(Box::new(place));
+        }
+        places
     }
 
     /// `tool` with each call in the traces and in the live taps. The guard
@@ -794,7 +839,7 @@ impl ToolPolicy for ReadOnlyRuns {
     ) -> BoxFuture<'a, ToolDecision> {
         Box::pin(async move {
             if let Some(mark) = &self.marking {
-                mark.see_call(call.name.as_str(), tool);
+                mark.see_call(call, tool);
             }
             if self.turn.stopped.load(Ordering::SeqCst) {
                 return ToolDecision::Deny {
@@ -968,6 +1013,7 @@ impl ApprovalGate {
         // runs, so a later run_code call in the same op waits.
         if let Code::Untrusted(seen) = &self.code
             && tool.is_some_and(brings_outside_text)
+            && !is_own_code(&call.name, &call.arguments)
         {
             seen.see();
         }
@@ -1442,6 +1488,42 @@ mod tests {
                 reason: String::from(COLLEAGUE_REASON)
             }
         );
+    }
+
+    // The tool has one fixed label, for the code of a repository. Code of the
+    // model itself must not make each later call wait.
+    #[test]
+    fn only_code_in_a_project_marks_the_conversation() {
+        let code = tool(TOOL, ToolEffect::External, &[UNTRUSTED_INPUT]);
+        for (arguments, marks) in [
+            (json!({"runtime": "sh", "code": "ls"}), false),
+            (json!({"project": null, "code": "ls"}), false),
+            (json!({"project": "app", "code": "ls"}), true),
+        ] {
+            let call = ToolCall {
+                id: String::from("c-1"),
+                name: String::from(TOOL),
+                arguments: arguments.clone(),
+            };
+            let mark = Arc::new(Untrusted::default());
+            let gate = ApprovalGate::new(Code::Untrusted(Arc::clone(&mark)), Always::default());
+            let decision = gate.decide_call(&call, Some(code.as_ref()));
+            assert_eq!(decision == ToolDecision::Allow, !marks, "{arguments}");
+            assert_eq!(mark.seen(), marks, "{arguments}");
+            let mark = Untrusted::default();
+            mark.learn(&[Arc::clone(&code)]);
+            mark.see_call(&call, Some(code.as_ref()));
+            assert_eq!(mark.seen(), marks, "{arguments}");
+            mark.reset(&[ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![ContentPart::ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                }],
+            }]);
+            assert_eq!(mark.seen(), marks, "{arguments}");
+        }
     }
 
     #[test]

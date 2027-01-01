@@ -136,3 +136,88 @@ async fn a_connected_account_signs_in_to_the_git_host() {
     let sent = "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hvX3NlY3JldA==\r\n";
     assert!(head.contains(sent), "{head}");
 }
+
+/// A checkout at `dir/tree` whose commit has the submodule `sub`, with the
+/// git folder outside it.
+#[cfg(unix)]
+fn with_submodule(dir: &Path) -> Git {
+    let (tree, seed) = (dir.join("tree"), dir.join("seed"));
+    for (path, file) in [(&seed, "f"), (&tree, "a")] {
+        std::fs::create_dir_all(path).unwrap();
+        sh_git(path, &["init", "-q"]);
+        std::fs::write(path.join(file), "hi\n").unwrap();
+        sh_git(path, &["add", "-A"]);
+        sh_git(path, &["commit", "-q", "-m", "one"]);
+    }
+    let head = sh_git(&seed, &["rev-parse", "HEAD"]);
+    let link = format!("160000,{},sub", head.trim());
+    sh_git(&tree, &["update-index", "--add", "--cacheinfo", &link]);
+    sh_git(&tree, &["commit", "-q", "-m", "two"]);
+    std::fs::rename(tree.join(".git"), dir.join("meta")).unwrap();
+    // What code in the checkout can do: make the submodule a repository.
+    std::fs::rename(&seed, tree.join("sub")).unwrap();
+    Git::new(
+        tree,
+        dir.join("meta"),
+        String::from("file:///none"),
+        String::from("token"),
+        "mark",
+    )
+}
+
+// Regression: git runs `git status` inside a submodule, with the config of
+// that submodule. Code in the checkout writes that config, so a filter there
+// ran as the daemon, outside the sandbox.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_git_call_runs_a_program_that_a_submodule_names() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    for call in [
+        &["add", "-A"][..],
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["diff", "HEAD"],
+        &["checkout", "-q", "--force", "--detach", "HEAD"],
+        &["reset", "-q", "--hard", "HEAD"],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let git = with_submodule(temp.path());
+        let (ran, evil) = (temp.path().join("ran"), temp.path().join("evil"));
+        std::fs::write(&evil, format!("#!/bin/sh\ntouch {}\ncat\n", ran.display())).unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sub = git.work_tree.join("sub");
+        std::fs::write(sub.join(".gitattributes"), "* filter=x\n").unwrap();
+        write!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(sub.join(".git/config"))
+                .unwrap(),
+            "[filter \"x\"]\n\tclean = {}\n",
+            evil.display()
+        )
+        .unwrap();
+        // The size stays, so git must read the file to compare it.
+        std::fs::write(sub.join("f"), "ho\n").unwrap();
+        let output = git.run(call, false).await.unwrap();
+        assert!(output.ok, "{call:?}: {}", output.stderr);
+        assert!(!ran.exists(), "{call:?} ran the filter");
+        // The submodule counts as it is in the commit.
+        let status = git.ok(&["status", "--porcelain=v1"], false).await.unwrap();
+        assert_eq!(status, "", "{call:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkout_still_moves_between_commits_of_a_submodule() {
+    let temp = tempfile::tempdir().unwrap();
+    let git = with_submodule(temp.path());
+    for target in ["HEAD~1", "HEAD@{1}"] {
+        git.ok(&["status", "--porcelain=v1"], false).await.unwrap();
+        git.ok(&["checkout", "-q", "--force", "--detach", target], false)
+            .await
+            .unwrap();
+    }
+    let listed = git.ok(&["ls-files"], false).await.unwrap();
+    assert_eq!(listed, "a\nsub\n");
+}

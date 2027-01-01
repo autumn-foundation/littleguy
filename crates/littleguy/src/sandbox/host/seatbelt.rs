@@ -16,6 +16,9 @@ const BASE: &str = r#"
 (allow sysctl-read
     (sysctl-name "hw.pagesize" "hw.pagesize_compat" "hw.logicalcpu" "hw.activecpu"
                  "hw.ncpu" "kern.osrelease" "kern.osversion" "kern.osvariant_status"))
+; uname(3) reads these and kern.osrelease. Node aborts at its start without them.
+(allow sysctl-read
+    (sysctl-name "hw.machine" "kern.hostname" "kern.ostype" "kern.version"))
 (allow file-read*
     (subpath "/System/Library") (subpath "/bin") (subpath "/sbin")
     (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec")

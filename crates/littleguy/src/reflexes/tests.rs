@@ -1,523 +1,408 @@
-use std::sync::Mutex;
-
 use autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;
-use autumn_harvest_agent::{ErrorKind, FnTool, RunId, ToolEffect};
-
+use autumn_harvest_agent::{AllowAll, ErrorKind, FnTool, ToolRules};
+use littleguy_core::Config;
 use littleguy_core::reflex_verdict::Switch;
 use littleguy_stores::SqliteStores;
-use littleguy_stores::reflex_log::SETTLE_MS;
 
-use super::index::{MOST_BYTES, TOOL};
 use super::*;
-use crate::guard::Untrusted;
 
-/// A fake index: it answers each handle with a value, and keeps the calls.
-#[derive(Clone, Default)]
-struct Fake {
-    answers: Vec<(&'static str, Value)>,
-    calls: Arc<Mutex<Vec<Value>>>,
+const LOOK: &str = "x__look";
+
+/// A search for a name asks a tool.
+const SEARCH: &str = "[[reflex]]\nname = 'index'\n\
+    when = { move = 'searches', symbol = true }\n\
+    then = { ask = { tool = 'x__look', with = { names = '{symbols}', repo = '{repo}' } } }\n\
+    expect_none = { move = 'searches', symbol = true }\n";
+
+/// A tool that answers with `answer` after `delay`, and keeps its calls.
+#[derive(Clone)]
+struct Look {
+    answer: Result<Value, ()>,
     delay: Duration,
-    /// How many of the first calls get the delay.
-    slow: usize,
+    calls: Arc<Mutex<Vec<Value>>>,
 }
 
-impl Fake {
-    fn tool(&self, effect: ToolEffect) -> Arc<dyn Tool> {
-        let fake = self.clone();
-        FnTool::new(TOOL, "The index.", json!({}), move |input: Value| {
-            let fake = fake.clone();
+impl Look {
+    fn says(answer: Value) -> Self {
+        Self {
+            answer: Ok(answer),
+            delay: Duration::ZERO,
+            calls: Arc::default(),
+        }
+    }
+
+    fn tool(&self, name: &str, effect: ToolEffect) -> Arc<dyn Tool> {
+        let look = self.clone();
+        FnTool::new(name, "Looks.", json!({}), move |input| {
+            let look = look.clone();
             async move {
-                let seen = {
-                    let mut calls = fake.calls.lock().unwrap();
-                    calls.push(input.clone());
-                    calls.len()
-                };
-                if seen <= fake.slow {
-                    tokio::time::sleep(fake.delay).await;
-                }
-                let answer = fake
-                    .answers
-                    .iter()
-                    .find(|(handle, _)| input["handle"] == *handle)
-                    .map_or_else(no_match, |(_, answer)| answer.clone());
-                // The MCP client gives the answer as a text.
-                Ok(Value::String(answer.to_string()))
+                look.calls.lock().unwrap().push(input);
+                tokio::time::sleep(look.delay).await;
+                look.answer
+                    .map_err(|()| AgentError::new(ErrorKind::Tool, "busy"))
             }
         })
         .effect(effect)
+        .label(UNTRUSTED_INPUT)
         .shared()
     }
 
-    fn handles(&self) -> Vec<String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|call| call["handle"].as_str().unwrap().to_owned())
-            .collect()
+    fn calls(&self) -> Vec<Value> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
-fn no_match() -> Value {
-    json!({"ok": false, "error": {"code": "no_match"}})
-}
-
-fn suggestion(id: &str, name: &str) -> Value {
-    json!({"record_id": id, "name": name, "repo_relative_path": "src/gate.rs",
-           "file_span_handle": "src/gate.rs:295-305"})
-}
-
-fn suggests(rows: &[Value]) -> Value {
-    json!({"ok": false, "error": {"code": "no_match", "suggestions": rows,
-           "suggestions_total": rows.len()}})
-}
-
-fn row(id: &str, name: &str, line: u64) -> Value {
-    json!({"record_id": id, "name": name, "repo_relative_path": "src/gate.rs",
-           "span": {"start_line": line, "end_line": line + 9}})
-}
-
-/// The shape of a `blast_radius` answer of egregore.
-fn radius(name: &str) -> Value {
-    json!({
-        "ok": true,
-        "anchors": [row("a", name, 295)],
-        "code": {
-            "direct_callers": [row("c", "gate::choose", 210), row("t", "gate::tests::picks", 447)],
-            "construction_sites": [],
-        },
-        "tests": {"covering": [row("t", "gate::tests::picks", 447)], "untested_symbols": []},
-        "counts": {"tests": 11, "possible_callers": 2, "agent_failures": 1, "runtime_failures": 0},
-    })
-}
-
-/// An index that knows `gate::pick`, with the full name behind the bare one.
-fn knows_pick() -> Fake {
-    Fake {
-        answers: vec![
-            (
-                "route_gate",
-                suggests(&[suggestion("id-1", "gate::route_gate")]),
-            ),
-            ("id-1", radius("gate::route_gate")),
-        ],
-        ..Fake::default()
-    }
-}
-
-/// `run_code` that answers after `takes`, or fails.
-fn code(takes: Duration, fails: bool) -> Arc<dyn Tool> {
-    FnTool::new("run_code", "Runs.", json!({}), move |_| async move {
-        tokio::time::sleep(takes).await;
-        if fails {
-            return Err(AgentError::new(ErrorKind::Tool, "broken"));
-        }
-        Ok(json!({"exit_code": 0, "stdout": "src/gate.rs:295:fn"}))
+/// `name`, which answers each call with `result`.
+fn inner(name: &str, result: Result<Value, ()>) -> Arc<dyn Tool> {
+    let schema = json!({"type": "object", "properties": {"project": {"type": "string"}}});
+    FnTool::new(name, "Runs.", schema, move |_| {
+        let result = result.clone();
+        async move { result.map_err(|()| AgentError::new(ErrorKind::Tool, "broken")) }
     })
     .effect(ToolEffect::External)
-    .label(UNTRUSTED_INPUT)
     .shared()
 }
 
+fn ran(code: i64, output: &str) -> Value {
+    json!({"exit_code": code, "timed_out": false, "stdout": output, "stderr": ""})
+}
+
 struct Rig {
-    tool: Arc<dyn Tool>,
+    book: Arc<Book>,
     mark: Arc<Untrusted>,
+    stores: Arc<SqliteStores>,
 }
 
-fn rig_with(fake: &Fake, inner: Arc<dyn Tool>) -> Rig {
-    measured_rig(fake, inner, Measure::new(None))
-}
-
-fn measured_rig(fake: &Fake, inner: Arc<dyn Tool>, measure: Measure) -> Rig {
+fn rig(rules: &str, tools: &[Arc<dyn Tool>]) -> Rig {
+    let config = Config::parse(&format!("owner = 'mark'\n{rules}")).unwrap();
     let mark = Arc::new(Untrusted::default());
-    let index = Index::of(&[fake.tool(ToolEffect::ReadOnly)], &mark).unwrap();
-    let projects = Arc::clone(&crate::projects::tests::rig(false).projects);
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    // No op is held back, save in the test of that.
+    for reflex in &config.reflex {
+        stores.set_reflex(&reflex.name, Switch::Kept).unwrap();
+    }
+    let repos = BTreeMap::from([(String::from("app"), String::from("owner/app"))]);
+    let measure = Measure::new(Some(Arc::clone(&stores)));
+    let book = Book::new(&config.reflex, tools, repos, measure, &mark).unwrap();
     Rig {
-        tool: Reflexed::wrap(inner, projects, Arc::new(index), measure),
+        book: Arc::new(book),
         mark,
+        stores,
     }
 }
 
-fn rig(fake: &Fake) -> Rig {
-    rig_with(fake, code(Duration::ZERO, false))
+async fn call(tool: &Arc<dyn Tool>, run: &str, input: Value) -> Result<Value, AgentError> {
+    tool.execute(input, &ToolContext::new(RunId::new(run), "c"))
+        .await
 }
 
-impl Rig {
-    async fn run(&self, run: &str, script: &str) -> Result<Value, AgentError> {
-        let ctx = ToolContext::new(RunId::new(run), "c1");
-        let input = json!({"project": "app", "runtime": "bash", "code": script});
-        self.tool.execute(input, &ctx).await
-    }
+fn script(code: &str) -> Value {
+    json!({"project": "app", "runtime": "bash", "code": code})
+}
 
-    /// The text that the reflex added, if any.
-    async fn added(&self, run: &str, script: &str) -> Option<String> {
-        let result = self.run(run, script).await.unwrap();
-        assert_eq!(result["stdout"], "src/gate.rs:295:fn", "the search stays");
-        result[REFLEX_KEY][0]["text"].as_str().map(str::to_owned)
-    }
+fn texts(result: &Value, key: &str) -> Vec<String> {
+    result[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| entry["text"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[tokio::test]
-async fn a_search_for_a_symbol_gets_what_the_index_knows() {
-    let fake = knows_pick();
-    let rig = rig(&fake);
-    let text = rig
-        .added("r1", "grep -rn 'fn route_gate' src")
+async fn a_search_for_a_name_gets_the_answer_of_the_tool() {
+    let look = Look::says(json!("route_gate is at src/gate.rs:295.\u{7}"));
+    let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+    let code = rig.book.wrap(inner("run_code", Ok(ran(0, "one line"))));
+
+    let plain = call(&code, "r", script("rg 'plain words'")).await.unwrap();
+    assert_eq!(plain, ran(0, "one line"));
+    assert!(!rig.mark.seen());
+
+    let found = call(&code, "r", script("rg 'route_gate|GateCode' src"))
         .await
         .unwrap();
-    for part in [
-        "`gate::route_gate` is at src/gate.rs:295.",
-        "Called by: `gate::choose` (src/gate.rs:210).",
-        "2 more may call it, by name only.",
-        "Tests that reach it: `gate::tests::picks` and 10 more.",
-        "Recorded failures near it: 1.",
-    ] {
-        assert!(text.contains(part), "{part} is not in {text}");
-    }
-    assert_eq!(fake.handles(), ["route_gate", "id-1"]);
-    let calls = fake.calls.lock().unwrap().clone();
-    let repo = crate::projects::tests::rig(false).projects.config.projects[0]
-        .repo
-        .clone();
-    assert!(calls.iter().all(|call| call["repo"] == repo.as_str()));
-    assert!(rig.mark.seen(), "the answer is outside text");
-}
-
-#[tokio::test]
-async fn a_result_with_an_answer_keeps_the_mark_in_the_next_op() {
-    let fake = knows_pick();
-    let rig = rig(&fake);
-    let result = rig.run("r1", "rg route_gate").await.unwrap();
-    let told = |content: String| autumn_harvest_agent::ChatMessage {
-        role: autumn_harvest_agent::ChatRole::Tool,
-        content: vec![autumn_harvest_agent::ContentPart::ToolResult {
-            tool_call_id: String::from("c1"),
-            content,
-        }],
-    };
-    rig.mark.reset(&[told(result.to_string())]);
-    assert!(rig.mark.seen());
-    // A script that prints the key gives an escaped text, not the key.
-    let printed = json!({ "stdout": json!({ REFLEX_KEY: 1 }).to_string() });
-    rig.mark.reset(&[told(printed.to_string())]);
-    assert!(!rig.mark.seen());
-}
-
-#[tokio::test]
-async fn a_run_gets_one_answer_about_a_name() {
-    let fake = knows_pick();
-    let rig = rig(&fake);
-    assert!(rig.added("r1", "rg route_gate").await.is_some());
-    assert!(rig.added("r1", "rg route_gate src").await.is_none());
-    assert_eq!(fake.handles().len(), 2, "the second search asks nothing");
-    assert!(rig.added("r2", "rg route_gate").await.is_some());
-}
-
-/// A held op asks the index, so it waits as the others do. But it gets no
-/// text and no mark, and the log counts it in its own arm.
-#[tokio::test]
-async fn a_held_op_gets_nothing_and_counts_apart() {
-    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-    let fake = knows_pick();
-    let rig = measured_rig(
-        &fake,
-        code(Duration::ZERO, false),
-        Measure::new(Some(Arc::clone(&stores))),
+    assert_eq!(
+        texts(&found, REFLEX_KEY),
+        ["route_gate is at src/gate.rs:295."]
     );
-    let (shown, back) = measure::tests::runs(1, 1);
-    let texts = |run: &str| {
-        stores
-            .reflex_in_run(measure::NAME, measure::VERSION, run, 0)
-            .unwrap()
-            .1
-    };
-
-    assert!(rig.added(&back[0], "rg route_gate").await.is_none());
-    assert_eq!(fake.handles().len(), 2, "it asked");
-    assert!(!rig.mark.seen(), "no outside text reached the assistant");
-    assert_eq!(texts(&back[0]), 1);
-
-    // A name that the index does not know holds nothing back.
-    assert!(rig.added("r-other", "rg unknown_name").await.is_none());
-    assert_eq!(texts("r-other"), 0);
-
-    let text = rig.added(&shown[0], "rg route_gate").await.unwrap();
+    assert_eq!(found[REFLEX_KEY][0]["from"], "index");
+    assert_eq!(found["stdout"], "one line");
     assert!(rig.mark.seen());
-    // The second search for a name comes after the text of the first one.
-    rig.added(&shown[0], "rg route_gate src").await;
-    let settled = jiff::Timestamp::now().as_millisecond() + SETTLE_MS;
-    let standing = stores
-        .reflex_standing(measure::NAME, measure::VERSION, settled)
-        .unwrap();
-    assert_eq!(standing.chars, text.chars().count() as u64);
-    assert_eq!((standing.arms.shown, standing.arms.shown_did), (1, 0));
-    assert_eq!((standing.arms.held, standing.arms.held_did), (1, 1));
-}
+    let sent = json!({"names": "route_gate GateCode", "repo": "owner/app"});
+    assert_eq!(look.calls(), [sent]);
 
-#[tokio::test]
-async fn a_reflex_that_is_off_asks_nothing() {
-    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-    stores.set_reflex(measure::NAME, Switch::Off).unwrap();
-    let fake = knows_pick();
-    let measure = Measure::new(Some(stores));
-    let rig = measured_rig(&fake, code(Duration::ZERO, false), measure);
-    assert!(rig.added("r1", "rg route_gate").await.is_none());
-    assert_eq!(fake.handles(), [""; 0]);
-}
-
-#[tokio::test]
-async fn a_search_with_nothing_to_ask_stays_as_it_is() {
-    let fake = knows_pick();
-    let rig = rig(&fake);
-    for script in [
-        "rg 'connection refused'",
-        "cargo test | grep route_gate",
-        "grep route_gate /tmp/out.log",
-        "ls",
-    ] {
-        assert!(rig.added("r1", script).await.is_none(), "{script}");
-    }
-    assert_eq!(fake.handles(), [""; 0]);
-    assert!(!rig.mark.seen());
-    // Python code, no project and an unknown project ask nothing either.
-    let ctx = ToolContext::new(RunId::new("r1"), "c1");
-    for input in [
-        json!({"project": "app", "runtime": "python3", "code": "rg route_gate"}),
-        json!({"runtime": "bash", "code": "rg route_gate"}),
-        json!({"project": "gone", "runtime": "bash", "code": "rg route_gate"}),
-        json!({}),
-    ] {
-        let result = rig.tool.execute(input, &ctx).await.unwrap();
-        assert!(result.get(REFLEX_KEY).is_none());
-    }
-    assert_eq!(fake.handles(), [""; 0]);
-}
-
-#[tokio::test]
-async fn a_name_that_the_index_does_not_know_adds_nothing() {
-    let fake = knows_pick();
-    let rig = rig(&fake);
-    assert!(rig.added("r1", "rg not_there").await.is_none());
-    assert!(!rig.mark.seen());
-    assert!(rig.added("r1", "rg not_there").await.is_none());
-    assert_eq!(fake.handles(), ["not_there"], "the run asked once");
-}
-
-#[tokio::test]
-async fn a_name_with_several_owners_gets_their_list() {
-    let fake = Fake {
-        answers: vec![(
-            "pick_one",
-            suggests(&[
-                suggestion("x", "a::pick_one"),
-                suggestion("y", "b::pick_one"),
-            ]),
-        )],
-        ..Fake::default()
-    };
-    let text = rig(&fake).added("r1", "rg pick_one").await.unwrap();
-    assert!(text.contains("2 symbols are named `pick_one`"), "{text}");
-    assert!(
-        text.contains("`b::pick_one` at src/gate.rs:295-305"),
-        "{text}"
-    );
-}
-
-#[tokio::test]
-async fn a_path_picks_its_owner() {
-    let fake = Fake {
-        answers: vec![
-            (
-                "pick",
-                suggests(&[
-                    suggestion("x", "gate::pick"),
-                    suggestion("y", "build_gate::pick"),
-                ]),
-            ),
-            ("x", radius("gate::pick")),
-        ],
-        ..Fake::default()
-    };
-    let text = rig(&fake).added("r1", "rg gate::pick").await.unwrap();
-    assert!(text.contains("`gate::pick` is at"), "{text}");
-    assert_eq!(fake.handles(), ["gate::pick", "pick", "x"]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_slow_index_costs_a_short_wait_and_can_answer_later() {
-    let fake = Fake {
-        delay: Duration::from_secs(60),
-        slow: 1,
-        ..knows_pick()
-    };
-    let rig = rig(&fake);
-    let started = tokio::time::Instant::now();
-    assert!(rig.added("r1", "rg route_gate").await.is_none());
-    assert_eq!(started.elapsed(), PATIENCE);
-    assert!(rig.added("r1", "rg route_gate").await.is_some());
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_index_answers_beside_the_search() {
-    let fake = Fake {
-        delay: Duration::from_secs(1),
-        slow: 1,
-        ..knows_pick()
-    };
-    let rig = rig_with(&fake, code(Duration::from_secs(3), false));
-    let started = tokio::time::Instant::now();
-    assert!(rig.added("r1", "rg route_gate").await.is_some());
-    assert_eq!(started.elapsed(), Duration::from_secs(3));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_call_that_fails_fails_at_once() {
-    let fake = Fake {
-        delay: Duration::from_secs(1),
-        slow: 1,
-        ..knows_pick()
-    };
-    let rig = rig_with(&fake, code(Duration::ZERO, true));
-    let started = tokio::time::Instant::now();
-    let error = rig.run("r1", "rg route_gate").await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Tool);
-    assert_eq!(started.elapsed(), Duration::ZERO);
-    assert!(!rig.mark.seen());
-}
-
-#[tokio::test]
-async fn an_answer_stays_short() {
-    let long: Vec<Value> = (0..200)
-        .map(|n| row(&format!("c{n}"), &"x".repeat(400), n))
-        .collect();
-    let mut answer = radius("a_b");
-    answer["code"]["direct_callers"] = json!(long);
-    let fake = Fake {
-        answers: vec![
-            ("a_b", answer.clone()),
-            ("c_d", answer.clone()),
-            ("e_f", answer.clone()),
-            ("g_h", answer),
-        ],
-        ..Fake::default()
-    };
-    let text = rig(&fake)
-        .added("r1", "rg 'a_b|c_d|e_f|g_h'")
+    // The run met the first name, so only the new one goes out.
+    let again = call(&code, "r", script("rg route_gate; rg fresh_name"))
         .await
         .unwrap();
-    assert!(text.len() <= MOST_BYTES, "{}", text.len());
-    assert!(text.contains("and 197 more"), "{text}");
-    assert_eq!(fake.handles().len(), 3);
+    assert_eq!(texts(&again, REFLEX_KEY).len(), 1);
+    assert_eq!(look.calls()[1]["names"], "fresh_name");
+    // Another run asks again.
+    call(&code, "s", script("rg route_gate")).await.unwrap();
+    assert_eq!(look.calls().len(), 3);
 }
 
 #[tokio::test]
-async fn an_error_of_the_index_is_no_answer() {
-    let fake = Fake {
-        answers: vec![(
-            "route_gate",
-            json!({"ok": false, "error": {"code": "store_contended"}}),
-        )],
-        ..Fake::default()
-    };
-    let rig = rig(&fake);
-    assert!(rig.added("r1", "rg route_gate").await.is_none());
-    assert!(rig.added("r1", "rg route_gate").await.is_none());
-    assert_eq!(fake.handles().len(), 2, "the run can ask again");
+async fn a_rule_with_a_repository_answers_only_a_project() {
+    let look = Look::says(json!("known"));
+    let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+    let code = rig.book.wrap(inner("run_code", Ok(ran(0, ""))));
+    for project in [json!(null), json!("other")] {
+        let input = json!({"project": project, "runtime": "bash", "code": "rg route_gate"});
+        let found = call(&code, "r", input).await.unwrap();
+        assert!(found.get(REFLEX_KEY).is_none());
+    }
+    assert_eq!(look.calls(), [] as [Value; 0]);
+}
+
+#[tokio::test]
+async fn a_tool_with_nothing_to_say_adds_nothing() {
+    for answer in [json!(""), json!(" \n"), json!(null)] {
+        let look = Look::says(answer);
+        let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+        let code = rig.book.wrap(inner("run_code", Ok(ran(0, ""))));
+        for _ in 0..2 {
+            let found = call(&code, "r", script("rg route_gate")).await.unwrap();
+            assert_eq!(found, ran(0, ""));
+        }
+        // It answered, so the run does not ask again.
+        assert_eq!(look.calls().len(), 1);
+        assert!(!rig.mark.seen());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_or_broken_tool_adds_nothing_and_is_asked_again() {
+    for (answer, delay) in [(Ok(json!("late")), PATIENCE * 2), (Err(()), Duration::ZERO)] {
+        let look = Look {
+            delay,
+            answer,
+            calls: Arc::default(),
+        };
+        let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+        let code = rig.book.wrap(inner("run_code", Ok(ran(0, ""))));
+        for _ in 0..2 {
+            let started = tokio::time::Instant::now();
+            let found = call(&code, "r", script("rg route_gate")).await.unwrap();
+            assert_eq!(found, ran(0, ""));
+            assert!(started.elapsed() <= PATIENCE + Duration::from_millis(50));
+        }
+        assert_eq!(look.calls().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_fails_keeps_its_error_and_the_next_one_can_ask() {
+    let look = Look::says(json!("known"));
+    let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+    let broken = rig.book.wrap(inner("run_code", Err(())));
+    let error = call(&broken, "r", script("rg route_gate"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("broken"), "{error}");
+    assert!(!rig.mark.seen());
+    let code = rig.book.wrap(inner("run_code", Ok(ran(0, ""))));
+    let found = call(&code, "r", script("rg route_gate")).await.unwrap();
+    assert_eq!(texts(&found, REFLEX_KEY), ["known"]);
+}
+
+#[tokio::test]
+async fn a_result_that_is_no_object_stays_as_it_is() {
+    let rules = "[[reflex]]\nname = 'a'\nwhen = { move = 'calls', tool = 'x__*' }\n\
+                 then = { say = 'hi' }\nexpect_none = { move = 'runs' }";
+    let rig = rig(rules, &[]);
+    let tool = rig.book.wrap(inner("x__list", Ok(json!("a text"))));
+    assert_eq!(call(&tool, "r", json!({})).await.unwrap(), "a text");
+    let (_, texts) = rig.stores.reflex_in_run("a", 0, "r", 0).unwrap();
+    assert_eq!(texts.all, 0);
 }
 
 #[test]
-fn only_a_tool_that_only_reads_answers() {
-    let mark = Arc::new(Untrusted::default());
-    let fake = Fake::default();
-    assert!(Index::of(&[fake.tool(ToolEffect::Write)], &mark).is_none());
-    assert!(Index::of(&[], &mark).is_none());
-    let index = Index::of(&[fake.tool(ToolEffect::ReadOnly)], &mark).unwrap();
-    assert!(format!("{index:?}").contains(TOOL));
+fn a_reflex_asks_only_a_tool_that_reads_and_is_not_the_web() {
+    let look = Look::says(json!("x"));
+    let code = inner("run_code", Ok(json!({})));
+    let wraps = |rules: &str, tool: Arc<dyn Tool>| {
+        let wrapped = rig(rules, &[tool]).book.wrap(Arc::clone(&code));
+        !Arc::ptr_eq(&wrapped, &code)
+    };
+    assert!(wraps(SEARCH, look.tool(LOOK, ToolEffect::ReadOnly)));
+    assert!(!wraps(SEARCH, look.tool(LOOK, ToolEffect::Write)));
+    assert!(!wraps(SEARCH, look.tool("x__other", ToolEffect::ReadOnly)));
+    let web = SEARCH.replace(LOOK, "web_fetch");
+    assert!(!wraps(&web, look.tool("web_fetch", ToolEffect::ReadOnly)));
+}
+
+#[test]
+fn a_tool_carries_the_labels_of_the_answer_that_it_can_hold() {
+    let look = Look::says(json!("x"));
+    let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+    let code = rig.book.wrap(inner("run_code", Ok(json!({}))));
+    assert_eq!(code.labels(), [UNTRUSTED_INPUT]);
+    assert_eq!(code.effect(), ToolEffect::External);
+    // `grep_files` of the workspace takes no project, so the rule never
+    // answers it.
+    let grep = FnTool::new("grep_files", "Greps.", json!({}), |_| async {
+        Ok(json!({}))
+    })
+    .shared();
+    assert_eq!(rig.book.wrap(grep).labels(), [] as [String; 0]);
+    let other = inner("recall", Ok(json!({})));
+    assert!(Arc::ptr_eq(&rig.book.wrap(Arc::clone(&other)), &other));
 }
 
 #[tokio::test]
-async fn the_tool_keeps_the_face_of_run_code() {
-    let rig = rig(&Fake::default());
-    assert_eq!(rig.tool.name(), "run_code");
-    assert_eq!(rig.tool.effect(), ToolEffect::External);
-    assert_eq!(rig.tool.labels(), [UNTRUSTED_INPUT]);
-    assert!(format!("{:?}", rig.tool).contains("Reflexed"));
+async fn a_text_of_the_config_comes_at_its_count_and_leaves_no_mark() {
+    let rules = "[[reflex]]\nname = 'slow-down'\nwhen = { move = 'edits', times = 3 }\n\
+                 then = { say = 'The third edit of {path}. Run the tests.' }\n\
+                 expect = { move = 'runs' }";
+    let rig = rig(rules, &[]);
+    let edit = rig.book.wrap(inner("write_file", Ok(json!({}))));
+    let mut said = Vec::new();
+    for path in ["a.rs", "a.rs", "b.rs", "a.rs", "a.rs"] {
+        let found = call(&edit, "r", json!({"path": path})).await.unwrap();
+        said.push(texts(&found, NOTE_KEY));
+    }
+    let text = vec![String::from("The third edit of a.rs. Run the tests.")];
+    assert_eq!(said, [vec![], vec![], vec![], text, vec![]]);
+    assert!(!rig.mark.seen());
 }
 
-/// Regression: a path took the answer of a symbol whose whole name is the
-/// last part of the path.
 #[tokio::test]
-async fn a_path_never_takes_the_answer_of_another_symbol() {
-    let fake = Fake {
-        answers: vec![("pick", radius("pick"))],
-        ..Fake::default()
-    };
-    assert!(rig(&fake).added("r1", "rg gate::pick").await.is_none());
-    let full = Fake {
-        answers: vec![
-            ("pick", radius("pick")),
-            ("gate::pick", radius("gate::pick")),
-        ],
-        ..Fake::default()
-    };
-    let text = rig(&full).added("r1", "rg gate::pick").await.unwrap();
-    assert!(text.contains("`gate::pick` is at"), "{text}");
-    assert_eq!(full.handles(), ["gate::pick"]);
-}
-
-/// Regression: a call that failed kept its names, so the next try of the
-/// run got no answer.
-#[tokio::test(start_paused = true)]
-async fn a_run_can_ask_again_after_a_call_that_failed() {
-    for slow in [0, 1] {
-        let fake = Fake {
-            delay: Duration::from_secs(1),
-            slow,
-            ..knows_pick()
-        };
-        let tries = Arc::new(Mutex::new(0));
-        let inner = FnTool::new("run_code", "Runs.", json!({}), move |_| {
-            let tries = Arc::clone(&tries);
-            async move {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                *tries.lock().unwrap() += 1;
-                if *tries.lock().unwrap() == 1 {
-                    return Err(AgentError::new(ErrorKind::Tool, "broken"));
-                }
-                Ok(json!({"stdout": "src/gate.rs:295:fn"}))
-            }
-        })
-        .effect(ToolEffect::External)
-        .label(UNTRUSTED_INPUT)
-        .shared();
-        let rig = rig_with(&fake, inner);
-        rig.run("r1", "rg route_gate").await.unwrap_err();
-        assert!(rig.added("r1", "rg route_gate").await.is_some(), "{slow}");
+async fn a_script_that_fails_matches_on_its_output() {
+    let rules = "[[reflex]]\nname = 'types'\n\
+                 when = { move = 'fails', command = 'cargo *', output = 'E0308' }\n\
+                 then = { say = 'Read the types.' }\nexpect_none = { move = 'fails' }";
+    let rig = rig(rules, &[]);
+    for (exit, output, says) in [(0, "E0308", 0), (101, "E0001", 0), (101, "E0308", 1)] {
+        let code = rig.book.wrap(inner("run_code", Ok(ran(exit, output))));
+        let found = call(&code, "r", script("cargo check")).await.unwrap();
+        assert_eq!(texts(&found, NOTE_KEY).len(), says, "{exit} {output}");
     }
 }
 
-/// Regression: a busy store at the second question counted as an answer.
 #[tokio::test]
-async fn an_error_at_the_second_question_is_no_answer() {
-    let mut fake = knows_pick();
-    fake.answers[1].1 = json!({"ok": false, "error": {"code": "store_contended"}});
-    let rig = rig(&fake);
-    assert!(rig.added("r1", "rg route_gate").await.is_none());
-    assert!(rig.added("r1", "rg route_gate").await.is_none());
-    assert_eq!(fake.handles().len(), 4, "the run can ask again");
+async fn a_held_op_asks_too_and_shows_nothing() {
+    let look = Look::says(json!("known"));
+    let rig = rig(SEARCH, &[look.tool(LOOK, ToolEffect::ReadOnly)]);
+    rig.stores.set_reflex("index", Switch::On).unwrap();
+    let code = rig.book.wrap(inner("run_code", Ok(ran(0, ""))));
+    let (shown, back) = measure::tests::runs("index", 1, 1);
+    let version = rig.book.rules[0].version;
+    for (run, says) in [(&shown[0], 1), (&back[0], 0)] {
+        let found = call(&code, run, script("rg route_gate")).await.unwrap();
+        assert_eq!(texts(&found, REFLEX_KEY).len(), says);
+        let (_, texts) = rig.stores.reflex_in_run("index", version, run, 0).unwrap();
+        assert_eq!(texts.own, 1);
+    }
+    assert_eq!(look.calls().len(), 2);
+    // A later search for a name is what the text should make needless.
+    call(&code, &shown[0], script("rg other_name"))
+        .await
+        .unwrap();
+    let settled = jiff::Timestamp::now().as_millisecond() + 2 * 60 * 60 * 1000;
+    let arms = rig
+        .stores
+        .reflex_standing("index", version, settled)
+        .unwrap()
+        .arms;
+    assert_eq!((arms.shown, arms.shown_did), (1, 0));
+    assert_eq!((arms.held, arms.held_did), (1, 1));
 }
 
 #[tokio::test]
-async fn an_answer_names_the_commit_that_the_index_read() {
-    let mut fake = knows_pick();
-    fake.answers[1].1["freshness"] = json!({"repositories": [{
-        "name": "o/r",
-        "head": {"state": "commit", "sha": "0123456789abcdef0123"},
-        "scanned_at": "2026-12-31T17:00:00Z",
-    }]});
-    let text = rig(&fake).added("r1", "rg route_gate").await.unwrap();
-    assert!(
-        text.contains("As of commit 0123456789ab, read at 2026-12-31T17:00:00Z."),
-        "{text}"
+async fn one_op_gets_three_texts_at_most() {
+    let rule = |name: &str| {
+        format!(
+            "[[reflex]]\nname = '{name}'\nwhen = {{ move = 'runs' }}\n\
+             then = {{ say = '{name}' }}\nexpect_none = {{ move = 'reads' }}\n"
+        )
+    };
+    let rig = rig(&["a", "b", "c", "d"].map(rule).concat(), &[]);
+    let code = rig.book.wrap(inner("run_code", Ok(ran(0, ""))));
+    let found = call(&code, "r", script("ls")).await.unwrap();
+    assert_eq!(texts(&found, NOTE_KEY), ["a", "b", "c"]);
+    let found = call(&code, "r", script("pwd")).await.unwrap();
+    assert!(found.get(NOTE_KEY).is_none());
+}
+
+#[test]
+fn an_entry_goes_after_the_one_of_another_reflex() {
+    let mut value = json!({"reflexes": [1], "odd": 3});
+    append(&mut value, "reflexes", json!(2));
+    append(&mut value, "odd", json!(2));
+    assert_eq!(value, json!({"reflexes": [1, 2], "odd": [2]}));
+}
+
+/// A reflex that names a skill, over a folder that holds it.
+#[cfg(feature = "skills")]
+fn skill_rig(dir: &std::path::Path) -> Rig {
+    let folder = dir.join("fix-linking");
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = crate::skills::render("fix-linking", "A link step that fails.", "Steps.", None);
+    std::fs::write(folder.join(crate::skills::SKILL_FILE), text).unwrap();
+    let rules = "[[reflex]]\nname = 'linker'\nwhen = { move = 'fails' }\n\
+                 then = { skill = 'fix-linking' }\n\
+                 [[reflex]]\nname = 'gone'\nwhen = { move = 'fails' }\nthen = { skill = 'gone' }";
+    let mut rig = rig(rules, &[]);
+    let skills = crate::plans::SkillsDir::default();
+    skills.set(Some(dir.to_owned()));
+    let book = Arc::into_inner(rig.book).unwrap().with_skills(&skills);
+    rig.book = Arc::new(book);
+    rig
+}
+
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_failure_names_the_skill_for_it_until_the_run_loads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = skill_rig(dir.path());
+    let code = rig
+        .book
+        .wrap(inner("run_code", Ok(ran(1, "linking failed"))));
+    let found = call(&code, "r", script("make a")).await.unwrap();
+    // The folder does not hold the other skill, so nothing names it.
+    assert_eq!(
+        texts(&found, NOTE_KEY),
+        ["The skill fix-linking is for this: A link step that fails. Read it with load_skill."]
     );
+
+    let load = |skill: &str| {
+        serde_json::from_value::<ToolCall>(
+            json!({"id": "1", "name": "load_skill", "arguments": {"name": skill}}),
+        )
+        .unwrap()
+    };
+    let info = RunInfo {
+        run_id: RunId::new("r"),
+        session_id: None,
+        steps_used: 0,
+        max_steps: 8,
+        usage: autumn_harvest_agent::TokenUsage::default(),
+        unattended: false,
+    };
+    let policy = |inner: Arc<dyn ToolPolicy>| Loads {
+        inner,
+        book: Arc::clone(&rig.book),
+    };
+    let version = rig.book.rules[0].version;
+    let later = || {
+        let settled = i64::MAX;
+        let standing = rig.stores.reflex_standing("linker", version, settled);
+        rig.book.rules[0].measured().arms(&standing.unwrap())
+    };
+    // A load that the policy refuses is no load.
+    let none = ToolRules::only_effects(&std::collections::BTreeSet::new());
+    policy(Arc::new(none))
+        .decide(&load("fix-linking"), None, &info)
+        .await;
+    assert_eq!(later().shown_did, 0);
+    let decision = policy(Arc::new(AllowAll))
+        .decide(&load("fix-linking"), None, &info)
+        .await;
+    assert!(matches!(decision, ToolDecision::Allow));
+    assert_eq!((later().shown, later().shown_did), (1, 1));
+
+    let found = call(&code, "r", script("make b")).await.unwrap();
+    assert!(found.get(NOTE_KEY).is_none());
 }

@@ -1,246 +1,652 @@
 //! Reflexes: what `lg` adds to the result of a tool call on its own (ADR
-//! `a-reflex-answers-a-move`). The first one is here: a code search asks the
-//! index (ADR `a-code-search-asks-the-index`).
+//! `a-reflex-answers-a-move`).
 //!
-//! An agent that greps for a symbol wants to know what the index of its
-//! owner already knows. A prompt that says so did not work: agents with the
-//! index tools in sight almost never called them. So the search itself is
-//! the ask, and the answer comes with its result.
+//! The rules come from the config, as `[[reflex]]` tables. A rule names a
+//! move, such as a search of the code for a name. When a call makes that
+//! move, its result also gets a short text: the name of a skill, a fixed
+//! text, or the answer of a tool that only reads. `lg` knows nothing about
+//! what such a tool answers. The fleet or the owner brings it.
 //!
-//! The three parts are apart, so a later reflex can use each one alone:
+//! The parts:
 //!
-//! - The trigger is [`littleguy_core::moves`]: a script in, its searches
-//!   out. It is pure, and it knows no index.
-//! - The action is [`index::Index`]: names in, a short text out.
-//! - The log is [`Met`]: one line for each call that the trigger met, also
-//!   when the reflex added nothing. It never holds the script.
-//!
-//! [`measure::Measure`] says whether the reflex speaks at all, and holds
-//! back one op in four to see whether the text changes anything.
-//!
-//! [`Reflexed`] joins them around `run_code`. It never changes or stops the
-//! call. The question goes out beside the call, so a fast index costs no
-//! time, and a slow one costs [`PATIENCE`] at most.
+//! - [`littleguy_core::moves`] reads a call, and
+//!   [`littleguy_core::reflex_rules`] reads the rules. Both are pure.
+//! - [`measure::Measure`] says whether a rule speaks at all, and holds back
+//!   one op in four to see whether the text changes anything.
+//! - [`Book`] holds the rules and what each op did so far.
+//! - [`Reflexed`] joins them around a tool. It never changes or stops the
+//!   call. A question goes out beside the call, so a fast answer costs no
+//!   time, and a slow one costs [`PATIENCE`] at most.
 
+#[cfg(feature = "index-reflex")]
+pub mod code_search;
+#[cfg(feature = "index-reflex")]
 pub mod index;
 pub mod measure;
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext};
-use littleguy_core::moves::{self, Move, Search};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, RunId, RunInfo, Tool, ToolCall, ToolContext, ToolDecision, ToolEffect,
+    ToolPolicy,
+};
+use littleguy_core::moves::{self, Move, Outcome};
 use littleguy_core::reflex::{End, end};
+use littleguy_core::reflex_rules::{Ask, Expect, MAX_SUBJECTS, Reflex, Then, Values, When};
 use littleguy_core::reflex_verdict::Act;
 use serde_json::{Value, json};
 
-use crate::guard::REFLEX_KEY;
-use crate::projects::Projects;
-use index::{Index, Reply};
-use measure::Measure;
+use crate::guard::{REFLEX_KEY, Untrusted};
+use measure::{Measure, Measured};
 
-/// The longest wait for the answer, from the start of the call.
+/// The longest wait for an answer, from the start of the question.
 pub const PATIENCE: Duration = Duration::from_secs(2);
 
-/// `run_code` with the index reflex.
-pub struct Reflexed {
-    inner: Arc<dyn Tool>,
-    projects: Arc<Projects>,
-    index: Arc<Index>,
+/// The most characters of one answer in a result.
+pub const MAX_ANSWER_CHARS: usize = 2_000;
+
+/// The subjects that the book remembers, of the newest runs.
+const MEMORY: usize = 2_048;
+
+/// The key of the texts that hold no outside text: the name of a skill, or
+/// the words of the config. [`REFLEX_KEY`] would mark the conversation.
+pub const NOTE_KEY: &str = "reflex_notes";
+
+/// The tools that send words to the open web. No reflex asks them, because
+/// nobody sees what goes out.
+const NEVER_ASKED: [&str; 4] = ["web_fetch", "web_search", "api_get", "call_route"];
+
+/// A subject that a rule met in a run, and how often.
+struct Met {
+    run: String,
+    rule: usize,
+    subject: String,
+    times: u32,
+}
+
+/// What the book knows about the runs. A restart or a reload clears it, so
+/// a reflex can then speak again of a subject.
+#[derive(Default)]
+struct Memory {
+    met: VecDeque<Met>,
+    /// The skills that a run loaded.
+    loaded: VecDeque<(String, String)>,
+}
+
+/// One reflex of the config, ready to run.
+struct Rule {
+    reflex: Reflex,
+    version: u32,
+    /// The tool of [`Then::Ask`], when this daemon has it.
+    asked: Option<Arc<dyn Tool>>,
+}
+
+impl Rule {
+    const fn measured(&self) -> Measured<'_> {
+        Measured::of(&self.reflex, self.version)
+    }
+
+    /// Whether the rule can add a text here.
+    const fn works(&self) -> bool {
+        !matches!(self.reflex.then, Then::Ask(_)) || self.asked.is_some()
+    }
+
+    /// The aim of the rule as a move, when it is one.
+    const fn aim(&self) -> Option<&When> {
+        match &self.reflex.expect {
+            Expect::Follows(when) | Expect::Stops(when) => Some(when),
+            Expect::Loads(_) => None,
+        }
+    }
+}
+
+/// The reflexes of the config, and what each run did so far.
+pub struct Book {
+    rules: Vec<Rule>,
+    /// The repository of each project, by its name.
+    repos: BTreeMap<String, String>,
     measure: Measure,
+    mark: Arc<Untrusted>,
+    #[cfg(feature = "skills")]
+    skills: crate::plans::SkillsDir,
+    memory: Mutex<Memory>,
+}
+
+impl std::fmt::Debug for Book {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self
+            .rules
+            .iter()
+            .map(|rule| rule.reflex.name.as_str())
+            .collect();
+        f.debug_struct("Book")
+            .field("rules", &names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A rule that met a call, and what it does about it.
+struct Pick {
+    rule: usize,
+    act: Act,
+    /// The subjects that the run met for the first time.
+    subjects: Vec<String>,
+    values: Values,
+}
+
+/// What a rule has to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reply {
+    /// No answer came in time, or the tool failed.
+    Late,
+    /// It has nothing to say.
+    Nothing,
+    /// This text.
+    Text(String),
+}
+
+/// One move of a call as the rules see it.
+struct Seen<'a> {
+    run: &'a str,
+    moves: &'a [Move],
+    /// The repository of the project that the call names.
+    repo: Option<&'a str>,
+    /// How the script of the call ended. `None` before it ran.
+    outcome: Option<&'a Outcome>,
+}
+
+impl Seen<'_> {
+    /// The moves that `when` looks for. A rule that reads the output waits
+    /// for it, and each other rule answers before the call runs.
+    fn of<'b>(&'b self, when: &'b When) -> impl Iterator<Item = &'b Move> {
+        let now = when.needs_outcome() == self.outcome.is_some();
+        self.moves
+            .iter()
+            .filter(move |made| now && when.matches(made, self.outcome))
+    }
+}
+
+impl Book {
+    /// The book of `reflexes`, which ask `tools`. `repos` names the
+    /// repository of each project. `None` with no reflex.
+    #[must_use]
+    pub fn new(
+        reflexes: &[Reflex],
+        tools: &[Arc<dyn Tool>],
+        repos: BTreeMap<String, String>,
+        measure: Measure,
+        mark: &Arc<Untrusted>,
+    ) -> Option<Self> {
+        if reflexes.is_empty() {
+            return None;
+        }
+        let rules = reflexes
+            .iter()
+            .map(|reflex| {
+                let asked = match &reflex.then {
+                    Then::Ask(ask) => asked(&reflex.name, ask, tools),
+                    Then::Skill(_) | Then::Say(_) => None,
+                };
+                Rule {
+                    version: measure::version(reflex),
+                    reflex: reflex.clone(),
+                    asked,
+                }
+            })
+            .collect();
+        Some(Self {
+            rules,
+            repos,
+            measure,
+            mark: Arc::clone(mark),
+            #[cfg(feature = "skills")]
+            skills: crate::plans::SkillsDir::default(),
+            memory: Mutex::default(),
+        })
+    }
+
+    /// The book with the skills of `dir`, which its rules name.
+    #[cfg(feature = "skills")]
+    #[must_use]
+    pub fn with_skills(mut self, dir: &crate::plans::SkillsDir) -> Self {
+        self.skills = dir.clone();
+        self
+    }
+
+    /// `tool` with the reflexes that can answer it. A tool that none of them
+    /// can answer stays as it is.
+    #[must_use]
+    pub fn wrap(self: &Arc<Self>, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+        let name = tool.name();
+        let meets = |rule: &Rule| {
+            rule.works()
+                && (rule.reflex.when.can_meet(name)
+                    || rule.aim().is_some_and(|aim| aim.can_meet(name)))
+        };
+        if !self.rules.iter().any(meets) {
+            return tool;
+        }
+        // The flow rules read the labels of the tool. So a result that can
+        // hold the answer of another tool carries the labels of both.
+        let mut labels = tool.labels().to_vec();
+        let has_project = tool.input_schema()["properties"]["project"].is_object();
+        for rule in &self.rules {
+            let answers =
+                rule.reflex.when.can_meet(name) && (has_project || !rule.reflex.needs_repo());
+            for label in rule
+                .asked
+                .iter()
+                .filter(|_| answers)
+                .flat_map(|asked| asked.labels())
+            {
+                if !labels.contains(label) {
+                    labels.push(label.clone());
+                }
+            }
+        }
+        Arc::new(Reflexed {
+            inner: tool,
+            book: Arc::clone(self),
+            labels,
+        })
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts each move of `seen` that a rule looks for after its text.
+    fn aims(&self, seen: &Seen<'_>) {
+        for rule in &self.rules {
+            if rule.aim().is_some_and(|aim| seen.of(aim).next().is_some()) {
+                self.measure.came(&rule.measured(), seen.run);
+            }
+        }
+    }
+
+    /// Notes that `run` loads `skill`. It is the aim of each rule that names
+    /// the skill, and such a rule then has nothing more to say.
+    pub fn loaded(&self, run: &str, skill: &str) {
+        for rule in &self.rules {
+            if matches!(&rule.reflex.expect, Expect::Loads(name) if name == skill) {
+                self.measure.came(&rule.measured(), run);
+            }
+        }
+        let load = (run.to_owned(), skill.to_owned());
+        let mut memory = self.memory();
+        if !memory.loaded.contains(&load) {
+            memory.loaded.push_back(load);
+            if memory.loaded.len() > MEMORY {
+                memory.loaded.pop_front();
+            }
+        }
+    }
+
+    /// The rules that `seen` meets and that do not rest. `before` counts the
+    /// texts that this call already gets.
+    fn picks(&self, seen: &Seen<'_>, before: usize) -> Vec<Pick> {
+        let mut picks: Vec<Pick> = Vec::new();
+        for (at, rule) in self.rules.iter().enumerate() {
+            if !rule.works() || (rule.reflex.needs_repo() && seen.repo.is_none()) {
+                continue;
+            }
+            let found: Vec<(Move, String)> = seen
+                .of(&rule.reflex.when)
+                .flat_map(|made| {
+                    let subjects = rule.reflex.when.subjects(made);
+                    subjects.into_iter().map(|one| (made.clone(), one))
+                })
+                .collect();
+            let fresh = self.fresh(seen.run, at, rule.reflex.when.times, found);
+            let Some((made, _)) = fresh.first() else {
+                continue;
+            };
+            let made = made.clone();
+            let texts = u32::try_from(before + picks.len()).unwrap_or(u32::MAX);
+            let act = self.measure.act(&rule.measured(), seen.run, texts);
+            let subjects: Vec<String> = fresh.into_iter().map(|(_, subject)| subject).collect();
+            if act == Act::Rest {
+                continue;
+            }
+            picks.push(Pick {
+                rule: at,
+                act,
+                values: Values {
+                    subjects: subjects.join(" "),
+                    repo: seen.repo.unwrap_or_default().to_owned(),
+                    made: Some(made),
+                },
+                subjects,
+            });
+        }
+        picks
+    }
+
+    /// Counts the subjects of `found` for the rule `at` in `run`, and
+    /// returns the few that the run met `times` times now.
+    fn fresh(
+        &self,
+        run: &str,
+        at: usize,
+        times: u32,
+        found: Vec<(Move, String)>,
+    ) -> Vec<(Move, String)> {
+        let mut memory = self.memory();
+        let mut fresh: Vec<(Move, String)> = Vec::new();
+        let mut counted: Vec<String> = Vec::new();
+        for (made, subject) in found {
+            // One call counts once for a subject. The names that do not fit
+            // stay new, so a later call can ask about them.
+            if fresh.len() == MAX_SUBJECTS || counted.contains(&subject) {
+                continue;
+            }
+            counted.push(subject.clone());
+            let met = memory
+                .met
+                .iter_mut()
+                .find(|met| met.run == run && met.rule == at && met.subject == subject);
+            let now = if let Some(met) = met {
+                met.times = met.times.saturating_add(1);
+                met.times
+            } else {
+                memory.met.push_back(Met {
+                    run: run.to_owned(),
+                    rule: at,
+                    subject: subject.clone(),
+                    times: 1,
+                });
+                1
+            };
+            if now == times {
+                fresh.push((made, subject));
+            }
+        }
+        while memory.met.len() > MEMORY {
+            memory.met.pop_front();
+        }
+        drop(memory);
+        fresh
+    }
+
+    /// Takes back the count of `pick` in `run`: it got no answer, so the next
+    /// such call can ask again.
+    fn forget(&self, run: &str, pick: &Pick) {
+        for met in &mut self.memory().met {
+            if met.run == run && met.rule == pick.rule && pick.subjects.contains(&met.subject) {
+                met.times = met.times.saturating_sub(1);
+            }
+        }
+    }
+
+    /// What the rule of `pick` has to say in `run`.
+    async fn reply(&self, run: &str, pick: &Pick) -> Reply {
+        let rule = &self.rules[pick.rule];
+        match &rule.reflex.then {
+            Then::Say(text) => Reply::Text(pick.values.say(text)),
+            Then::Skill(skill) => self.skill(run, skill),
+            Then::Ask(ask) => match &rule.asked {
+                Some(tool) => answer(tool.as_ref(), run, pick.values.ask(ask)).await,
+                None => Reply::Nothing,
+            },
+        }
+    }
+
+    /// The text that names `skill`. Nothing when the run loaded it, or when
+    /// the folder does not hold it.
+    #[cfg(feature = "skills")]
+    fn skill(&self, run: &str, skill: &str) -> Reply {
+        let loaded = self
+            .memory()
+            .loaded
+            .iter()
+            .any(|(of, name)| of == run && name == skill);
+        // The name is one of a-z, 0-9, `_` and `-`, so it is no other path.
+        let found = self.skills.get().filter(|_| !loaded).and_then(|dir| {
+            let path = dir.join(skill).join(crate::skills::SKILL_FILE);
+            let text = std::fs::read_to_string(&path).ok()?;
+            crate::skills::parse(&text, &path).ok()
+        });
+        found.map_or(Reply::Nothing, |found| {
+            Reply::Text(format!(
+                "The skill {skill} is for this: {} Read it with load_skill.",
+                found.description.trim()
+            ))
+        })
+    }
+
+    /// A build with no skills has none to name.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with skills reads the skills folder"
+    )]
+    const fn skill(&self, _run: &str, _skill: &str) -> Reply {
+        Reply::Nothing
+    }
+
+    /// Adds the replies to `value`, the result of a call of `tool`, and
+    /// records each one.
+    fn add(
+        &self,
+        run: &str,
+        tool: &str,
+        value: &mut Value,
+        picks: Vec<(Pick, Reply)>,
+        waited: Duration,
+    ) {
+        for (pick, reply) in picks {
+            let rule = &self.rules[pick.rule];
+            if reply == Reply::Late {
+                self.forget(run, &pick);
+            }
+            let text = match &reply {
+                // A result of another shape has no place for a text.
+                Reply::Text(text) if value.is_object() => Some(text),
+                _ => None,
+            };
+            let asked = pick.subjects.len();
+            let answered = if reply == Reply::Late { 0 } else { asked };
+            let known = if text.is_some() { asked } else { 0 };
+            let end = end(true, asked, asked, answered, known);
+            if let Some(text) = text {
+                self.measure
+                    .said(&rule.measured(), run, pick.act, text.chars().count());
+            }
+            let spoke = text.filter(|_| pick.act == Act::Speak);
+            if let Some(text) = spoke {
+                let key = if rule.asked.is_some() {
+                    // The mark comes first, so no later call can read the
+                    // answer without it.
+                    self.mark.see();
+                    REFLEX_KEY
+                } else {
+                    NOTE_KEY
+                };
+                append(value, key, json!({"from": rule.reflex.name, "text": text}));
+            }
+            log(&rule.reflex.name, run, tool, pick.act, end, spoke, waited);
+        }
+    }
+}
+
+/// One line of the log for a rule that met a call. It holds no text and no
+/// subject, because a subject can be any text, such as a key.
+fn log(
+    reflex: &str,
+    run: &str,
+    tool: &str,
+    act: Act,
+    end: End,
+    added: Option<&String>,
+    waited: Duration,
+) {
+    tracing::info!(
+        reflex,
+        run,
+        tool,
+        act = act.word(),
+        end = end.word(),
+        added_bytes = added.map_or(0, String::len),
+        waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+        "a reflex met a call"
+    );
+}
+
+/// The tool of `ask` in `tools`. The reflex calls it with no policy
+/// between, so the tool must only read, and never the open web.
+fn asked(name: &str, ask: &Ask, tools: &[Arc<dyn Tool>]) -> Option<Arc<dyn Tool>> {
+    let found = tools.iter().find(|tool| {
+        tool.name() == ask.tool
+            && tool.effect() == ToolEffect::ReadOnly
+            && !NEVER_ASKED.contains(&tool.name())
+    });
+    if found.is_none() {
+        tracing::warn!(
+            reflex = name,
+            tool = ask.tool,
+            "a reflex asks a tool that is not here or does more than read, so it stays silent"
+        );
+    }
+    found.cloned()
+}
+
+/// The answer of `tool` to `input`, cut to [`MAX_ANSWER_CHARS`].
+async fn answer(tool: &dyn Tool, run: &str, input: serde_json::Map<String, Value>) -> Reply {
+    let ctx = ToolContext::new(RunId::new(run), "reflex");
+    let call = tool.execute(Value::Object(input), &ctx);
+    let text = match tokio::time::timeout(PATIENCE, call).await {
+        // An MCP tool gives its answer as a text.
+        Ok(Ok(Value::String(text))) => text,
+        Ok(Ok(Value::Null)) => String::new(),
+        Ok(Ok(value)) => value.to_string(),
+        Ok(Err(_)) | Err(_) => return Reply::Late,
+    };
+    let text: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(MAX_ANSWER_CHARS)
+        .collect();
+    if text.is_empty() {
+        Reply::Nothing
+    } else {
+        Reply::Text(text)
+    }
+}
+
+/// Adds `entry` to the list `key` of `value`, after what another reflex put
+/// there.
+fn append(value: &mut Value, key: &str, entry: Value) {
+    if let Some(fields) = value.as_object_mut() {
+        match fields.entry(key).or_insert_with(|| json!([])) {
+            Value::Array(list) => list.push(entry),
+            other => *other = json!([entry]),
+        }
+    }
+}
+
+/// A tool with the reflexes of a [`Book`].
+struct Reflexed {
+    inner: Arc<dyn Tool>,
+    book: Arc<Book>,
+    labels: Vec<String>,
 }
 
 impl std::fmt::Debug for Reflexed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Reflexed")
-            .field("index", &self.index)
+            .field("inner", &self.inner)
+            .field("book", &self.book)
             .finish_non_exhaustive()
     }
 }
 
-/// One line of the log: a call that the trigger met.
-struct Met<'a> {
-    run: &'a str,
-    project: &'a str,
-    /// What the reflex does in this op: it speaks, holds or rests.
-    act: Act,
-    /// The searches of files in the script.
-    searches: usize,
-    /// The names of code that they look for.
-    names: usize,
-    asked: usize,
-    end: End,
-    /// The names that the index knows. A name that it does not know stays
-    /// out of the log, because it can be any text, such as a key.
-    known: &'a [String],
-    added_bytes: usize,
-    /// How long the call waited for the index after it ended.
-    waited: Duration,
-}
-
-impl Met<'_> {
-    fn log(&self) {
-        tracing::info!(
-            reflex = "index",
-            run = self.run,
-            project = self.project,
-            act = match self.act {
-                Act::Speak => "speak",
-                Act::Hold => "hold",
-                Act::Rest => "rest",
-            },
-            searches = self.searches,
-            names = self.names,
-            asked = self.asked,
-            end = self.end.word(),
-            known = ?self.known,
-            added_bytes = self.added_bytes,
-            waited_ms = u64::try_from(self.waited.as_millis()).unwrap_or(u64::MAX),
-            "a reflex met a call"
-        );
-    }
-}
-
 impl Reflexed {
-    /// `inner`, the `run_code` of `projects`, with the answers of `index`
-    /// as `measure` lets them through.
-    #[must_use]
-    pub fn wrap(
-        inner: Arc<dyn Tool>,
-        projects: Arc<Projects>,
-        index: Arc<Index>,
-        measure: Measure,
-    ) -> Arc<dyn Tool> {
-        Arc::new(Self {
-            inner,
-            projects,
-            index,
-            measure,
-        })
-    }
-
-    /// The project and the repository of a call that searches the code of a
-    /// project, with its searches.
-    fn trigger(&self, input: &Value) -> Option<(&str, &str, Vec<Search>)> {
-        let text = |key: &str| input.get(key).and_then(Value::as_str);
-        if !matches!(text("runtime")?, "bash" | "sh") {
-            return None;
-        }
-        let project = self.projects.config.project(text("project")?)?;
-        let searches: Vec<Search> = moves::of_script(text("code")?)
-            .into_iter()
-            .filter_map(|act| match act {
-                Move::Searches(search) => Some(search),
-                _ => None,
-            })
-            .collect();
-        (!searches.is_empty()).then_some((&project.name, &project.repo, searches))
-    }
-
     async fn run(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
-        let Some((project, repo, searches)) = self.trigger(&input) else {
-            return self.inner.execute(input, ctx).await;
-        };
-        let mut names: Vec<String> = Vec::new();
-        for name in searches
-            .iter()
-            .filter(|search| search.in_code())
-            .flat_map(Search::symbols)
-        {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+        let tool = self.inner.name();
         let run = ctx.run_id.as_str();
-        let act = if names.is_empty() {
-            Act::Rest
-        } else {
-            self.measure.search(run)
-        };
-        // A held op asks too. So it waits as long as the others, and it
-        // counts only when there was a text to hold back.
-        let asked = if act == Act::Rest {
-            Vec::new()
-        } else {
-            self.index.fresh(run, repo, &names)
-        };
-        let count = asked.len();
-        let call = std::pin::pin!(self.inner.execute(input, ctx));
-        let ask = std::pin::pin!(self.index.ask(run, repo, asked.clone(), PATIENCE));
-        let (result, reply, waited) = together(call, ask).await;
-        let end = end(
-            result.is_ok(),
-            names.len(),
-            count,
-            reply.answered,
-            reply.known.len(),
-        );
-        if result.is_err() {
-            // No answer reached the run, so its next try can ask again.
-            for name in &asked {
-                self.index.forget(run, repo, name);
-            }
-        }
-        let mut added_bytes = 0;
-        let result = result.map(|mut value| {
-            if end == End::Added
-                && let Some(fields) = value.as_object_mut()
-            {
-                self.measure.said(run, act, reply.text.chars().count());
-                if act == Act::Hold {
-                    return value;
-                }
-                added_bytes = reply.text.len();
-                // The answer is outside text. The mark comes first, so no
-                // later call can read the text without it.
-                self.index.mark();
-                fields.insert(
-                    REFLEX_KEY.to_owned(),
-                    json!([{ "from": "index", "text": reply.text }]),
-                );
-            }
-            value
-        });
-        Met {
+        let made = moves::of_call(tool, &input);
+        let repo = input["project"]
+            .as_str()
+            .and_then(|project| self.book.repos.get(project))
+            .map(String::as_str);
+        let mut seen = Seen {
             run,
-            project,
-            act,
-            searches: searches.len(),
-            names: names.len(),
-            asked: count,
-            end,
-            known: &reply.known,
-            added_bytes,
-            waited,
+            moves: &made,
+            repo,
+            outcome: None,
+        };
+        self.book.aims(&seen);
+        let early = self.book.picks(&seen, 0);
+        let (result, replies, waited) = {
+            let call = std::pin::pin!(self.inner.execute(input, ctx));
+            let ask = std::pin::pin!(self.replies(run, &early));
+            together(call, ask).await
+        };
+        let mut value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                // No text reached the run, so its next try can get one.
+                for pick in &early {
+                    self.book.forget(run, pick);
+                }
+                return Err(error);
+            }
+        };
+        let count = early.len();
+        let mut picks: Vec<(Pick, Reply)> = early.into_iter().zip(replies).collect();
+        let outcome = moves::outcome(&value);
+        let mut waited = waited;
+        if outcome.is_some() {
+            seen.outcome = outcome.as_ref();
+            self.book.aims(&seen);
+            let late = self.book.picks(&seen, count);
+            let started = Instant::now();
+            let replies = self.replies(run, &late).await;
+            waited += started.elapsed();
+            picks.extend(late.into_iter().zip(replies));
         }
-        .log();
-        result
+        self.book.add(run, tool, &mut value, picks, waited);
+        Ok(value)
+    }
+
+    /// The reply of each pick, all asked at once. The questions stay in this
+    /// task, so a server gets the trace and the session of the call.
+    async fn replies(&self, run: &str, picks: &[Pick]) -> Vec<Reply> {
+        futures_util::future::join_all(picks.iter().map(|pick| self.book.reply(run, pick))).await
     }
 }
 
 /// Runs `call` and `ask` side by side. A call that fails does not wait for
-/// the answer. Returns how long the call waited for it after it ended.
-async fn together<T>(
+/// the answers. Returns how long the call waited for them after it ended.
+async fn together<T, R: Default>(
     mut call: impl Future<Output = Result<T, AgentError>> + Unpin,
-    mut ask: impl Future<Output = Reply> + Unpin,
-) -> (Result<T, AgentError>, Reply, Duration) {
+    mut ask: impl Future<Output = R> + Unpin,
+) -> (Result<T, AgentError>, R, Duration) {
     tokio::select! {
+        // An answer that is ready costs no wait, so it goes first.
+        biased;
+        reply = &mut ask => (call.await, reply, Duration::ZERO),
         result = &mut call => {
             if result.is_err() {
-                return (result, Reply::default(), Duration::ZERO);
+                return (result, R::default(), Duration::ZERO);
             }
             let ended = Instant::now();
             let reply = ask.await;
             (result, reply, ended.elapsed())
         }
-        reply = &mut ask => (call.await, reply, Duration::ZERO),
     }
 }
 
 impl Tool for Reflexed {
-    // The labels are those of the inner tool. `run_code` of a project Sprite
-    // already carries the outside-text label, which the answer needs too.
-    crate::tools::forward_tool!();
+    fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    crate::tools::forward_tool!(but labels);
 
     fn execute<'a>(
         &'a self,
@@ -248,6 +654,49 @@ impl Tool for Reflexed {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(self.run(input, ctx))
+    }
+}
+
+/// The policy `inner`, which also tells `book` of each skill that a run
+/// loads. The engine owns `load_skill`, so no wrapper of a tool sees it.
+#[derive(Debug)]
+pub struct Loads {
+    /// The policy that decides.
+    pub inner: Arc<dyn ToolPolicy>,
+    /// The book that counts the loads.
+    pub book: Arc<Book>,
+}
+
+impl Loads {
+    /// `policy` with the loads told to `book`, when there is one.
+    pub fn wrap(policy: Arc<dyn ToolPolicy>, book: Option<Arc<Book>>) -> Arc<dyn ToolPolicy> {
+        match book {
+            Some(book) => Arc::new(Self {
+                inner: policy,
+                book,
+            }),
+            None => policy,
+        }
+    }
+}
+
+impl ToolPolicy for Loads {
+    fn decide<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        tool: Option<&'a dyn Tool>,
+        info: &'a RunInfo,
+    ) -> BoxFuture<'a, ToolDecision> {
+        Box::pin(async move {
+            let decision = self.inner.decide(call, tool, info).await;
+            if call.name.as_str() == autumn_harvest_agent::skill::LOAD_SKILL_TOOL
+                && matches!(decision, ToolDecision::Allow)
+                && let Some(skill) = call.arguments["name"].as_str()
+            {
+                self.book.loaded(info.run_id.as_str(), skill);
+            }
+            decision
+        })
     }
 }
 

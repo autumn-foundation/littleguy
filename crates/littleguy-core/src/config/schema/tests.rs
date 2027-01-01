@@ -318,6 +318,12 @@ daily_runs = 10
 
 [telemetry]
 endpoint = "https://zerg.example.com/otlp"
+
+[[reflex]]
+name = "index"
+when = { move = "searches", symbol = true }
+then = { ask = { tool = "docs__look", with = { names = "{symbols}" } } }
+expect_none = { move = "searches", symbol = true }
 "#;
 
 /// A walk of a config against the schema.
@@ -387,7 +393,13 @@ impl Walk {
                     }
                 }
                 for (key, inner) in table {
-                    let property = &node["properties"][key];
+                    // A map names no key, and gives one schema for each.
+                    let named = &node["properties"][key];
+                    let property = if named.is_null() && node["additionalProperties"].is_object() {
+                        &node["additionalProperties"]
+                    } else {
+                        named
+                    };
                     self.visit(root, property, inner, &format!("{path}.{key}"));
                 }
             }

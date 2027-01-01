@@ -54,6 +54,15 @@ pub struct Standing {
     pub chars: u64,
 }
 
+/// The texts that one run got so far, held back or not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Texts {
+    /// The texts of this reflex.
+    pub own: u32,
+    /// The texts of every reflex.
+    pub all: u32,
+}
+
 impl SqliteStores {
     /// The standing of `version` of `reflex` at `now_ms`.
     ///
@@ -70,7 +79,7 @@ impl SqliteStores {
     }
 
     /// The standing of `version` of `reflex`, with the texts that `run` got
-    /// from it so far.
+    /// so far.
     ///
     /// # Errors
     ///
@@ -81,16 +90,20 @@ impl SqliteStores {
         version: u32,
         run: &str,
         now_ms: i64,
-    ) -> Result<(Standing, u32), AgentError> {
+    ) -> Result<(Standing, Texts), AgentError> {
         self.read(|conn| {
-            let texts = conn
-                .query_row(
-                    "SELECT texts FROM reflex_log WHERE run = ?1 AND reflex = ?2 AND version = ?3",
-                    params![run, reflex, version],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
+            let texts = conn.query_row(
+                "SELECT coalesce(sum(texts) FILTER (WHERE reflex = ?2 AND version = ?3), 0), \
+                        coalesce(sum(texts), 0) \
+                 FROM reflex_log WHERE run = ?1",
+                params![run, reflex, version],
+                |row| {
+                    Ok(Texts {
+                        own: row.get(0)?,
+                        all: row.get(1)?,
+                    })
+                },
+            )?;
             Ok((standing(conn, reflex, version, now_ms)?, texts))
         })
     }
@@ -255,7 +268,7 @@ mod tests {
 
         let settled = 1_000 + SETTLE_MS;
         let (standing, texts) = stores.reflex_in_run("index", 1, "a", settled).unwrap();
-        assert_eq!(texts, 2);
+        assert_eq!(texts, Texts { own: 2, all: 2 });
         assert_eq!(standing.young, 0);
         assert_eq!(
             standing.arms,
@@ -268,7 +281,8 @@ mod tests {
         );
         // A new text starts a new measure.
         let (next, texts) = stores.reflex_in_run("index", 2, "a", settled).unwrap();
-        assert_eq!((next, texts), (Standing::default(), 0));
+        assert_eq!(next, Standing::default());
+        assert_eq!(texts, Texts { own: 0, all: 2 });
     }
 
     #[test]
@@ -313,7 +327,7 @@ mod tests {
             })
             .unwrap();
         stores.record_reflex(&said("new", false, 1)).unwrap();
-        let texts = |run| stores.reflex_in_run("index", 1, run, 0).unwrap().1;
+        let texts = |run| stores.reflex_in_run("index", 1, run, 0).unwrap().1.own;
         assert_eq!((texts("old"), texts("new")), (0, 1));
     }
 }

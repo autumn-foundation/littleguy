@@ -1,14 +1,14 @@
 //! What a tool call does, read from its text alone (ADR
-//! `a-code-search-asks-the-index`).
+//! `a-reflex-answers-a-move`).
 //!
 //! A shell script can do anything, so the name `run_code` says little. This
-//! module reads a script and lists its [`Move`]s, the acts that a reflex can
-//! answer. It knows no source of answers, such as the index: a reflex picks
-//! the moves that it answers.
+//! module reads a call and lists its [`Move`]s, the acts that a reflex can
+//! answer: a search, a read, an edit, a command. It knows no source of
+//! answers, such as an index: a reflex picks the moves that it answers.
 //!
-//! The one move today is a search of files with `grep`, `rg` or `git grep`.
-//! A `grep` that filters the output of another command searches no file, so
-//! it is no move.
+//! A search is `grep_files`, or `grep`, `rg` or `git grep` in a script. A
+//! `grep` that filters the output of another command searches no file, so
+//! it is only a command.
 //!
 //! The reader is not a shell. It follows quotes, comments, pipes,
 //! redirections and here-documents, and expands nothing. A script that it
@@ -18,6 +18,7 @@
 mod shell;
 mod symbol;
 
+use serde_json::Value;
 use shell::Command;
 
 /// One act of a tool call.
@@ -26,6 +27,86 @@ use shell::Command;
 pub enum Move {
     /// It searches files for a pattern.
     Searches(Search),
+    /// It reads this file or folder.
+    Reads(String),
+    /// It changes this file.
+    Edits(String),
+    /// It runs this command: its words, with one space between them.
+    Runs(String),
+    /// It calls this tool.
+    Calls(String),
+}
+
+/// The tools that take a shell script in `code`.
+const SCRIPT_TOOLS: [&str; 2] = ["run_code", "start_job"];
+
+/// The moves of a call of `tool` with `input`, in its order. Each call is
+/// at least the move [`Move::Calls`].
+#[must_use]
+pub fn of_call(tool: &str, input: &Value) -> Vec<Move> {
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let mut moves = vec![Move::Calls(tool.to_owned())];
+    match tool {
+        "grep_files" => moves.extend(text("pattern").map(|pattern| {
+            Move::Searches(Search {
+                patterns: vec![pattern.to_owned()],
+                paths: text("path").map(str::to_owned).into_iter().collect(),
+            })
+        })),
+        "read_file" | "project_read" | "editor_read" => {
+            moves.extend(text("path").map(|path| Move::Reads(path.to_owned())));
+        }
+        "write_file" | "delete_file" | "editor_edit" => {
+            moves.extend(text("path").map(|path| Move::Edits(path.to_owned())));
+        }
+        "project_edit" => {
+            let edits = input.get("edits").and_then(Value::as_array);
+            for path in edits.into_iter().flatten().filter_map(|edit| {
+                let path = edit.get("path")?.as_str()?;
+                Some(Move::Edits(path.to_owned()))
+            }) {
+                if !moves.contains(&path) {
+                    moves.push(path);
+                }
+            }
+        }
+        _ if SCRIPT_TOOLS.contains(&tool) && matches!(text("runtime"), Some("bash" | "sh")) => {
+            moves.extend(text("code").map(of_script).unwrap_or_default());
+        }
+        _ => {}
+    }
+    moves
+}
+
+/// How a script ended, read from the result of its call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Whether it failed: an exit code that is not zero, a signal or a
+    /// timeout. A script such as `cargo test | tail` hides a failure.
+    pub failed: bool,
+    /// What it printed: `stdout`, then `stderr`.
+    pub output: String,
+}
+
+/// The outcome in `result`, or `None` when it is not the result of a
+/// script. The local sandbox gives a `status`, and a run on another
+/// host gives an `exit_code`.
+#[must_use]
+pub fn outcome(result: &Value) -> Option<Outcome> {
+    let failed = if let Some(code) = result.get("exit_code") {
+        code.as_i64() != Some(0) || result["timed_out"] == true
+    } else {
+        let status = result.get("status")?;
+        let kind = status.get("kind")?.as_str()?;
+        kind != "exited" || status["code"].as_i64() != Some(0)
+    };
+    let stream = |key: &str| result[key].as_str().unwrap_or_default();
+    let mut output = stream("stdout").to_owned();
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(stream("stderr"));
+    Some(Outcome { failed, output })
 }
 
 /// A search of files.
@@ -74,13 +155,17 @@ impl Search {
     }
 }
 
-/// The moves of a shell script, in its order.
+/// The moves of a shell script, in its order. Each command is a
+/// [`Move::Runs`], and a command that searches files is a
+/// [`Move::Searches`] too.
 #[must_use]
 pub fn of_script(script: &str) -> Vec<Move> {
     shell::commands(script)
         .iter()
-        .filter_map(search)
-        .map(Move::Searches)
+        .flat_map(|command| {
+            let runs = Move::Runs(command.words.join(" "));
+            std::iter::once(runs).chain(search(command).map(Move::Searches))
+        })
         .collect()
 }
 

@@ -1424,11 +1424,45 @@ impl Kit {
                     waker: self.thread_bell(),
                 }),
             #[cfg(feature = "index-reflex")]
-            index: crate::reflexes::index::Index::of(tools, &self.untrusted).map(Arc::new),
+            index: crate::reflexes::index::Index::of(tools, &self.untrusted)
+                .filter(|_| super::reflexes::index_is_built_in(&config.reflex))
+                .map(Arc::new),
             #[cfg(feature = "index-reflex")]
             measure: crate::reflexes::measure::Measure::new(self.stores.clone()),
+            #[cfg(feature = "reflexes")]
+            book: None,
             live: Arc::clone(&self.live),
         }
+    }
+
+    /// The reflexes of `config` over `tools`, before the catalog hides any
+    /// (ADR `a-reflex-answers-a-move`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store, which holds their switches,
+    /// does not open.
+    #[cfg(feature = "reflexes")]
+    fn reflexes(
+        &mut self,
+        config: &Config,
+        tools: &[Arc<dyn autumn_harvest_agent::Tool>],
+    ) -> Result<Option<Arc<crate::reflexes::Book>>> {
+        if config.reflex.is_empty() {
+            return Ok(None);
+        }
+        let measure = crate::reflexes::measure::Measure::new(Some(self.stores()?));
+        let repos = config
+            .projects
+            .iter()
+            .flat_map(|projects| &projects.projects)
+            .map(|project| (project.name.clone(), project.repo.clone()))
+            .collect();
+        let book =
+            crate::reflexes::Book::new(&config.reflex, tools, repos, measure, &self.untrusted);
+        #[cfg(feature = "skills")]
+        let book = book.map(|book| book.with_skills(&self.skills_dir));
+        Ok(book.map(Arc::new))
     }
 
     /// Sets the configured block sizes, for new scopes and the stored ones.
@@ -1551,9 +1585,21 @@ impl Kit {
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
+        #[cfg(feature = "reflexes")]
+        let book = self.reflexes(config, tools.all())?;
         let guard = approvals
             .is_some()
             .then(|| self.guard(config, flow, runtime, always, tools.all()));
+        // The guard adds `run_code` after the other tools.
+        #[cfg(feature = "reflexes")]
+        let guard = guard.map(|guard| crate::guard::Guard {
+            book: book.clone(),
+            ..guard
+        });
+        // The reflexes wrap the tools before the catalog, so a call through
+        // a meta tool gets them too.
+        #[cfg(feature = "reflexes")]
+        let tools = tools.reflexed(book.as_ref());
         let approver = config.approvals.approver.clone();
         // The main chat warns once for the threads too.
         if !self.is_seated() {

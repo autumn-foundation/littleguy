@@ -42,8 +42,18 @@ use littleguy_tools::{FetchTool, SearchTool};
 /// - `confinement` and `builtin`. Each returns a sealed marker that binds
 ///   the concrete type. A forwarded marker grants nothing, so the default
 ///   `None` says the same.
+///
+/// `forward_tool!(but labels)` leaves out the labels, for a wrapper whose
+/// result can hold the text of another tool.
 macro_rules! forward_tool {
     () => {
+        fn labels(&self) -> &[String] {
+            self.inner.labels()
+        }
+
+        $crate::tools::forward_tool!(but labels);
+    };
+    (but labels) => {
         fn name(&self) -> &str {
             self.inner.name()
         }
@@ -58,10 +68,6 @@ macro_rules! forward_tool {
 
         fn effect(&self) -> autumn_harvest_agent::ToolEffect {
             self.inner.effect()
-        }
-
-        fn labels(&self) -> &[String] {
-            self.inner.labels()
         }
 
         fn interruptible(&self) -> bool {
@@ -407,6 +413,10 @@ pub struct Tools {
     /// `a-repository-brings-its-rules`).
     #[cfg(feature = "house-rules")]
     house_rules: Option<Arc<crate::projects::house_rules::HouseRules>>,
+    /// The reflexes of the config. The policy tells them which skills a run
+    /// loads.
+    #[cfg(feature = "reflexes")]
+    reflexes: Option<Arc<crate::reflexes::Book>>,
 }
 
 impl Tools {
@@ -446,6 +456,8 @@ impl Tools {
             catalog: None,
             #[cfg(feature = "house-rules")]
             house_rules: None,
+            #[cfg(feature = "reflexes")]
+            reflexes: None,
         }
     }
 
@@ -535,6 +547,25 @@ impl Tools {
             .map(|tool| crate::purpose::Purposed::wrap(tool, goals))
             .collect();
         self
+    }
+
+    /// Each tool, with the reflexes of `book` that can answer it (ADR
+    /// `a-reflex-answers-a-move`).
+    #[cfg(feature = "reflexes")]
+    #[must_use]
+    pub fn reflexed(mut self, book: Option<&Arc<crate::reflexes::Book>>) -> Self {
+        if let Some(book) = book {
+            self.list = self.list.into_iter().map(|tool| book.wrap(tool)).collect();
+            self.reflexes = Some(Arc::clone(book));
+        }
+        self
+    }
+
+    /// The reflexes of the config, when it has some.
+    #[cfg(feature = "reflexes")]
+    #[must_use]
+    pub fn reflexes(&self) -> Option<Arc<crate::reflexes::Book>> {
+        self.reflexes.clone()
     }
 
     /// The catalog of the meta tools, when the catalog is on.

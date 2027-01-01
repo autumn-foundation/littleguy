@@ -51,6 +51,7 @@ cargo xtask profile daemon --messages 300 --restart # only the next start
 cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
 cargo xtask profile daemon --pushes 3              # an agent that edits and pushes a project
 cargo xtask profile daemon --messages 45 --recalls 10 # only the searches of the memory
+cargo xtask profile daemon --idle 30 --skills 30   # the idle tick of an agent with skills
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -112,6 +113,10 @@ search brings their mirror level first. A search runs on more than one
 thread, so the harness dumps the counts before and after the searches, and
 the profile holds only the searches. The summary prints the cost of one. One
 search before the count embeds the skills.
+
+With `--skills N` the agent keeps N skills of about 3 KB, as an agent of
+zerg does. Add `--idle`: each tick looks at the skills folder, and the
+summary prints the cost of one look.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -386,3 +391,23 @@ and no search reads it. The store now leaves it out (ADR
 
 What is left is spread out: the strings of the nodes, and the read of the
 skills folder, which each search does.
+
+### The look at the skills folder
+
+The run of 2027-01-01 gave the idle daemon skills, which no idle run had
+before. Each tick looks at the folder, to learn whether a skill changed. The
+look sorted the files by `Path`, and a compare of two paths walks each of
+their parts. That sort was two thirds of the look. It now compares the bytes.
+A read of a skill also split its body into lines and joined them again. It now
+copies the body whole. The numbers are for 30 skills.
+
+| Path | Before | After |
+|---|---|---|
+| One look at the folder | 142,841 | 56,242 (-61%) |
+| One idle second of the whole daemon | 320,793 | 232,168 (-27.6%) |
+| One search of the memory, 45 messages | 2,363,989 | 1,948,033 (-17.6%) |
+
+The idle second is the mean of 20 quiet seconds, between `callgrind_control
+-z` and `-d`. The tick of the harness also holds the busy ticks around the
+messages, so compare its `skills look` line. What is left of a look is one
+`statx` for each skill, over a quarter of the syscalls of an idle second.

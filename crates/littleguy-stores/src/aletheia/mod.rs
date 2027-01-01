@@ -209,6 +209,8 @@ pub struct AletheiaStores {
     /// The lock of each write. It also holds the episode log that the
     /// store wrote last, for the next change of that log.
     writer: tokio::sync::Mutex<Option<Written>>,
+    /// Shared by recall, connect and skill discovery, including after reload.
+    refresh: tokio::sync::Mutex<()>,
     /// The background fill of the vectors that wait.
     filler: fill::Filler,
     template: Mutex<Vec<MemoryBlock>>,
@@ -422,7 +424,7 @@ fn now() -> Result<AletheiaTime, AletheiaDbError> {
 }
 
 /// The time now, in epoch milliseconds.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -697,6 +699,7 @@ impl AletheiaStores {
             open_millis,
             embedder,
             writer: tokio::sync::Mutex::new(None),
+            refresh: tokio::sync::Mutex::new(()),
             filler: fill::Filler::default(),
             template: Mutex::new(MemoryBlock::defaults()),
             history_from_ms: AtomicI64::new(NO_HISTORY),

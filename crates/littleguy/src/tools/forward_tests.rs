@@ -215,6 +215,30 @@ fn wrappings(inner: &Arc<Declares>) -> Vec<(&'static str, Arc<dyn Tool>)> {
             Box::new(move |tool| crate::watched::Watched::wrap(tool, &live))
         }),
         ("spanned", Box::new(crate::telemetry::SpannedTool::wrap)),
+        #[cfg(feature = "reflexes")]
+        ("reflexed", {
+            let config = littleguy_core::Config::parse(
+                "owner = 'mark'\n[[reflex]]\nname = 'a'\n\
+                 when = { move = 'calls', tool = 'declares' }\n\
+                 then = { say = 'hi' }\nexpect = { move = 'runs' }",
+            )
+            .unwrap();
+            let book = Arc::new(
+                crate::reflexes::Book::new(
+                    &config.reflex,
+                    &[],
+                    std::collections::BTreeMap::new(),
+                    crate::reflexes::measure::Measure::new(None),
+                    &Arc::default(),
+                )
+                .unwrap(),
+            );
+            Box::new(move |tool| {
+                let wrapped = book.wrap(Arc::clone(&tool));
+                assert!(!Arc::ptr_eq(&wrapped, &tool), "the rule meets the tool");
+                wrapped
+            })
+        }),
         #[cfg(feature = "research")]
         ("source files", {
             let files = crate::source_files::Files::new(

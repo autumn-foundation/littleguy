@@ -11,13 +11,23 @@ use std::path::{Path, PathBuf};
 
 use smop::prelude::*;
 
-/// The skills of the agent. A search first brings the mirror of the skills
-/// in the memory level with their folder.
+/// The skills of an agent that searches. A search first brings the mirror
+/// of the skills in the memory level with their folder.
 const SKILLS: u32 = 30;
 
-/// Writes the skills of the agent under `home`, about 3 KB each.
-pub fn add_skills(home: &Path) -> Result<()> {
-    for n in 0..SKILLS {
+/// How many skills the agent of a run with `--skills asked` and
+/// `--recalls recalls` keeps.
+pub const fn skills(asked: u32, recalls: u32) -> u32 {
+    if asked == 0 && recalls > 0 {
+        SKILLS
+    } else {
+        asked
+    }
+}
+
+/// Writes `count` skills of the agent under `home`, about 3 KB each.
+pub fn add_skills(home: &Path, count: u32) -> Result<()> {
+    for n in 0..count {
         let folder = home.join("skills").join(format!("job-{n}"));
         fs::create_dir_all(&folder)?;
         let mut text = format!(
@@ -114,9 +124,17 @@ mod tests {
     }
 
     #[test]
+    fn a_search_run_has_skills_and_another_has_the_ones_it_asks_for() {
+        assert_eq!(skills(0, 0), 0);
+        assert_eq!(skills(0, 10), SKILLS);
+        assert_eq!(skills(4, 10), 4);
+        assert_eq!(skills(60, 0), 60);
+    }
+
+    #[test]
     fn each_skill_has_a_file_with_its_name() -> Result<()> {
         let home = tempfile::tempdir()?;
-        add_skills(home.path())?;
+        add_skills(home.path(), SKILLS)?;
         let text = fs::read_string(home.path().join("skills/job-29/SKILL.md"))?;
         assert!(text.starts_with("---\nname: job-29\n"), "{text}");
         Ok(())

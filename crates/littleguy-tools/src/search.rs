@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use littleguy_core::refusal::{as_refusal, refused};
 use serde_json::{Value, json};
 
 use crate::{refuse, text_field, tls};
@@ -159,9 +160,9 @@ impl Tool for SearchTool {
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
-            let query = text_field(&input, "query")?;
+            let query = text_field(&input, "query").map_err(as_refusal)?;
             if query.trim().is_empty() {
-                return Err(refuse("the query is empty"));
+                return Err(refused("the query is empty"));
             }
             let count =
                 littleguy_core::tool_args::whole_u64(&input["count"]).unwrap_or(DEFAULT_COUNT);

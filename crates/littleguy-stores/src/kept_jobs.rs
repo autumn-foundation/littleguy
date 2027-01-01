@@ -3,12 +3,14 @@
 //!
 //! Such a job runs on another Sprite, so it outlives a restart of `lg`. A
 //! row here lets the next daemon find it again and tell the assistant when
-//! it ends. The row goes with the end of the job.
+//! it ends. The running row goes then. A separate table keeps the latest
+//! results so a wake can read them without starting another poll.
 
 use std::fmt;
 
 use autumn_harvest_agent::AgentError;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
 
 use super::SqliteStores;
 
@@ -77,7 +79,49 @@ pub struct KeptJob {
     pub started_ms: i64,
 }
 
+/// How many ended jobs the registry and the result cache each keep.
+pub const KEPT_ENDED: usize = 32;
+
 impl SqliteStores {
+    /// Saves the bounded status `view` before booking the wake for `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn save_job_result(&self, id: &JobId, view: &Value) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO job_results (job, result) VALUES (?1, ?2)",
+                params![id.as_str(), super::encode(view)?],
+            )?;
+            tx.execute(
+                "DELETE FROM job_results WHERE id <= \
+                 (SELECT id FROM job_results ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+                 /* scan: the newest KEPT_ENDED + 1 rows, in id order */",
+                params![i64::try_from(KEPT_ENDED).unwrap_or(i64::MAX)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The saved status of `id`, if it still fits in the cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails or the result is unreadable.
+    pub fn job_result(&self, id: &JobId) -> Result<Option<Value>, AgentError> {
+        self.read(|conn| {
+            let result: Option<String> = conn
+                .query_row(
+                    "SELECT result FROM job_results WHERE job = ?1",
+                    params![id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            result.as_deref().map(super::decode).transpose()
+        })
+    }
+
     /// Keeps `job` until [`Self::forget_job`]. A second call changes nothing.
     ///
     /// # Errors
@@ -145,6 +189,23 @@ impl SqliteStores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_keeps_only_the_latest_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.db");
+        let stores = SqliteStores::open(&path).unwrap();
+        let id = |n: usize| JobId::new(format!("job-{n}"));
+        let view = serde_json::json!({"exit_code": 101, "stdout": "test failed"});
+        for n in 0..=KEPT_ENDED {
+            stores.save_job_result(&id(n), &view).unwrap();
+        }
+        drop(stores);
+        let stores = SqliteStores::open(&path).unwrap();
+        assert_eq!(stores.job_result(&id(0)).unwrap(), None);
+        assert_eq!(stores.job_result(&id(1)).unwrap(), Some(view));
+        assert_eq!(stores.kept_jobs().unwrap(), Vec::<KeptJob>::new());
+    }
 
     #[test]
     fn a_running_job_stays_until_its_end() {

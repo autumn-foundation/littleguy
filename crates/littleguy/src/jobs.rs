@@ -35,7 +35,7 @@ use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
 use base64::Engine as _;
 use jiff::Timestamp;
 use littleguy_core::call_key;
-pub use littleguy_stores::kept_jobs::JobId;
+pub use littleguy_stores::kept_jobs::{JobId, KEPT_ENDED};
 #[cfg(feature = "project-sprite")]
 use littleguy_stores::{SqliteStores, kept_jobs::KeptJob};
 use serde::Deserialize;
@@ -67,9 +67,6 @@ pub const NO_ALERT: &str = "Call job_wait to wait for it, or do other work and l
 
 /// The characters of the end of each stream that a status shows.
 pub const TAIL_CHARS: usize = 16 * 1024;
-
-/// The ended jobs that the registry keeps. The oldest one goes first.
-pub const KEPT_ENDED: usize = 32;
 
 /// Books and cancels the wake that tells a conversation that a job ended.
 pub trait Waker: Send + Sync + fmt::Debug {
@@ -676,14 +673,30 @@ impl Jobs {
     /// Books the wake at the end of the job `id`, unless a status or a wait
     /// showed the end.
     fn tell(&self, id: &JobId, key: &str, bell: Option<Arc<dyn Waker>>, about: &str) {
-        let seen = lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen);
-        if seen {
-            return;
-        }
-        let bell = bell.or_else(|| self.waker());
-        let Some(bell) = bell else {
+        let Some(bell) = bell.or_else(|| self.waker()) else {
             return;
         };
+        let registry = lock(&self.registry);
+        let Some(job) = registry.jobs.get(id) else {
+            return;
+        };
+        if job.seen {
+            return;
+        }
+        // A side thread can run as soon as book sends the message. Save the
+        // result first, but never hold the registry lock across a store call.
+        #[cfg(feature = "project-sprite")]
+        let result = job
+            .project
+            .as_ref()
+            .map(|_| view(id.as_str(), job, job.end.borrow().as_ref(), now_ms()));
+        drop(registry);
+        #[cfg(feature = "project-sprite")]
+        if let (Some(stores), Some(result)) = (self.stores.get(), result)
+            && let Err(error) = stores.save_job_result(id, &result)
+        {
+            tracing::warn!(%error, job = %id, "a restart will lose this result");
+        }
         let wake = bell
             .book(
                 &format!("{}{key}", littleguy_stores::kept_jobs::END_KEY),
@@ -709,16 +722,24 @@ impl Jobs {
     }
 
     /// The view of the job `id`. A view that shows the end cancels its
-    /// wake.
+    /// wake in this registry. An older result has no live wake handle.
     ///
     /// # Errors
     ///
-    /// Returns a refusal for an id that the registry does not hold.
+    /// Returns a refusal for an unknown id, or an error if the lookup fails.
     pub fn status(&self, id: &str) -> Result<Value, AgentError> {
+        let key = JobId::new(id);
         let mut registry = lock(&self.registry);
-        let Some(job) = registry.jobs.get_mut(&JobId::new(id)) else {
+        let Some(job) = registry.jobs.get_mut(&key) else {
+            drop(registry);
+            #[cfg(feature = "project-sprite")]
+            if let Some(stores) = self.stores.get()
+                && let Some(result) = stores.job_result(&key)?
+            {
+                return Ok(result);
+            }
             return Err(refuse(format!(
-                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
+                "no job `{id}`. A restart of lg drops sandbox jobs. Old results expire. \
                  job_status with no id lists the jobs"
             )));
         };
@@ -774,17 +795,14 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a refusal for an id that the registry does not hold.
+    /// Returns a refusal for an unknown id, or an error if the lookup fails.
     pub async fn wait(&self, id: &str, wait: Duration) -> Result<Value, AgentError> {
         let end = lock(&self.registry)
             .jobs
             .get(&JobId::new(id))
             .map(|job| job.end.clone());
         let Some(mut end) = end else {
-            return Err(refuse(format!(
-                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
-                 job_status with no id lists the jobs"
-            )));
+            return self.status(id);
         };
         // A closed channel means that the job task is gone, so the status
         // that follows says what is known.

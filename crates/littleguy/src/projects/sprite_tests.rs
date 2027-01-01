@@ -2313,6 +2313,16 @@ mod jobs {
         assert!(about.contains(".lg-runs/ab.log"), "{about}");
         #[cfg(feature = "subthreads")]
         assert!(about.contains("side thread #3"), "{about}");
+
+        // A restart after booking must not poll again or lose the output.
+        let third = registry();
+        resume_at(&third, &projects, |_| Starter::default(), PACE);
+        let view = third.status(id.as_str()).unwrap();
+        assert_eq!(view["state"], "ended");
+        assert_eq!(view["stdout"], "ok\n");
+        assert_eq!(view["exit_code"], 0);
+        assert_eq!(view["log"], "/home/sprite/.lg-runs/ab.log");
+        assert_eq!(third.wait(id.as_str(), Duration::ZERO).await.unwrap(), view);
     }
 
     /// The bell of a side thread, which records each end.

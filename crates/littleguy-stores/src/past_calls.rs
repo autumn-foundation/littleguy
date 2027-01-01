@@ -9,7 +9,8 @@
 //! reads the inputs, and the caller asks for the results that it needs.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::{Connection, params};
@@ -100,8 +101,8 @@ const WALK: &str = "\
 /// Hands each task of the agent `id` that called a tool to `each`, newest
 /// first.
 ///
-/// It stops at `until` and leaves out the task that it did not read to its
-/// start. Returns whether it read every task that the file keeps. A file
+/// It stops at `until`, also in the middle of a statement, and leaves out the
+/// task that it did not read to its start. Returns whether it read every task that the file keeps. A file
 /// with no run has none.
 ///
 /// # Errors
@@ -119,34 +120,80 @@ pub fn walk(
         return Ok(true);
     }
     db.read(read_error, |conn| {
-        let mut statement = conn.prepare_cached(WALK).map_err(|e| read_error(&e))?;
-        let mut rows = statement
-            .query(params![workflow, id])
-            .map_err(|e| read_error(&e))?;
-        let mut now: Option<(String, Task<'_>)> = None;
-        while let Some(row) = rows.next().map_err(|e| read_error(&e))? {
-            let (exec, run, call) = read(row).map_err(|e| read_error(&e))?;
-            if let Some((of, task)) = &mut now
-                && *of == run
-                && task.exec == exec
-            {
-                task.calls.push(call);
-            } else {
-                if let Some((_, task)) = now.take() {
-                    each(&in_order(task))?;
-                }
-                let calls = vec![call];
-                now = Some((run, Task { conn, exec, calls }));
-            }
-            if Instant::now() >= until {
-                return Ok(false);
-            }
+        let (read, stopped) =
+            until_then(conn, until, || tasks(conn, workflow, id, until, &mut each));
+        // A statement that the limit stopped fails, and that is no fault.
+        match read {
+            Err(_) if stopped => Ok(false),
+            read => read,
         }
-        if let Some((_, task)) = now {
+    })
+}
+
+/// Runs `read`, and interrupts the statements of `conn` at `until`. Returns
+/// whether it did.
+///
+/// One step of a statement can pass many rows, and one result can sit in a
+/// long run. So a check between two rows holds no limit.
+fn until_then<T>(conn: &Connection, until: Instant, read: impl FnOnce() -> T) -> (T, bool) {
+    let handle = conn.get_interrupt_handle();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let clock = scope.spawn(move || {
+            // An interrupt between two statements stops neither, so it goes
+            // again until the read ends.
+            let mut left = until.saturating_duration_since(Instant::now());
+            let mut stopped = false;
+            while wait.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                handle.interrupt();
+                stopped = true;
+                left = Duration::from_millis(5);
+            }
+            stopped
+        });
+        let answer = read();
+        // The clock ends before the connection goes back, so it never stops
+        // the next read.
+        drop(done);
+        (answer, clock.join().unwrap_or(true))
+    })
+}
+
+/// Hands each task of [`walk`] to `each`. Returns whether it read them all.
+fn tasks(
+    conn: &Connection,
+    workflow: &str,
+    id: &str,
+    until: Instant,
+    each: &mut impl FnMut(&Task<'_>) -> Result<(), AgentError>,
+) -> Result<bool, AgentError> {
+    let mut statement = conn.prepare_cached(WALK).map_err(|e| read_error(&e))?;
+    let mut rows = statement
+        .query(params![workflow, id])
+        .map_err(|e| read_error(&e))?;
+    let mut now: Option<(String, Task<'_>)> = None;
+    while let Some(row) = rows.next().map_err(|e| read_error(&e))? {
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        let (exec, run, call) = read(row).map_err(|e| read_error(&e))?;
+        if let Some((of, task)) = &mut now
+            && *of == run
+            && task.exec == exec
+        {
+            task.calls.push(call);
+            continue;
+        }
+        if let Some((_, task)) = now.take() {
             each(&in_order(task))?;
         }
-        Ok(true)
-    })
+        let calls = vec![call];
+        now = Some((run, Task { conn, exec, calls }));
+    }
+    if let Some((_, task)) = now {
+        each(&in_order(task))?;
+    }
+    Ok(true)
 }
 
 /// The task with its calls from the first to the last.

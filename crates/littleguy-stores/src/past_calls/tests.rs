@@ -112,3 +112,40 @@ fn a_task_gives_the_results_that_the_caller_asks_for() {
     .unwrap();
     assert_eq!(seen, 1);
 }
+
+#[test]
+fn the_limit_stops_a_statement_that_gives_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = database(dir.path(), &[("e1", "me")]);
+    call(&conn, 1, "e1", "r1", None);
+    let reads = crate::runtime_reads::RuntimeReads::new(&db);
+    let mut seen = 0;
+    let soon = Instant::now() + Duration::from_secs(1);
+    let whole = walk(&reads, "agent", "me", soon, |task| {
+        seen += 1;
+        task.conn
+            .query_row(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
+                 SELECT count(*) FROM n",
+                [],
+                |_| Ok(()),
+            )
+            .map_err(|e| read_error(&e))
+    })
+    .unwrap();
+    assert_eq!((seen, whole), (1, false));
+    // The next read on the same connection runs to its end.
+    let late = Instant::now() + Duration::from_secs(60);
+    assert!(walk(&reads, "agent", "me", late, |_| Ok(())).unwrap());
+}
+
+#[test]
+fn an_error_before_the_limit_stays_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = database(dir.path(), &[("e1", "me")]);
+    call(&conn, 1, "e1", "r1", None);
+    let late = Instant::now() + Duration::from_secs(60);
+    let fail = |_: &Task<'_>| Err(AgentError::new(ErrorKind::Tool, "broken"));
+    let error = walk(&db, "agent", "me", late, fail).unwrap_err();
+    assert!(error.to_string().contains("broken"));
+}

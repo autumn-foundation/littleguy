@@ -9638,9 +9638,9 @@ mod tests {
         };
         let refused = daemon.handle_request(UID, add("[[reflex]")).await;
         let Response::Error { message } = refused else {
-            panic!("a wrong block was taken: {refused:?}");
+            panic!("a wrong block was taken");
         };
-        assert!(message.contains("`reflexes` block"), "{message}");
+        assert!(message.contains("`reflexes` block"));
 
         let block = "[[reflex]]\nname = 'linker'\nwhen = { move = 'fails' }";
         daemon.handle_request(UID, add(block)).await;
@@ -9654,7 +9654,7 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(answer, Response::Noted { .. }), "{answer:?}");
+        assert!(matches!(answer, Response::Noted { .. }));
 
         let retire = Request::RetireSkill {
             name: String::from("fix-linking"),

@@ -1152,22 +1152,24 @@ impl Kit {
         self.is_seated() || (cfg!(feature = "followups") && config.tools.plans)
     }
 
-    /// Whether a project has a project Sprite, where a job runs with no
-    /// `[jobs]` section.
-    #[cfg(feature = "jobs")]
-    #[cfg_attr(
-        not(feature = "project-sprite"),
-        expect(clippy::unused_self, reason = "this build has no project Sprites")
-    )]
+    /// A configured Sprite can run jobs. Saved results remain readable
+    /// even after the last Sprite is removed.
+    #[cfg(all(feature = "jobs", feature = "project-sprite"))]
     fn jobs_on_sprites(&mut self) -> bool {
-        #[cfg(feature = "project-sprite")]
-        let sprites = self.sprite_projects.is_some()
-            || self
-                .stores()
-                .is_ok_and(|stores| stores.has_job_results().unwrap_or(false));
-        #[cfg(not(feature = "project-sprite"))]
-        let sprites = false;
-        sprites
+        // Probing for old results must not create a fresh memory file.
+        self.sprite_projects.is_some()
+            || ((self.stores.is_some()
+                || self.tenant.is_some()
+                || crate::memory::path_for(&self.db).is_file())
+                && self
+                    .stores()
+                    .is_ok_and(|stores| stores.has_job_results().unwrap_or(false)))
+    }
+
+    #[cfg(all(feature = "jobs", not(feature = "project-sprite")))]
+    #[expect(clippy::unused_self, reason = "this build has no project Sprites")]
+    const fn jobs_on_sprites(&self) -> bool {
+        false
     }
 
     /// The background jobs of `config`, when it has a `[jobs]` section and

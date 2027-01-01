@@ -101,16 +101,17 @@ async fn bring_workspace(
 }
 
 /// Copies the files of another database in the folder of `db` aside. The
-/// first write of an assistant with no head deletes each older snapshot. One
+/// next write deletes older snapshots, even when we have a head. One
 /// that its run did not record can be the only copy of those files.
 async fn spare_others(
     db: &Path,
     scope: &str,
+    head: Option<&WorkspaceRef>,
     codecs: PayloadCodecs,
     ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
 ) -> Result<()> {
     let folder = crate::tools::workspace_for(db);
-    if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, ours).await? {
+    if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, head, ours).await? {
         let store = crate::workspace_blobs::reader(folder.clone(), codecs);
         keep_aside(&store, scope, &folder, newest).await?;
     }
@@ -149,16 +150,14 @@ impl Daemon {
             if alone {
                 return true;
             }
-            if known.head.is_none() {
-                let spared = spare_others(&db, &scope, codecs, &ours).await;
-                hold.set(spared.is_err());
-                if let Err(error) = spared {
-                    tracing::error!(
-                        error = %format!("{error:#}"),
-                        "the workspace files of another database have no copy, so the \
-                         workspace takes no write"
-                    );
-                }
+            let spared = spare_others(&db, &scope, known.head, codecs, &ours).await;
+            hold.set(spared.is_err());
+            if let Err(error) = spared {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "the workspace files of another database have no copy, so the \
+                     workspace takes no write"
+                );
             }
             let looked = bring_workspace(&db, &scope, known, &ours).await;
             if let Err(error) = &looked {

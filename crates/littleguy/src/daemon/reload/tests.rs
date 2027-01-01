@@ -109,6 +109,10 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
     // the profile again, so the next chat uses the new prompt.
     daemon.handle_request(UID, chat("m2")).await;
     assert!(model.last_system().contains("the new prompt"));
+    assert_eq!(
+        model.last_system().contains("Do not copy the write date"),
+        cfg!(feature = "fact-conflicts")
+    );
 
     // The same file again changes nothing that runs.
     let again = daemon.handle_request(UID, Request::Reload).await;

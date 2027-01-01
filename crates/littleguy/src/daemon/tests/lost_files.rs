@@ -375,3 +375,25 @@ async fn no_write_runs_before_the_files_of_another_database_have_a_copy() {
         Ok(vec![String::from("b.md")])
     );
 }
+
+/// Overlapping first writes before the upgrade left both snapshots in
+/// `workspace/`. Start `lg.db` first, before the other can claim its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_with_a_head_spares_the_other_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let [home, other] = ["lg.db", "one.db"].map(|name| dir.path().join(name));
+    save(&mut open(&home), "w-1", "a.md").await;
+    save(&mut open(&other), "w-2", "b.md").await;
+    let foreign = snapshot(&other);
+    std::fs::rename(
+        &foreign,
+        snapshot(&home).with_file_name(foreign.file_name().unwrap()),
+    )
+    .unwrap();
+
+    save(&mut started(&home).await, "w-3", "c.md").await;
+    assert_eq!(
+        paths(&mut started(&other).await).await,
+        Ok(vec![String::from("b.md")])
+    );
+}

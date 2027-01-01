@@ -559,8 +559,16 @@ pub fn harness(
     holds: crate::guard::Holds,
 ) -> AgentHarness {
     let Databases { memory, runtime } = databases;
+    let mut system = config.system.clone();
+    if memory.is_some() && cfg!(feature = "fact-conflicts") {
+        system.push_str(
+            "\n\nIn the memory and user blocks, lg appends a write date (YYYY-MM-DD). \
+             Include it when matching the old entry. Do not copy the write date into new text. \
+             Keep dates that are part of the fact.",
+        );
+    }
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
-        .system(config.system.as_str())
+        .system(system)
         .window(config.window)
         // A tick with no cap of its own takes this one too. With no bound
         // in the config, an op runs until the model answers (ADR 0034).

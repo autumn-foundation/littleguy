@@ -325,8 +325,8 @@ pub async fn bring(
 }
 
 /// The newest generation under `root` of a snapshot that `ours` does not
-/// find, for an assistant whose state names no head. `None` means that no
-/// snapshot is of another database.
+/// find. The state already identifies the head, so a folder holding only
+/// that digest needs no read of the run.
 ///
 /// # Errors
 ///
@@ -334,18 +334,22 @@ pub async fn bring(
 pub async fn foreign(
     root: &Path,
     scope: &str,
+    head: Option<&WorkspaceRef>,
     ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
 ) -> Result<Option<u64>, AgentError> {
     let keys = DirWorkspaceBlobs::new(root.to_path_buf())
         .list(scope)
         .await?;
-    let all = digests(&keys, 0);
+    let mut all = digests(&keys, 0);
+    if let Some(head) = head {
+        all.remove(&head.digest);
+    }
     if all.is_empty() {
         return Ok(None);
     }
     let ours = ours(&all)?;
     Ok(snapshots(&keys)
-        .filter(|(_, digest)| !ours.contains(*digest))
+        .filter(|(_, digest)| all.contains(*digest) && !ours.contains(*digest))
         .map(|(generation, _)| generation)
         .max())
 }

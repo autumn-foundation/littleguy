@@ -388,6 +388,14 @@ async fn a_copy_that_a_stop_cut_goes_on_at_the_next_start() {
 }
 
 #[tokio::test]
+async fn the_head_alone_needs_no_read_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = saved(dir.path(), 1, "a.md").await;
+    let found = foreign(dir.path(), SCOPE, Some(&head), &|_| panic!("read the run")).await;
+    assert_eq!(found.unwrap(), None);
+}
+
+#[tokio::test]
 async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
     let dir = tempfile::tempdir().unwrap();
     let head = saved(dir.path(), 1, "a.md").await;
@@ -397,8 +405,11 @@ async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
     let none = |_: &BTreeSet<String>| Ok(BTreeSet::new());
     let fails =
         |_: &BTreeSet<String>| Err(AgentError::new(autumn_harvest_agent::ErrorKind::Tool, "no"));
-    assert_eq!(foreign(dir.path(), SCOPE, &all).await.unwrap(), None);
-    assert_eq!(foreign(dir.path(), SCOPE, &none).await.unwrap(), Some(2));
+    assert_eq!(foreign(dir.path(), SCOPE, None, &all).await.unwrap(), None);
+    assert_eq!(
+        foreign(dir.path(), SCOPE, None, &none).await.unwrap(),
+        Some(2)
+    );
 
     assert!(!find(&store, SCOPE, &head, &none).await.unwrap().lost);
     store.blobs().delete(SCOPE, &head.key()).await.unwrap();

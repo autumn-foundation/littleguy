@@ -45,10 +45,13 @@ good.
   `lost_workspace::lost` and its proof do not change. Only its input does.
 - **`lg.db` spares the files of the others.** Its first write deletes each
   older snapshot in `workspace/`, and one there can be the only copy of the
-  files of another database. So a start of an `lg.db` with no files copies
-  such a snapshot to `workspace.before-<generation>/` first. The start of
-  the other database looks there too. While that copy fails, each write of a
-  workspace file of `lg.db` fails too, and says why.
+  files of another database. Overlapping writes before the upgrade can
+  leave both the head of `lg.db` and another snapshot there (#828). So
+  even with a head, a start copies foreign snapshots to
+  `workspace.before-<generation>/` first. The head digest is already known:
+  only other digests need a look at the run. The other database looks in
+  that folder too. While the copy fails, each workspace write of `lg.db`
+  fails too, and says why.
 - **The step deletes nothing.** The old `workspace/` stays after a copy.
   Nothing proves that no other database needs it.
 - **`lg keys remove workspace-key` looks at each folder.** It refuses while

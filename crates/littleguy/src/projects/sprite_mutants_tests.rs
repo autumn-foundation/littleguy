@@ -29,6 +29,11 @@ const BIG_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(ad
                         #[test]\nfn big_starts_past_ten() {\n    assert!(big(11));\n    \
                         assert!(!big(10));\n    assert!(!big(3));\n}\n";
 
+/// [`BIG_TEST`] with an edit of the test that the base has.
+const EDITED: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5, \"two\");\n}\n\n\
+                      #[test]\nfn big_starts_past_ten() {\n    assert!(big(11));\n    \
+                      assert!(!big(10));\n    assert!(!big(3));\n}\n";
+
 /// A `cargo` with a `mutants` command. Its tests catch the mutant of `add`
 /// when the tests name `add`, and the one of `big` when they name `big`. It
 /// leaves its mutant in the tree, as a kill mid-way does.
@@ -39,6 +44,13 @@ case "$*" in
   "mutants --version") echo "cargo-mutants 27.1.0"; exit 0 ;;
   "fetch --locked") exit 0 ;;
   "mutants --list "*) printf '%s\n' "src/calc.rs:2:7: replace + with - in add" "src/calc.rs:6:7: replace > with == in big"; exit 0 ;;
+  "test "*" -- --list")
+    mkdir -p "$CARGO_TARGET_DIR"
+    echo "$*" >>"$CARGO_TARGET_DIR/../lists"
+    grep -o 'fn [a-z_]*' src/calc/tests.rs | while read -r _ name; do echo "calc::tests::$name: test"; done
+    printf "%s: test\n" other::adds calc::tests::many::case_1 calc::tests::many::case_2
+    if grep -q listing src/calc/tests.rs; then echo "(signal: 9, SIGKILL: kill)" >&2; exit 101; fi
+    exit 0 ;;
 esac
 flags=$*
 while [ $# -gt 0 ]; do
@@ -62,7 +74,12 @@ fi
 rows='{"scenario":"Baseline","summary":"Success"}'
 one() {
   grep -q "in $1" "$config" || return
-  if grep -q "$1(" src/calc/tests.rs; then summary=CaughtMutant; else summary=MissedMutant; fi
+  # Only the tests of the filter run.
+  kill=
+  for test in $(grep '^additional_cargo_test_args' "$config" | grep -o 'tests::[a-z_]*' | cut -d: -f3); do
+    if sed -n "/fn $test()/,/^}/p" src/calc/tests.rs | grep -q "$1("; then kill=1; fi
+  done
+  if [ -n "$kill" ]; then summary=CaughtMutant; echo "$2" >>"$out/mutants.out/caught.txt"; else summary=MissedMutant; fi
   rows="$rows,{\"scenario\":{\"Mutant\":{\"name\":\"$2\"}},\"summary\":\"$summary\"}"
 }
 one add "src/calc.rs:2:7: replace + with - in add"
@@ -163,6 +180,24 @@ async fn verdict(tests: &str, real: bool) -> (MutantRun, Fake) {
 async fn the_scripts_measure_a_branch_beside_the_work_tree() {
     let (run, fake) = verdict(BIG_TEST, false).await;
     assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    // No test of the branch is for `add`, so its mutant does not run.
+    assert_eq!((run.counted, run.gained, run.lost), (1, 1, 0));
+    // The list and the tool hold only the crate and the target of the test.
+    let lists = std::fs::read_to_string(folder(&fake).join("lists")).unwrap();
+    assert_eq!(lists, "test --package=app --lib -- --list\n");
+    let config = std::fs::read_to_string(folder(&fake).join("out-new/run.toml")).unwrap();
+    let only = "[\"--\", \"--exact\", \"calc::tests::big_starts_past_ten\"]";
+    assert!(config.contains(only), "{config}");
+    // The old tests do not have the new one, so the old arm needs no build.
+    let seen = std::fs::read_to_string(folder(&fake).join("seen")).unwrap();
+    assert_eq!(seen.lines().count(), 1, "{seen}");
+}
+
+/// The old version of an edited test can show a lost kill, so it runs too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scripts_run_both_versions_of_an_edited_test() {
+    let (run, fake) = verdict(EDITED, false).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
     assert_eq!((run.counted, run.gained, run.lost), (2, 1, 0));
     // Each arm builds offline in a folder of its own.
     let seen = std::fs::read_to_string(folder(&fake).join("seen")).unwrap();
@@ -185,22 +220,30 @@ async fn the_prepare_step_finds_the_lines_of_the_branch() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn broken_tests_name_what_failed() {
-    let (run, _fake) = verdict("// broken\n", false).await;
+    let (run, _fake) = verdict(&format!("{BIG_TEST}// broken\n"), false).await;
     assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
     assert!(run.reason.contains("test broken ... FAILED"), "{run:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
-    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
+    let (rig, _stores, run, fake) = branch(&format!("{EDITED}// slow\n"), false).await;
     let steps = shards(&rig);
     let alive = || true;
     let ready = steps.prepare(&run, "k:0", &alive).await.unwrap();
     assert_eq!(ready.names.len(), 2);
+    let both = [&ready.written.added[..], &ready.written.edited[..]].concat();
     let step = |arm, tree, limit_secs| ArmStep {
         arm,
         tree,
         names: &ready.names,
+        tests: if arm == Arm::New {
+            &both
+        } else {
+            &ready.written.edited
+        },
+        target: &ready.target,
+        until_kill: false,
         limit_secs,
         frugal: false,
         small: false,
@@ -242,19 +285,54 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
     assert_eq!(gone, Err(StepError::Unprepared));
 }
 
+/// One kill of an added test is the verdict, so the tool does not go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_wants_one_kill_ends_at_the_first() {
+    let (rig, _stores, run, fake) = branch(&format!("{EDITED}// slow\n"), false).await;
+    let steps = shards(&rig);
+    let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+    let step = ArmStep {
+        arm: Arm::New,
+        tree: &run.head,
+        names: &ready.names,
+        tests: &ready.written.edited,
+        target: &ready.target,
+        until_kill: true,
+        limit_secs: 600,
+        frugal: false,
+        small: false,
+    };
+    let arm = steps.arm(&run, "k:1", step, &|| true);
+    let report = tokio::time::timeout(Duration::from_secs(60), arm)
+        .await
+        .expect("the tool went on after the kill")
+        .unwrap();
+    assert!(report.cut && report.baseline_ok, "{report:?}");
+    assert_eq!(report.mutants.len(), 1, "{report:?}");
+    assert!(folder(&fake).join("ended").exists());
+}
+
 /// A restart of the Sprite can cut the files of a build that the disk did not
 /// hold yet. Cargo takes such a file for a good one, so each later build of
 /// the arm fails and the run says that the branch does not build.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_in_a_build_drops_what_it_built() {
-    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
+    let (rig, _stores, run, fake) = branch(&format!("{EDITED}// slow\n"), false).await;
     let steps = shards(&rig);
     let alive = || true;
     let ready = steps.prepare(&run, "k:0", &alive).await.unwrap();
+    let both = [&ready.written.added[..], &ready.written.edited[..]].concat();
     let step = |arm, tree, limit_secs| ArmStep {
         arm,
         tree,
         names: &ready.names,
+        tests: if arm == Arm::New {
+            &both
+        } else {
+            &ready.written.edited
+        },
+        target: &ready.target,
+        until_kill: false,
         limit_secs,
         frugal: false,
         small: false,
@@ -296,7 +374,7 @@ async fn a_restart_in_a_build_drops_what_it_built() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_head_stops_the_step_on_the_sprite() {
-    let (rig, _stores, run, fake) = branch("// slow\n", false).await;
+    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
     let steps = shards(&rig);
     let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
     // Supersede the job only once the fake cargo can catch the signal.
@@ -306,6 +384,9 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
         arm: Arm::New,
         tree: &run.head,
         names: &ready.names,
+        tests: &ready.written.added,
+        target: &ready.target,
+        until_kill: false,
         limit_secs: 600,
         frugal: false,
         small: false,
@@ -330,7 +411,7 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
 /// script ends the build first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_that_takes_the_memory_is_ended_first() {
-    let (rig, _stores, run, fake) = branch(&format!("{BIG_TEST}// slow\n"), false).await;
+    let (rig, _stores, run, fake) = branch(&format!("{EDITED}// slow\n"), false).await;
     let file = fake.tree().parent().unwrap().join("meminfo");
     let meminfo: &'static str = file.to_string_lossy().into_owned().leak();
     memory(meminfo, 6_000);
@@ -343,6 +424,9 @@ async fn a_build_that_takes_the_memory_is_ended_first() {
         arm: Arm::New,
         tree: &run.head,
         names: &ready.names,
+        tests: &ready.written.added,
+        target: &ready.target,
+        until_kill: false,
         limit_secs: 600,
         frugal: true,
         small: false,
@@ -365,19 +449,70 @@ async fn a_build_that_takes_the_memory_is_ended_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compiler_that_the_kernel_ended_is_no_failed_test() {
-    let (rig, _stores, run, _fake) = branch("// broken oom\n", false).await;
+    // The kernel can end it in the build of the list, and in the baseline.
+    for end in ["listing", "broken oom"] {
+        let (rig, _stores, run, _fake) = branch(&format!("{BIG_TEST}// {end}\n"), false).await;
+        let steps = shards(&rig);
+        let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
+        let step = ArmStep {
+            arm: Arm::New,
+            tree: &run.head,
+            names: &ready.names,
+            tests: &ready.written.added,
+            target: &ready.target,
+            until_kill: false,
+            limit_secs: 60,
+            frugal: false,
+            small: false,
+        };
+        let ended = steps.arm(&run, "k:1", step, &|| true).await;
+        assert!(matches!(ended, Err(StepError::Memory(_))), "{ended:?}");
+    }
+}
+
+/// A run with no test of the branch would catch nothing and blame the branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_without_the_tests_of_the_branch_is_refused() {
+    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
     let steps = shards(&rig);
     let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
-    let step = ArmStep {
+    let of = |name: &str| {
+        [littleguy_core::mutant_tests::TestName {
+            module: None,
+            name: name.to_owned(),
+        }]
+    };
+    let (hidden, many) = (of("behind_a_feature"), of("many"));
+    let step = |tests| ArmStep {
         arm: Arm::New,
         tree: &run.head,
         names: &ready.names,
+        tests,
+        target: &ready.target,
+        until_kill: false,
         limit_secs: 60,
         frugal: false,
         small: false,
     };
-    let ended = steps.arm(&run, "k:1", step, &|| true).await;
-    assert!(matches!(ended, Err(StepError::Memory(_))), "{ended:?}");
+    let ended = steps.arm(&run, "k:1", step(&hidden), &|| true).await;
+    let Err(StepError::Refused(why)) = ended else {
+        panic!("the tool ran with no test");
+    };
+    assert!(why.contains("in this build"), "{why}");
+    // A test with cases runs each one.
+    steps.arm(&run, "k:2", step(&many), &|| true).await.unwrap();
+    let found = std::fs::read_to_string(folder(&fake).join("out-new/found")).unwrap();
+    assert_eq!(
+        found,
+        "calc::tests::many::case_1\ncalc::tests::many::case_2\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_that_writes_no_test_is_unmeasured() {
+    let (run, _fake) = verdict(&format!("{ADD_TEST}\nfn helper() {{}}\n"), false).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+    assert!(run.reason.contains("no test function"), "{run:?}");
 }
 
 #[test]
@@ -432,13 +567,16 @@ async fn the_real_tool_finds_the_gain_of_a_real_test() {
     }
     let (run, _fake) = verdict(BIG_TEST, true).await;
     assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
-    assert_eq!(run.lost, 0, "{run:?}");
-    assert_eq!(run.counted, 10, "{run:?}");
-    let same =
-        format!("{ADD_TEST}\n#[test]\nfn adds_again() {{\n    assert_eq!(add(1, 1), 2);\n}}\n");
-    let (run, _fake) = verdict(&same, true).await;
+    assert!(run.gained > 0 && run.lost == 0, "{run:?}");
+    let idle = format!("{ADD_TEST}\n#[test]\nfn bigs() {{\n    let _ = big(11);\n}}\n");
+    let (run, _fake) = verdict(&idle, true).await;
     assert_eq!(run.verdict.as_deref(), Some("no_gain"), "{run:?}");
-    assert!(run.survivors.iter().any(|name| name.contains("big")));
+    assert!(run.survivors.iter().all(|name| name.contains("big")));
+    // An edit that checks less loses a kill.
+    let weak = ADD_TEST.replace("assert_eq!(add(2, 3), 5)", "let _ = add(2, 3)");
+    let (run, _fake) = verdict(&weak, true).await;
+    assert_eq!(run.verdict.as_deref(), Some("no_gain"), "{run:?}");
+    assert!(run.lost > 0, "{run:?}");
 }
 
 #[tokio::test]
@@ -496,7 +634,7 @@ async fn a_list_of_long_names_reads_whole() {
 /// Only a step that asks for the small build leaves the default features out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_step_builds_without_default_features() {
-    let (rig, _stores, run, fake) = branch(BIG_TEST, false).await;
+    let (rig, _stores, run, fake) = branch(EDITED, false).await;
     let steps = shards(&rig);
     let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
     for (key, small) in [("k:1", false), ("k:2", true)] {
@@ -504,6 +642,9 @@ async fn a_small_step_builds_without_default_features() {
             arm: Arm::New,
             tree: &run.head,
             names: &ready.names,
+            tests: &ready.written.added,
+            target: &ready.target,
+            until_kill: false,
             limit_secs: 60,
             frugal: true,
             small,
@@ -556,6 +697,9 @@ async fn the_real_tool_runs_only_the_mutants_of_the_shard() {
         arm: Arm::New,
         tree: &run.head,
         names: &names,
+        tests: &ready.written.added,
+        target: &ready.target,
+        until_kill: false,
         limit_secs: 60,
         frugal: false,
         small: false,

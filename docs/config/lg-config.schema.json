@@ -1646,7 +1646,7 @@
           ]
         },
         "max_mutants": {
-          "description": "The mutants of one run, from 10 to 2000. Over the bound, a fixed\nsample of the head runs. It is 100 by default.",
+          "description": "The mutants of one run, from 10 to 2000. They are in the code that the\nnew and changed tests are for. Over the bound, a fixed sample of the\nhead runs. It is 12 by default.",
           "format": "uint32",
           "maximum": 2000,
           "minimum": 10,

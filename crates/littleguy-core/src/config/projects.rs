@@ -125,8 +125,9 @@ pub(super) struct RawMutants {
     /// Sprite of its own runs none. Off: no run, and `open_pr` works as
     /// before. It is on by default.
     on: Option<bool>,
-    /// The mutants of one run, from 10 to 2000. Over the bound, a fixed
-    /// sample of the head runs. It is 100 by default.
+    /// The mutants of one run, from 10 to 2000. They are in the code that the
+    /// new and changed tests are for. Over the bound, a fixed sample of the
+    /// head runs. It is 12 by default.
     #[schemars(range(min = 10, max = 2_000))]
     max_mutants: Option<u32>,
     /// The time of the first build and test of one arm in seconds, from 60
@@ -163,7 +164,7 @@ impl Default for MutantsConfig {
         Self {
             set: false,
             on: true,
-            max_mutants: 100,
+            max_mutants: 12,
             timeout_secs: 3_600,
             daily_runs: 10,
         }

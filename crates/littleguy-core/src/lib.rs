@@ -58,6 +58,7 @@ pub mod metaskill_gate;
 pub mod moves;
 pub mod mutant_gate;
 pub mod mutant_plan;
+pub mod mutant_tests;
 pub mod no_change;
 pub mod note_name;
 pub mod note_undo;

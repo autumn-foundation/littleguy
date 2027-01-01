@@ -251,6 +251,10 @@ Sprite also ends the jobs of the agent.
 
 ## Amendment: the changed lines go first
 
+Narrowed the same day by [ADR: A gate for the tests you
+write](a-gate-for-the-tests-you-write.md): the rest of the code no longer fills
+the sample, and only the written tests run.
+
 2027-01-01. A run on `autumn-harvest` measures about 26 of the 100 mutants of
 its sample before its time ends. A changed integration test names each source
 file of its crate, which is 45,000 mutants there. So a random sample hardly

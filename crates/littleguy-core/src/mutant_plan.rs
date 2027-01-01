@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::mutant_gate::{self, Judgement, Outcome};
+use crate::mutant_tests::Target;
 
 /// The most survivors that a verdict lists.
 pub const MAX_SURVIVORS: usize = 20;
@@ -192,27 +193,75 @@ fn sample_key(head: &str, name: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
+/// The name of the function that the mutant `name` changes, or `None` when the
+/// name does not say. `replace a::f -> T with X` and `... in a::f` give `f`.
+fn function_of(name: &str) -> Option<&str> {
+    let what = name.splitn(4, ':').nth(3)?.trim_start();
+    let path = match what.rsplit_once(" in ") {
+        Some((_, path)) => path,
+        None => what
+            .strip_prefix("replace ")?
+            .split(" -> ")
+            .next()?
+            .split(" with ")
+            .next()?,
+    };
+    let last = path.rsplit("::").next()?.trim();
+    (!last.is_empty()).then_some(last)
+}
+
+/// The most files where a word of a test names a function. `new` is in many
+/// files, so it says nothing of what the test calls.
+const MAX_NAMESAKES: usize = 3;
+
 /// At most `max` of `names`, with no copy, in the order of their shards.
 ///
-/// The mutants near a line of `changed` come first. A run often ends before
-/// its sample does, and a changed integration test names each file of its
-/// crate, so a random order would hardly reach the code of the branch.
+/// Only the code that the tests of the branch are for stays: a function that
+/// one of `words`, the words of those tests, names, and the mutants near a
+/// line of `changed`. Functions that are both come first, then the other ones
+/// that the tests name. So the first mutant often gives the verdict.
 ///
-/// Each of the two parts sorts by the SHA-256 of `head` and the name, and the
-/// first `max` stay. So the same head always gives the same sample. The order
-/// also spreads the files over the shards.
+/// Each part sorts by the SHA-256 of `head` and the name, and the first `max`
+/// stay. So the same head always gives the same sample.
 #[must_use]
-pub fn sample(head: &str, names: Vec<String>, changed: &ChangedLines, max: usize) -> Vec<String> {
+pub fn sample(
+    head: &str,
+    names: Vec<String>,
+    changed: &ChangedLines,
+    words: &BTreeSet<String>,
+    max: usize,
+) -> Vec<String> {
     let unique: BTreeSet<String> = names.into_iter().filter(|name| fits(name)).collect();
-    let mut keyed: Vec<(bool, [u8; 32], String)> = unique
-        .into_iter()
-        .map(|name| (!changed.near(&name), sample_key(head, &name), name))
+    let mut places: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for name in &unique {
+        if let (Some(function), Some((file, _))) = (function_of(name), name.split_once(':'))
+            && words.contains(function)
+        {
+            places.entry(function).or_default().insert(file);
+        }
+    }
+    let named = |name: &str| {
+        function_of(name)
+            .and_then(|function| places.get(function))
+            .is_some_and(|files| files.len() <= MAX_NAMESAKES)
+    };
+    let mut keyed: Vec<(u8, [u8; 32], &String)> = unique
+        .iter()
+        .filter_map(|name| {
+            let part = match (named(name), changed.near(name)) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => return None,
+            };
+            Some((part, sample_key(head, name), name))
+        })
         .collect();
     keyed.sort();
     keyed
         .into_iter()
         .take(max)
-        .map(|(_, _, name)| name)
+        .map(|(_, _, name)| name.clone())
         .collect()
 }
 
@@ -248,22 +297,28 @@ pub fn examinable(files: &[String]) -> Vec<String> {
 /// The config file of `cargo mutants` for a run.
 ///
 /// It examines each file of [`examinable`], and, with `names`, only the
-/// mutants of those exact names. A run passes it with `--config`, so the
+/// mutants of those exact names, with the tests of `target`. A run passes it with `--config`, so the
 /// tool does not read the config of the repository.
 #[must_use]
-pub fn tool_config(files: &[String], names: Option<&[String]>) -> String {
+pub fn tool_config(files: &[String], only: Option<(&[String], &Target)>) -> String {
     let mut doc = toml::Table::new();
     let globs: Vec<toml::Value> = examinable(files)
         .into_iter()
         .map(toml::Value::String)
         .collect();
     doc.insert(String::from("examine_globs"), toml::Value::Array(globs));
-    if let Some(names) = names {
+    if let Some((names, target)) = only {
         let exact: Vec<toml::Value> = names
             .iter()
             .map(|name| toml::Value::String(format!("^{}$", regex::escape(name))))
             .collect();
         doc.insert(String::from("examine_re"), toml::Value::Array(exact));
+        let list = |words: &[String]| {
+            toml::Value::Array(words.iter().cloned().map(toml::Value::String).collect())
+        };
+        // A mutant of one package often has its test in another one.
+        doc.insert(String::from("test_package"), list(&target.packages));
+        doc.insert(String::from("additional_cargo_args"), list(&target.args));
     }
     toml::to_string(&doc).unwrap_or_default()
 }

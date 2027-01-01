@@ -12,6 +12,7 @@
 //! numbers, commits and base64 text from `lg`, so no name of the repository
 //! reaches the shell.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use littleguy_core::Project;
 use littleguy_core::mutant_plan::{self, ArmReport, ChangedLines};
+use littleguy_core::mutant_tests::{Target, TestFile, Written, crate_of};
 use littleguy_stores::mutant_runs::MutantRun;
 use tokio::time::Instant;
 
@@ -76,6 +78,12 @@ const LATE: i32 = 91;
 
 /// The end of a script whose build took the memory of the Sprite.
 const NO_MEMORY: i32 = 94;
+
+/// The end of a script whose arm does not build.
+const NO_BUILD: i32 = 95;
+
+/// The end of a script whose build has none of the tests.
+const NO_TEST: i32 = 96;
 
 /// Where the kernel says how much memory is free.
 const MEMINFO: &str = "/proc/meminfo";
@@ -144,6 +152,45 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 : >"$home/ready"
 "#;
 
+/// Finds the tests of the step in the test binaries, and runs the tool with
+/// only those. Its words are the folder `$out`, 1 for a build without default
+/// features, and more words for the tool.
+///
+/// The path of a test in its binary is not in its file: a `mod` line can give
+/// another one. So the list of the binary gives it. A test of the wanted
+/// module goes first, since two files can have a test of the same name. The
+/// build of the list is the build of the baseline, so it costs no second one.
+const FIND: &str = r#"set -u
+out=$1 small=$2
+shift 2
+pick=()
+while IFS= read -r word; do pick+=("$word"); done <"$out/target"
+[ "$small" -eq 0 ] || pick+=(--no-default-features)
+cargo test "${pick[@]}" -- --list >"$out/all" || exit 95
+awk '
+  NR == FNR { if (sub(/: test$/, "")) path[++n] = $0; next }
+  {
+    any = ""
+    good = ""
+    for (i = 1; i <= n; i++) {
+      count = split(path[i], part, "::")
+      # A test with cases, such as one of rstest, is a module of them.
+      if (part[count] != $2 && part[count - 1] != $2) continue
+      any = any path[i] "\n"
+      for (j = 1; j < count; j++) if (part[j] == $1) { good = good path[i] "\n"; break }
+    }
+    printf "%s", (good != "" ? good : any)
+  }
+' "$out/all" "$out/tests" | grep -E '^[A-Za-z0-9_:]+$' | sort -u >"$out/found"
+[ -s "$out/found" ] || { echo "no test of the branch is in this build" >&2; exit 96; }
+{
+  printf 'additional_cargo_test_args = ["--", "--exact"'
+  while IFS= read -r name; do printf ', "%s"' "$name"; done <"$out/found"
+  echo ']'
+} >>"$out/run.toml"
+exec cargo mutants --in-place --no-shuffle --baseline run "$@" --config "$out/run.toml" --output "$out"
+"#;
+
 /// Runs one shard in the arm `$arm`, whose tree is `$tree`, for `$limit`
 /// seconds at most.
 ///
@@ -162,7 +209,8 @@ CARGO_TERM_COLOR=never cargo mutants --list --config "$home/list.toml" >"$home/l
 /// `$lines` is each line of a mutant of the shard, as `file:line`. The script
 /// makes a diff of them, because the tool does not apply the names in the
 /// config to each kind of mutant (see [`mutant_plan::lines_of`]). `$small` is
-/// 1 for a build without default features.
+/// 1 for a build without default features. `$tests` and `$target` are for
+/// [`FIND`]. With `$until_kill` at 1, the tool also stops at its first kill.
 ///
 /// A build can take all the memory of the Sprite. The Sprite then answers
 /// nothing and restarts, which also ends the jobs of the agent. So the
@@ -198,6 +246,9 @@ out="$home/out-$arm"
 rm -rf -- "$out" && mkdir -p -- "$out" || exit 1
 printf '%s' "$config" | base64 -d >"$out/run.toml" || exit 1
 printf '%s' "$lines" | base64 -d >"$out/lines" || exit 1
+printf '%s' "$tests" | base64 -d >"$out/tests" || exit 1
+printf '%s' "$target" | base64 -d >"$out/target" || exit 1
+printf '%s' "$find" | base64 -d >"$out/find.sh" || exit 1
 export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$home/target-$arm"
 export CARGO_BUILD_JOBS="$jobs" RUST_TEST_THREADS="$threads"
@@ -224,12 +275,13 @@ done
 rm -f -- "$home/whole-$arm" && sync -- "$home"
 (
   trap - INT
-  exec setsid cargo mutants --in-place --no-shuffle --baseline run "${only[@]}" --config "$out/run.toml" --output "$out"
+  exec setsid bash "$out/find.sh" "$out" "$small" "${only[@]}"
 ) >"$out/run.log" 2>&1 9>&- &
 tool=$!
 late=
 end=$((SECONDS + limit))
-trap 'late=stopped; end=$SECONDS; kill -INT "$tool" 2>/dev/null' TERM INT HUP
+stop() { kill -INT -- "-$tool" 2>/dev/null || kill -INT "$tool" 2>/dev/null; }
+trap 'late=stopped; end=$SECONDS; stop' TERM INT HUP
 full=
 while kill -0 "$tool" 2>/dev/null; do
   memory
@@ -241,7 +293,11 @@ while kill -0 "$tool" 2>/dev/null; do
   fi
   if [ -z "$late" ] && [ "$SECONDS" -ge "$end" ]; then
     late=late
-    kill -INT "$tool" 2>/dev/null
+    stop
+  fi
+  if [ -z "$late" ] && [ "$until_kill" -eq 1 ] && [ -s "$out/mutants.out/caught.txt" ]; then
+    late=enough end=$SECONDS
+    stop
   fi
   if [ -n "$late" ] && [ "$SECONDS" -ge $((end + 120)) ]; then
     pkill -KILL -s "$tool" 2>/dev/null
@@ -254,7 +310,8 @@ code=$?
 sync -f -- "$home" && : >"$home/whole-$arm"
 tail -n 12 -- "$out/run.log"
 if [ "$code" -eq 4 ]; then tail -n 30 -- "$out/mutants.out/log/baseline.log" 2>/dev/null; fi
-if [ -z "$full" ] && [ "$code" -eq 4 ] && grep -qF "signal: 9, SIGKILL" "$out/mutants.out/log/baseline.log" 2>/dev/null; then
+if [ -z "$full" ] && { [ "$code" -eq 4 ] || [ "$code" -eq 95 ]; } &&
+  grep -qsF "signal: 9, SIGKILL" "$out/run.log" "$out/mutants.out/log/baseline.log"; then
   full="the kernel ended a compiler"
 fi
 if [ -n "$full" ]; then
@@ -475,6 +532,13 @@ impl SpriteShards {
     ) -> Result<Prepared, StepError> {
         let project = self.project(run)?;
         let git = self.projects.shared_git(&project);
+        commit(&run.head)?;
+        let (written, target) = tests_of(&git, run).await.map_err(StepError::Refused)?;
+        if written.is_empty() {
+            return Err(StepError::Refused(String::from(
+                "the branch adds or edits no test function that runs",
+            )));
+        }
         let (old, bundle) = bundle_of(&git, run).await.map_err(StepError::Refused)?;
         let chunks = self.send(&project.name, key, bundle.path()).await?;
         drop(bundle);
@@ -508,6 +572,8 @@ impl SpriteShards {
         Ok(Prepared {
             names,
             changed: changed_lines(&git, run).await,
+            written,
+            target,
             old,
         })
     }
@@ -520,7 +586,10 @@ impl SpriteShards {
         alive: &(dyn Fn() -> bool + Sync),
     ) -> Result<ArmReport, StepError> {
         let project = self.project(run)?;
-        let config = STANDARD.encode(mutant_plan::tool_config(&run.files, Some(step.names)));
+        let config = STANDARD.encode(mutant_plan::tool_config(
+            &run.files,
+            Some((step.names, step.target)),
+        ));
         let lines = mutant_plan::lines_of(step.names)
             .unwrap_or_default()
             .iter()
@@ -528,8 +597,21 @@ impl SpriteShards {
                 let _ = writeln!(text, "{file}:{line}");
                 text
             });
+        let tests = step.tests.iter().fold(String::new(), |mut text, test| {
+            let module = test.module.as_deref().unwrap_or("-");
+            let _ = writeln!(text, "{module} {}", test.name);
+            text
+        });
+        let target = step
+            .target
+            .packages
+            .iter()
+            .map(|name| format!("--package={name}"))
+            .chain(step.target.args.iter().cloned())
+            .fold(String::new(), |text, word| format!("{text}{word}\n"));
         let code = format!(
             "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} small={} \
+             until_kill={} tests={} target={} find={} \
              lines={} meminfo={} config={config}\n{HEAD}{ARM}",
             step.arm.name(),
             commit(step.tree)?,
@@ -537,6 +619,10 @@ impl SpriteShards {
             if step.frugal { 1 } else { 2 },
             test_threads(step),
             u8::from(step.small),
+            u8::from(step.until_kill),
+            STANDARD.encode(tests),
+            STANDARD.encode(target),
+            STANDARD.encode(FIND),
             STANDARD.encode(lines),
             self.meminfo,
         );
@@ -554,6 +640,13 @@ impl SpriteShards {
             Some(LATE) => true,
             Some(UNPREPARED) => return Err(StepError::Unprepared),
             Some(NO_MEMORY) => return Err(StepError::Memory(tail)),
+            Some(NO_BUILD) => return Err(StepError::Baseline(tail)),
+            Some(NO_TEST) => {
+                return Err(StepError::Refused(String::from(
+                    "none of the tests that the branch adds or edits is in this build. They are \
+                     probably behind a feature that it leaves out",
+                )));
+            }
             Some(LOCKED) => return Err(StepError::Failed(tail)),
             Some(code) if wrote_outcomes(code) => false,
             Some(code) => {
@@ -682,6 +775,48 @@ async fn changed_lines(git: &Git, run: &MutantRun) -> ChangedLines {
             ChangedLines::default()
         }
     }
+}
+
+/// The text of `path` in `commit`, or an empty one when it is not there.
+async fn text_at(git: &Git, commit: &str, path: &str) -> String {
+    git.bytes(&["cat-file", "blob", &format!("{commit}:{path}")])
+        .await
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        .unwrap_or_default()
+}
+
+/// The tests that `run` adds or edits, and what they need to build. A bench is
+/// no test.
+async fn tests_of(git: &Git, run: &MutantRun) -> Result<(Written, Target), String> {
+    if !git.is_made() {
+        return Err(format!("{} is not checked out", run.project));
+    }
+    let tree = super::gate::tree_files(git, &run.head).await?;
+    let mut texts = Vec::new();
+    for path in &run.tests {
+        let bench = path.split('/').any(|part| part == "benches");
+        if !bench && Path::new(path).extension().is_some_and(|ext| ext == "rs") {
+            let fork = text_at(git, &run.fork, path).await;
+            texts.push((path.as_str(), fork, text_at(git, &run.head, path).await));
+        }
+    }
+    let files: Vec<TestFile<'_>> = texts
+        .iter()
+        .map(|(path, fork, head)| TestFile { path, fork, head })
+        .collect();
+    // A file with no such test builds nothing.
+    let with: Vec<&str> = files
+        .iter()
+        .filter(|file| !Written::of(&[**file]).is_empty())
+        .map(|file| file.path)
+        .collect();
+    let roots: BTreeSet<String> = with.iter().filter_map(|p| crate_of(p, &tree)).collect();
+    let mut manifests = BTreeMap::new();
+    for root in roots {
+        let text = text_at(git, &run.head, &format!("{root}Cargo.toml")).await;
+        manifests.insert(root, text);
+    }
+    Ok((Written::of(&files), Target::of(&with, &tree, &manifests)))
 }
 
 /// The commit of the old arm of `run`, and a bundle of both arms less the

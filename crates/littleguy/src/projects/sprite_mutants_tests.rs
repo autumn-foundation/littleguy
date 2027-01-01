@@ -67,6 +67,7 @@ one add "src/calc.rs:2:7: replace + with - in add"
 echo "{\"outcomes\":[$rows]}" >"$out/mutants.out/outcomes.json"
 if grep -q slow src/calc/tests.rs; then
   trap 'echo ended >"$out/../ended"; exit 130' INT TERM
+  : >"$out/../trap-ready"
   while :; do sleep 0.1; done
 fi
 one big "src/calc.rs:6:7: replace > with == in big"
@@ -191,8 +192,10 @@ async fn a_step_puts_the_tree_back_and_a_late_one_keeps_its_outcomes() {
         frugal: false,
         small: false,
     };
+    // Bash counts whole seconds. A one-second limit can expire at the
+    // first clock tick, before the fake cargo installs its trap.
     let late = steps
-        .arm(&run, "k:1", step(Arm::New, &run.head, 1), &alive)
+        .arm(&run, "k:1", step(Arm::New, &run.head, 3), &alive)
         .await
         .unwrap();
     assert!(late.cut && late.baseline_ok, "{late:?}");
@@ -283,8 +286,9 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
     let (rig, _stores, run, fake) = branch("// slow\n", false).await;
     let steps = shards(&rig);
     let ready = steps.prepare(&run, "k:0", &|| true).await.unwrap();
-    let begun = std::time::Instant::now();
-    let alive = move || begun.elapsed() < Duration::from_secs(1);
+    // Supersede the job only once the fake cargo can catch the signal.
+    let marker = folder(&fake).join("trap-ready");
+    let alive = || !marker.exists();
     let step = ArmStep {
         arm: Arm::New,
         tree: &run.head,
@@ -293,7 +297,12 @@ async fn a_new_head_stops_the_step_on_the_sprite() {
         frugal: false,
         small: false,
     };
-    let stopped = steps.arm(&run, "k:1", step, &alive).await;
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(30),
+        steps.arm(&run, "k:1", step, &alive),
+    )
+    .await
+    .expect("the fake cargo never started");
     assert_eq!(stopped, Err(StepError::Superseded));
     for _ in 0..100 {
         if folder(&fake).join("ended").exists() {

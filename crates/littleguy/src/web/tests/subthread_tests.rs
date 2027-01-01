@@ -243,6 +243,7 @@ async fn a_page_joins_a_turn_that_runs() {
     gate.notify_one();
     let turns = settled(&rig, &ended).await;
     turns.assert_status(200);
+    turns.assert_selector_count("#joined-end", 1);
     turns.assert_body_contains("beforeend:#thread");
     turns.assert_selector_count(".msg.lg", 1);
 }

@@ -2246,6 +2246,35 @@ fn render_subthreads(entries: &[SubthreadEntry]) -> String {
         .join("\n")
 }
 
+/// `lg threads show` needs the live phase only when history has no turns.
+pub async fn render_for(socket: &Path, request: &Request, response: &Response) -> (String, bool) {
+    if let Response::History { turns } = response
+        && turns.is_empty()
+        && let Request::InSubthread { thread, .. } = request
+        && let Ok(Response::Subthread { entry }) = send_within(
+            socket,
+            &Request::SubthreadShow { thread: *thread },
+            Duration::ZERO,
+        )
+        .await
+        && let Some(note) = first_turn(&entry)
+    {
+        return (note, true);
+    }
+    render(response)
+}
+
+/// History only holds finished turns. Show what keeps the first one open.
+fn first_turn(entry: &SubthreadEntry) -> Option<String> {
+    use crate::protocol::SubthreadPhase;
+
+    match entry.phase {
+        SubthreadPhase::Working => Some(subthread_line(entry)),
+        SubthreadPhase::Waiting => Some(format!("{}\nSee `lg approvals`.", subthread_line(entry))),
+        SubthreadPhase::Idle | SubthreadPhase::Archived => None,
+    }
+}
+
 /// One side thread as a line: its number, where it stands, and its name.
 fn subthread_line(entry: &SubthreadEntry) -> String {
     let opener = match entry.opener {
@@ -2376,9 +2405,8 @@ mod tests {
         assert_eq!(render_reflexes(&[]), "This build has no reflex.");
     }
 
-    #[test]
-    fn a_thread_line_says_what_the_thread_does_now() {
-        let mut entry = super::SubthreadEntry {
+    fn working_thread() -> SubthreadEntry {
+        super::SubthreadEntry {
             last_turn_failed: false,
             id: littleguy_core::SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
@@ -2389,8 +2417,46 @@ mod tests {
             created_ms: 0,
             active_ms: 0,
             step: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn show_checks_the_thread_when_its_first_turn_waits_for_approval() {
+        let mut entry = working_thread();
+        entry.phase = crate::protocol::SubthreadPhase::Waiting;
+        let thread = entry.id;
+        let request = crate::threads_command::beside(Some(thread), Request::History);
+        let history = Response::History { turns: vec![] };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let listener = local::bind(&socket).unwrap();
+        let daemon = async {
+            let (read, mut write) =
+                tokio::time::timeout(Duration::from_secs(5), local::accept(&listener))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&line).unwrap(),
+                Request::SubthreadShow { thread }
+            );
+            let mut answer = serde_json::to_vec(&Response::Subthread { entry }).unwrap();
+            answer.push(b'\n');
+            write.write_all(&answer).await.unwrap();
         };
+        let ((text, ok), ()) = tokio::join!(render_for(&socket, &request, &history), daemon);
+        assert!(ok);
+        assert_eq!(text, "#3 waiting for you: Docs\nSee `lg approvals`.");
+    }
+
+    #[test]
+    fn a_thread_line_says_what_the_thread_does_now() {
+        let mut entry = working_thread();
         assert_eq!(super::subthread_line(&entry), "#3 working: Docs");
+        assert!(first_turn(&entry).unwrap().contains("working"));
         entry.step = Some(crate::protocol::SubthreadStep {
             number: 1,
             about: String::from("Running cargo test"),
@@ -2402,6 +2468,7 @@ mod tests {
         );
         entry.step = None;
         entry.phase = crate::protocol::SubthreadPhase::Idle;
+        assert_eq!(first_turn(&entry), None);
         entry.last_turn_failed = true;
         assert_eq!(
             super::subthread_line(&entry),

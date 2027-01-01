@@ -177,3 +177,10 @@ conversation in the same file waits for the first one, whatever `lg` does.
 no work tree. The end of a job and a failed check now wake the thread that did
 the work. Read
 [ADR: A side thread can have a project Sprite of its own](a-thread-with-its-own-sprite.md).
+
+## Showing a failed turn (#762)
+
+`lg threads` marks an idle thread whose last turn failed. It still takes a
+message. A successful turn clears the mark. The list needs no error text
+and opens no thread runtimes. Live activity names the work of `note`,
+`read_main_chat` and `list_plans` without showing their arguments.

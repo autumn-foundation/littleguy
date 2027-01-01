@@ -605,6 +605,7 @@ mod tests {
     #[test]
     fn the_list_says_what_a_thread_does_and_for_how_long() {
         let entry = SubthreadEntry {
+            last_turn_failed: false,
             id: SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: SubthreadPhase::Working,

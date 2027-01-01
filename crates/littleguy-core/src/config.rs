@@ -7096,7 +7096,28 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("[san_mateo]")));
-        // The shell mode needs run_code in each checkout.
+    }
+
+    // The shell mode needs run_code in each checkout.
+    #[test]
+    fn the_shell_mode_needs_code_in_each_checkout() {
+        let parse = |rest: &str| {
+            Config::parse(&format!(
+                "owner = \"m\"\n[san_mateo]\nremote = {{ url = \"https://plane.example/sm\", \
+                 bearer_env = \"PLANE_TOKEN\" }}\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                 provider = \"github\"\n{rest}"
+            ))
+        };
+        let bad = |rest: &str| match parse(rest) {
+            Err(ConfigError::Projects(why)) => why,
+            other => panic!("{rest}: {other:?}"),
+        };
+        let one = |extra: &str| {
+            format!(
+                "[[projects.project]]\nname = \"app\"\nintegration = \"github\"\n\
+                 repo = \"a/b\"\n{extra}"
+            )
+        };
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
         let local = bad(&format!("[projects]\ntools = \"shell\"\n{}", one("")));
         assert!(

@@ -255,6 +255,26 @@ impl fmt::Display for SubthreadId {
     }
 }
 
+/// The number of a message that waits for a turn of a side thread, or that
+/// got no answer there (ADR `a-side-thread-keeps-an-unanswered-message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ThreadMessageId(i64);
+
+impl ThreadMessageId {
+    /// Wraps the number of a row.
+    #[must_use]
+    pub const fn new(number: i64) -> Self {
+        Self(number)
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
 /// The number of a session case: a test case of a skill that came from a past
 /// message (ADR `skill-cases-come-from-real-work`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

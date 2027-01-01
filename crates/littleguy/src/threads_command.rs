@@ -52,6 +52,19 @@ pub enum ThreadsCommand {
         /// The number of the thread.
         thread: SubthreadId,
     },
+    /// Send each message again that got no answer, such as after an error of
+    /// the model provider. Without a number, in each thread.
+    #[cfg(feature = "thread-resend")]
+    Resend {
+        /// The number of the thread.
+        thread: Option<SubthreadId>,
+    },
+    /// Let each message of a side thread go that got no answer.
+    #[cfg(feature = "thread-resend")]
+    Dismiss {
+        /// The number of the thread.
+        thread: SubthreadId,
+    },
 }
 
 impl ThreadsCommand {
@@ -84,6 +97,16 @@ impl ThreadsCommand {
             },
             Some(Self::Archive { thread }) => Request::SubthreadArchive { thread },
             Some(Self::Restore { thread }) => Request::SubthreadRestore { thread },
+            #[cfg(feature = "thread-resend")]
+            Some(Self::Resend { thread }) => Request::SubthreadResend {
+                thread,
+                message: None,
+            },
+            #[cfg(feature = "thread-resend")]
+            Some(Self::Dismiss { thread }) => Request::SubthreadDismiss {
+                thread,
+                message: None,
+            },
         }
     }
 }

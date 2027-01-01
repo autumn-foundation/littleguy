@@ -107,6 +107,7 @@ pub mod subthread;
 pub mod tag_end;
 pub mod task_skill;
 pub mod tenant_name;
+pub mod thread_message;
 pub mod thread_model;
 pub mod thread_spend;
 pub mod tick_calls;
@@ -145,7 +146,7 @@ pub use san_mateo::settings::IntegrationSettings;
 
 pub use ids::{
     ChannelId, IdError, MessageId, OpRunId, OwnerName, SenderId, SessionCaseId, SubthreadId,
-    call_key,
+    ThreadMessageId, call_key,
 };
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};

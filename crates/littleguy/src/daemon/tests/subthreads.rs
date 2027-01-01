@@ -32,6 +32,8 @@ struct Gated {
     script: std::sync::Mutex<std::collections::VecDeque<(&'static str, serde_json::Value)>>,
     /// The coding session of each call.
     sessions: std::sync::Mutex<Vec<Option<String>>>,
+    /// Whether the provider refuses each call of a thread.
+    down: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Gated {
@@ -41,6 +43,7 @@ impl Default for Gated {
             gate: Semaphore::new(0),
             script: std::sync::Mutex::default(),
             sessions: std::sync::Mutex::default(),
+            down: std::sync::atomic::AtomicBool::default(),
         }
     }
 }
@@ -63,7 +66,8 @@ impl AgentModel for Gated {
             }
             let system = request.messages.first().map(MemoryModel::text);
             let of_thread = system.is_some_and(|text| text.contains("side thread #"));
-            if of_thread && text.starts_with("refuse this") {
+            let down = self.down.load(std::sync::atomic::Ordering::SeqCst);
+            if of_thread && (down || text.starts_with("refuse this")) {
                 return Err(AgentError::new(
                     autumn_harvest_agent::ErrorKind::Provider,
                     "HTTP 400: refused",
@@ -1427,6 +1431,151 @@ async fn the_main_chat_passes_a_message_on_to_the_threads_of_the_owner() {
         let stop = json!({"action": "stop", "thread": ids[0].get()});
         let stop = call(&handle, "c-2", "threads", &stop).await;
         assert!(stop.contains("only the owner stops"), "{stop}");
+    })
+    .await;
+}
+
+/// Waits until each thread of `ids` gave `count` messages no answer, and has
+/// none left in its queue.
+#[cfg(feature = "thread-resend")]
+async fn unanswered(handle: &Handle, ids: &[SubthreadId], count: u32) {
+    let wait = async {
+        loop {
+            let entries = listed(handle).await;
+            let rests = |id: &SubthreadId| {
+                entries.iter().any(|entry| {
+                    entry.id == *id
+                        && entry.phase == SubthreadPhase::Idle
+                        && (entry.queued, entry.unanswered) == (0, count)
+                })
+            };
+            if ids.iter().all(rests) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LONG, wait)
+        .await
+        .unwrap_or_else(|_| panic!("never {count} messages with no answer"));
+}
+
+/// ADR `a-side-thread-keeps-an-unanswered-message` (issue #875): the
+/// provider is down while the main chat passes a message on to two threads.
+/// Each thread keeps the message with its error, and one request sends each
+/// one again, once.
+#[cfg(feature = "thread-resend")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_got_no_answer_goes_out_again_when_the_owner_says_so() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &open_tools(), &model);
+    serving(dir.path(), daemon, |handle| async move {
+        let ids = [
+            new_thread(&handle, "k-1").await,
+            new_thread(&handle, "k-2").await,
+        ];
+        model.down.store(true, Ordering::SeqCst);
+        for (n, id) in ids.into_iter().enumerate() {
+            let pull = json!({"action": "message", "thread": id.get(), "message": "pull main"});
+            call(&handle, &format!("m-{n}"), "threads", &pull).await;
+        }
+        unanswered(&handle, &ids, 1).await;
+        let kept = ask(&handle, Request::SubthreadUnanswered { thread: ids[0] }).await;
+        let Response::SubthreadUnanswered { entries } = kept else {
+            panic!("the messages come back: {kept:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].text.contains("pull main"), "{entries:?}");
+        assert!(entries[0].error.contains("HTTP 400"), "{entries:?}");
+        // The main chat can tell the owner which threads have no word yet.
+        let list = call(&handle, "c-1", "threads", &json!({"action": "list"})).await;
+        let marks = list.matches(r#""messages_with_no_answer":1"#).count();
+        assert_eq!(marks, 2, "{list}");
+        assert!(!list.contains("HTTP 400"), "the list names no error: {list}");
+
+        // Still down: the message stays, and nothing gets lost.
+        let all = Request::SubthreadResend {
+            thread: None,
+            message: None,
+        };
+        let sent = ask(&handle, all.clone()).await;
+        assert!(
+            matches!(&sent, Response::SubthreadsResent { messages: 2, threads } if threads.len() == 2),
+            "{sent:?}"
+        );
+        unanswered(&handle, &ids, 1).await;
+        model.down.store(false, Ordering::SeqCst);
+        ask(&handle, all.clone()).await;
+        unanswered(&handle, &ids, 0).await;
+        for id in ids {
+            let shown = ask(&handle, beside(id, Request::Thread)).await;
+            let shown = format!("{shown:?}");
+            // Once in the message, and once in the answer that repeats it.
+            assert_eq!(shown.matches("pull main").count(), 2, "{shown}");
+        }
+        let again = ask(&handle, all).await;
+        assert!(
+            matches!(&again, Response::SubthreadsResent { messages: 0, .. }),
+            "{again:?}"
+        );
+    })
+    .await;
+}
+
+/// The same message of the main chat goes out again when the thread did not
+/// get it, and the owner can let one go.
+#[cfg(feature = "thread-resend")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_chat_sends_a_message_again_that_got_no_answer() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &open_tools(), &model);
+    serving(dir.path(), daemon, |handle| async move {
+        let id = new_thread(&handle, "k-1").await;
+        let pull = json!({"action": "message", "thread": 1, "message": "pull main"});
+        model.down.store(true, Ordering::SeqCst);
+        for (n, key) in ["m-1", "m-2"].into_iter().enumerate() {
+            let sent = call(&handle, key, "threads", &pull).await;
+            assert!(sent.contains("Read its answer later"), "{n}: {sent}");
+            unanswered(&handle, &[id], 1).await;
+        }
+        let dismiss = Request::SubthreadDismiss {
+            thread: id,
+            message: None,
+        };
+        let gone = ask(&handle, dismiss.clone()).await;
+        assert!(
+            matches!(&gone, Response::Subthread { entry } if entry.unanswered == 0),
+            "{gone:?}"
+        );
+        for request in [
+            dismiss,
+            Request::SubthreadResend {
+                thread: Some(id),
+                message: None,
+            },
+        ] {
+            let nothing = ask(&handle, request).await;
+            assert!(
+                matches!(&nothing, Response::Error { message } if message.contains("no such message")),
+                "{nothing:?}"
+            );
+        }
+        ask(&handle, Request::SubthreadArchive { thread: id }).await;
+        let resend = Request::SubthreadResend {
+            thread: Some(id),
+            message: None,
+        };
+        let refused = ask(&handle, resend).await;
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("is archived")),
+            "{refused:?}"
+        );
     })
     .await;
 }

@@ -400,3 +400,64 @@ async fn the_owner_hook_streams_a_thread() {
         Response::History { turns } if turns.is_empty()
     ));
 }
+
+/// ADR `a-side-thread-keeps-an-unanswered-message`: the page of a thread
+/// shows a message that got no answer, and its buttons move it once.
+#[cfg(feature = "thread-resend")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_thread_shows_a_message_with_no_answer() {
+    use littleguy_core::SubthreadId;
+    use littleguy_stores::SqliteStores;
+
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    let path = opened(&rig, &token).await;
+    let page = rig.client.get(&path).send().await;
+    page.assert_selector_count("#unanswered", 1);
+    page.assert_selector_count("#unanswered button", 0);
+    let id = SubthreadId::new(1).unwrap();
+    let memory = crate::memory::path_for(&rig.marker.with_file_name("lg.db"));
+    let stores = SqliteStores::open(memory).unwrap();
+    let fails = |key: &str, text: &str| {
+        let ask = stores.wake_subthread(id, key, text, 1_000).unwrap();
+        stores.fail_ask(ask.unwrap(), "HTTP 500 <b>").unwrap();
+        ask.unwrap()
+    };
+    let (one, two) = (fails("w-1", "pull <main>"), fails("w-2", "then test"));
+
+    let page = rig.client.get(&path).send().await;
+    page.assert_text_contains("#unanswered", "pull <main>");
+    page.assert_text_contains("#unanswered .error", "HTTP 500 <b>");
+    page.assert_selector_count("#unanswered button", 4);
+    assert!(!page.text().contains("A new thread."), "a message came");
+    // A page that stays open takes them with the list.
+    let list = rig.client.get("/threads?open=1").send().await;
+    list.assert_selector_count("#unanswered[hx-swap-oob] .approval", 2);
+
+    let gone = post(
+        &rig,
+        &token,
+        &format!("{path}/unanswered/{two}/dismiss"),
+        "",
+    )
+    .await;
+    gone.assert_status(200);
+    let resend = format!("{path}/unanswered/{one}/resend");
+    let sent = post(&rig, &token, &resend, "").await;
+    sent.assert_status(200);
+    let to = sent
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("hx-redirect"));
+    assert_eq!(to.map(|(_, to)| to.as_str()), Some(path.as_str()));
+    let again = post(&rig, &token, &resend, "").await;
+    again.assert_body_contains("no such message");
+    let page = loop {
+        let page = rig.client.get(&path).send().await;
+        if page.text().contains("you said") {
+            break page;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    page.assert_selector_count("#unanswered button", 0);
+}

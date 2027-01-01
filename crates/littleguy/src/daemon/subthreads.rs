@@ -52,6 +52,8 @@ mod report;
 #[cfg(feature = "self-debug")]
 mod spend;
 pub(super) mod tools;
+#[cfg(feature = "thread-resend")]
+mod unanswered;
 #[cfg(any(feature = "jobs", feature = "projects"))]
 mod wakes;
 
@@ -565,6 +567,13 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
         id: thread.id,
         title: thread.title.clone(),
         last_turn_failed: thread.last_turn_failed,
+        queued: thread.queued,
+        // A build without `thread-resend` has no command for them.
+        unanswered: if cfg!(feature = "thread-resend") {
+            thread.unanswered
+        } else {
+            0
+        },
         phase: match thread.phase {
             Phase::Idle => SubthreadPhase::Idle,
             Phase::Working => SubthreadPhase::Working,
@@ -678,6 +687,9 @@ const fn needs_threads(request: &Request) -> bool {
             | Request::SubthreadRename { .. }
             | Request::SubthreadArchive { .. }
             | Request::SubthreadRestore { .. }
+            | Request::SubthreadUnanswered { .. }
+            | Request::SubthreadResend { .. }
+            | Request::SubthreadDismiss { .. }
             | Request::InSubthread { .. }
     )
 }
@@ -1429,16 +1441,22 @@ impl Threads {
         daemon
             .begin_thread_turn(stores, id, &ask.key, ask.attended, owes)
             .await?;
+        let key = ask.key;
         let request = Request::Chat {
-            message_id: ask.key,
+            message_id: key.clone(),
             text: ask.text,
         };
         // The report says what came of it, an error too.
         let answer = daemon.handle_request(daemon.owner_uid, request).await;
-        if let Response::Error { message } = &answer {
-            tracing::warn!(%id, %message, "a message of the main chat failed");
+        match &answer {
+            // No op took the message, so no turn says that it failed.
+            Response::Error { message } if !daemon.ran(&key)? => {
+                tracing::warn!(%id, %message, "a message of the main chat did not run");
+                stores.fail_ask(ask.id, message)?;
+            }
+            // The end of the turn says whether it got an answer.
+            _ => stores.end_ask(ask.id)?,
         }
-        stores.end_ask(ask.id)?;
         self.settle(daemon, stores, id).await;
         Ok(true)
     }
@@ -1487,10 +1505,10 @@ impl Threads {
             if let Some(state) = outcome
                 && let Some(turn) = stores.turn_of(id)?
             {
-                let failed = report::failure_at(&state, turn.failures_before).is_some();
+                let failed = report::failure_at(&state, turn.failures_before);
                 // A crash or rejection between preparation and submission
                 // leaves both counters unchanged. It is not a success.
-                if failed
+                if failed.is_some()
                     || turn
                         .segments_before
                         .is_none_or(|before| state.segments > before)
@@ -1540,6 +1558,18 @@ impl Threads {
             }
             Request::SubthreadRestore { thread } => self.shift(*thread, Event::Restore),
             Request::InSubthread { thread, request } => self.ask(*thread, request).await,
+            Request::SubthreadUnanswered { .. }
+            | Request::SubthreadResend { .. }
+            | Request::SubthreadDismiss { .. } => {
+                #[cfg(feature = "thread-resend")]
+                let answer = self.unanswered(request);
+                #[cfg(not(feature = "thread-resend"))]
+                let answer = Ok(refused(crate::features::missing(
+                    "a message with no answer",
+                    "thread-resend",
+                )));
+                answer
+            }
             Request::Approvals => return self.approvals(main).await,
             #[cfg(feature = "self-debug")]
             Request::Spend { since_ms } => return self.spend(main, *since_ms).await,
@@ -1926,6 +1956,16 @@ impl super::Reads {
 }
 
 impl Daemon {
+    /// Whether the engine took the message `key`.
+    fn ran(&self, key: &str) -> Result<bool> {
+        Ok(littleguy_stores::runtime_state::has_signal_key(
+            self.owner_reads.as_ref(),
+            AGENT_WORKFLOW_NAME,
+            self.assistant().as_str(),
+            key,
+        )?)
+    }
+
     /// Both the last answer and the last error survive later ops. Remember
     /// the failure count so a report can tell which belongs to this turn.
     async fn begin_thread_turn(
@@ -1939,19 +1979,14 @@ impl Daemon {
         let agent = self.assistant().clone();
         // A retry (including an ask recovered before end_ask) runs no new
         // op. Leave the original turn intact, including its report obligation.
-        if littleguy_stores::runtime_state::has_signal_key(
-            self.owner_reads.as_ref(),
-            AGENT_WORKFLOW_NAME,
-            agent.as_str(),
-            key,
-        )? {
+        if self.ran(key)? {
             return Ok(());
         }
         let (failures, segments) = self
             .op_state(&agent)
             .await?
             .map_or((0, 0), |state| (state.failures, state.segments));
-        Ok(stores.begin_turn(id, attended, owes, failures, segments)?)
+        Ok(stores.begin_turn(id, key, (attended, owes), failures, segments)?)
     }
 
     /// Hosts the side threads of this daemon, and goes on with each turn

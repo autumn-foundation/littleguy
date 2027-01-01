@@ -432,9 +432,6 @@ fn the_replica_settings_follow_the_config() {
     assert_eq!(runtime.snapshot_interval, Duration::from_hours(24));
     assert_eq!(runtime.sync_interval, settings.sync_interval);
     assert!(runtime.verify_interval.is_none());
-    // Each checkpoint can cost a copy of the whole file, so they are rarer.
-    assert_eq!(runtime.max_wal_bytes, 64 << 20);
-    assert_eq!(settings.max_wal_bytes, 16 << 20);
     let tenant = fleet_config(Path::new("/data/fleet")).unwrap();
     assert_eq!(tenant.path.as_deref(), Some(TENANT_PATH));
     assert_eq!(tenant.idle_close_secs, 0);

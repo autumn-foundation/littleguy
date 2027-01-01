@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 87] = [
+pub const ALL: [Feature; 86] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -341,10 +341,6 @@ pub const ALL: [Feature; 87] = [
         on: cfg!(feature = "project-sprite"),
     },
     Feature {
-        name: "index-reflex",
-        on: cfg!(feature = "index-reflex"),
-    },
-    Feature {
         name: "durability",
         on: cfg!(feature = "durability"),
     },
@@ -376,7 +372,7 @@ pub const ALL: [Feature; 87] = [
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
 /// default feature can still turn one on, as `acp` does with `patches`.
-const OPT_IN: [&str; 11] = [
+const OPT_IN: [&str; 10] = [
     "camel",
     "camel-san-mateo",
     "google",
@@ -386,7 +382,6 @@ const OPT_IN: [&str; 11] = [
     "mutants",
     "change-review",
     "project-sprite",
-    "index-reflex",
     "durability",
 ];
 

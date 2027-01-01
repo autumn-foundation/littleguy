@@ -27,13 +27,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
-use littleguy_core::fault::{self, Fault};
 use littleguy_core::mcp_meta::McpMeta;
 use littleguy_core::refusal::refused;
 use littleguy_core::{McpServer, McpTransport};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ProtocolVersion,
-    RequestMetaObject, Tool as ListedTool,
+    CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion, RequestMetaObject,
+    Tool as ListedTool,
 };
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService, ServiceError,
@@ -497,11 +496,10 @@ impl Connection {
         arguments: Option<serde_json::Map<String, Value>>,
     ) -> Result<CallToolResult, AgentError> {
         let id = &self.server.id;
-        let client = self.client().await.map_err(|e| {
-            // The call changed nothing, but the agent did nothing wrong.
-            Fault::Service.mark();
-            refused(format!("the MCP server {id} is not open: {e}"))
-        })?;
+        let client = self
+            .client()
+            .await
+            .map_err(|e| refused(format!("the MCP server {id} is not open: {e}")))?;
         let mut params = CallToolRequestParams::new(name.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
@@ -522,25 +520,11 @@ impl Connection {
                      The call may have run. The next call opens a new connection"
                 )))
             }
-            Err(error) => {
-                if matches!(&error, ServiceError::McpError(data)
-                    if data.code == ErrorCode::INVALID_PARAMS)
-                {
-                    Fault::Agent.mark();
-                }
-                Err(refuse(format!(
-                    "the MCP server {id} refused the call: {error}"
-                )))
-            }
+            Err(error) => Err(refuse(format!(
+                "the MCP server {id} refused the call: {error}"
+            ))),
         }
     }
-}
-
-/// Whose fault the error `result` is, when the server says so. The word
-/// changes only the telemetry, never what the engine does with the call.
-fn fault_of(result: &CallToolResult) -> Option<Fault> {
-    let word = result.meta.as_ref()?.get(fault::META)?.as_str()?;
-    Fault::of(word)
 }
 
 /// One tool of an MCP server.
@@ -582,9 +566,6 @@ impl McpTool {
         let result = self.connection.call(&self.mcp_name, arguments).await?;
         let text = result_text(&result);
         if result.is_error == Some(true) {
-            if let Some(fault) = fault_of(&result) {
-                fault.mark();
-            }
             return Err(refuse(format!("the tool {} failed: {text}", self.name)));
         }
         Ok(Value::String(text))

@@ -27,10 +27,9 @@ use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 
 /// The tools of [`TestServer`], by name.
-pub const TOOLS: [&str; 9] = [
+pub const TOOLS: [&str; 8] = [
     "echo",
     "fail",
-    "wrong",
     "env",
     "structured",
     "picture",
@@ -96,15 +95,6 @@ impl TestServer {
             "fail" => Ok(CallToolResult::error(vec![ContentBlock::text(
                 "the test tool failed",
             )])),
-            "wrong" => {
-                let mut result =
-                    CallToolResult::error(vec![ContentBlock::text("a title is too long")]);
-                result
-                    .meta
-                    .get_or_insert_default()
-                    .insert(String::from("zerg/fault"), json!("agent"));
-                Ok(result)
-            }
             "env" => {
                 let name = argument(request, "name")?;
                 text(std::env::var(name).unwrap_or_else(|_| String::from("unset")))

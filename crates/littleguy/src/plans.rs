@@ -35,8 +35,6 @@ use std::sync::Arc;
 #[cfg(feature = "followups")]
 use std::sync::atomic::AtomicBool;
 
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
-use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::Tool;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::ToolContext;
@@ -44,6 +42,8 @@ use autumn_harvest_agent::ToolContext;
 use autumn_harvest_agent::flow::labels;
 #[cfg(any(feature = "plans", feature = "followups"))]
 use autumn_harvest_agent::reversibility::{Executed, Inverse, TargetRef, UndoToken};
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+use autumn_harvest_agent::{AgentError, ErrorKind};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{FnTool, ToolEffect};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
@@ -72,7 +72,7 @@ fn time(ms: Option<i64>) -> Value {
 
 #[cfg(any(feature = "plans", feature = "skills"))]
 pub fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(autumn_harvest_agent::ErrorKind::Tool, message)
+    AgentError::new(ErrorKind::Tool, message)
 }
 
 #[cfg(any(feature = "plans", feature = "skills"))]
@@ -175,7 +175,7 @@ fn read_goal(stores: &SqliteStores, goal: i64, now: i64) -> Result<Value, AgentE
     found
         .map(|row| json!({"goal": goal_json(row, now)}))
         .ok_or_else(|| {
-            littleguy_core::refusal::refused(format!(
+            refuse(format!(
                 "no goal {goal} is active or proposed. list_plans with no goal lists them"
             ))
         })
@@ -190,7 +190,7 @@ fn read_idea(stores: &SqliteStores, idea: i64) -> Result<Value, AgentError> {
         .map(|open| json!({"idea": open}))
         .or_else(|| find(&plans.answered).map(|done| json!({"answered_idea": done})))
         .ok_or_else(|| {
-            littleguy_core::refusal::refused(format!(
+            refuse(format!(
                 "no idea {idea} is open or newly answered. list_plans with no idea lists them"
             ))
         })
@@ -205,10 +205,10 @@ fn read_one(stores: &SqliteStores, input: &Value) -> Result<Option<Value>, Agent
         .filter(|name| !input[*name].is_null())
         .collect();
     if asked.len() > 1 {
-        return Err(littleguy_core::refusal::refused(format!(
-            "give only one of {} in a call",
-            asked.join(", ")
-        )));
+        return Err(AgentError::new(
+            ErrorKind::Tool,
+            format!("give only one of {} in a call", asked.join(", ")),
+        ));
     }
     match asked.first() {
         #[cfg(feature = "plans")]

@@ -136,8 +136,6 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
-#[cfg(feature = "index-reflex")]
-mod reflexes;
 mod request_parts;
 #[cfg(feature = "research")]
 mod research;
@@ -2529,7 +2527,6 @@ fn watch_fence(host: Option<&HostDurability>) -> Option<durability::Fence> {
 
 /// The fence of a build without `durability`: it never rises.
 #[cfg(not(feature = "durability"))]
-#[derive(Clone)]
 struct NoFence;
 
 #[cfg(not(feature = "durability"))]
@@ -3035,9 +3032,11 @@ async fn start_owner(
         if let (Some(text), Some(file)) = (&text, &file) {
             paths::write_env_config(file, text)?;
         }
-        // The config folder publishes the first view of the daemon, which
-        // reads the next wake from the runtime file.
-        steps.enter("the read of the next wake");
+        // The runtime is open now, so it can ship beside its tenant (ADR 0053).
+        #[cfg(feature = "durability")]
+        if let Some(host) = durable {
+            host.durability.ship_runtime()?;
+        }
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).
         // They read a copy of the config that runs: each reload writes it
@@ -3126,36 +3125,6 @@ async fn start_owner(
     Ok((started, pages, parts))
 }
 
-/// Ships the runtime of `durable` beside its tenant (ADR 0053) once the
-/// daemon listens.
-///
-/// The first ship folds the WAL into the runtime file and copies the whole
-/// file, which is gigabytes on a busy agent. On the disk of a Sprite, that
-/// work can hold up each later step of the start (ADR
-/// `a-start-leaves-the-disk-to-itself`). The daemon runs no job before it
-/// listens, so no turn waits longer for its ship. The daemon drops its
-/// `durable` when it ends, so [`close_files`] has the last one.
-#[cfg(feature = "durability")]
-fn ship_after_start<F: Send + Sync + 'static>(
-    mut started: Started,
-    durable: Arc<OpenFiles<F>>,
-) -> Started {
-    started.daemon = started.daemon.with_after_start(move || {
-        if let Some((Some(host), _)) = durable.get() {
-            host.durability.ship_runtime()?;
-        }
-        Ok(())
-    });
-    started
-}
-
-/// A build with no durability ships nothing.
-#[cfg(not(feature = "durability"))]
-fn ship_after_start<F>(started: Started, durable: Arc<OpenFiles<F>>) -> Started {
-    drop(durable);
-    started
-}
-
 /// Runs the daemon until `stop`, then waits for it to end.
 async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<()> {
     let stopped = async move { stop.notified().await };
@@ -3232,25 +3201,6 @@ fn set_slow_sql() -> Result<()> {
     Ok(())
 }
 
-/// The durable files that a start opens, and their fence.
-type OpenFiles<F> = std::sync::OnceLock<(Option<HostDurability>, Option<F>)>;
-
-/// Closes the durable files that the start opened, and returns their fence.
-async fn close_files<F: Clone + Send + Sync>(durable: Arc<OpenFiles<F>>) -> Option<F> {
-    match Arc::try_unwrap(durable).map(std::sync::OnceLock::into_inner) {
-        Ok(Some((files, fence))) => {
-            close_durability(files).await;
-            fence
-        }
-        // The start ended before it opened them.
-        Ok(None) => None,
-        Err(shared) => {
-            tracing::warn!("the durable files are still in use, so they do not close here");
-            shared.get().and_then(|(_, fence)| fence.clone())
-        }
-    }
-}
-
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let folder = config_folder(args.config.as_deref(), env);
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
@@ -3278,9 +3228,13 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // (issue 130).
     let plan = web::Plan::of(&config);
     web::check_port(&plan)?;
+    // The tenant database opens before the daemon, which keeps its stores
+    // there.
     // Background work holds the Sprite from here on: each store call,
     // each ship of a replica and each pass of a loop (issue #289).
     sprite_task::install();
+    let durable = open_durability(&config, &db).await?;
+    let fence = watch_fence(durable.as_ref());
     let starting = web::Starting::new(memory_dirs(&config, &db));
     // The handoff serves only beside the owner hook, which the start makes.
     let claims_handoff = handoff_of(&config, &db, true);
@@ -3294,9 +3248,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         db,
         socket: socket.clone(),
     };
-    // The start opens the durable files as one of its steps, because that
-    // can take a minute on a slow disk. They close below, after the daemon.
-    let durable = Arc::new(std::sync::OnceLock::new());
+    let durable = Arc::new(durable);
     let task_durable = Arc::clone(&durable);
     // The socket is this daemon's only once its start binds it. A start
     // that fails on a socket that another daemon holds leaves it alone.
@@ -3307,15 +3259,13 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
             // A Sprite pauses when no request comes, and a long start
             // answers none. The task keeps it running until the start ends.
             let begun = begin(&ready).await;
-            let started = Box::pin(async {
-                // The tenant database opens before the daemon, which keeps
-                // its stores there.
-                begun.steps.enter("the open of the tenant database");
-                let files = open_durability(&owner.config, &owner.db).await?;
-                let fence = watch_fence(files.as_ref());
-                let (files, _) = task_durable.get_or_init(|| (files, fence));
-                start_owner(owner, &args, &plan, files.as_ref(), &begun.steps).await
-            })
+            let started = Box::pin(start_owner(
+                owner,
+                &args,
+                &plan,
+                task_durable.as_ref().as_ref(),
+                &begun.steps,
+            ))
             .await;
             drop(begun);
             let (started, page, host) = match started {
@@ -3350,7 +3300,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
                 #[cfg(feature = "chat-relay")]
                 relay: host.relay,
             });
-            let started = ship_after_start(started, task_durable);
+            drop(task_durable);
             run_owner(started, stop).await
         })
     })
@@ -3361,7 +3311,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
-    let fence = close_files(durable).await;
+    if let Ok(durable) = Arc::try_unwrap(durable) {
+        close_durability(durable).await;
+    } else {
+        tracing::warn!("the durable files are still in use, so they do not close here");
+    }
     // The socket file goes with the daemon. A crash leaves it, and the next
     // start replaces it. A start that failed may not own the socket, so
     // the file stays.

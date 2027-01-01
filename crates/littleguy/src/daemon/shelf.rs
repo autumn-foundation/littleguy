@@ -1,7 +1,7 @@
 //! The shelf of the owner (ADR `the-owner-sees-which-skills-earn-their-place`).
 //!
 //! The skills folder holds each kept skill. The gate log records each
-//! skill that a message op or a tick loaded. This read sets the two side by side:
+//! skill that a message op loaded. This read sets the two side by side:
 //! each skill with the ops of a window that loaded it, and the skills that
 //! no op read. It changes nothing.
 //!

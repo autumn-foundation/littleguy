@@ -713,7 +713,7 @@ fn changes(tree: &Path, op: &Value) -> (u16, Value) {
 
 /// The rig of `app` on a project Sprite of the fake zerg, and a second
 /// project `local` with its checkout here.
-pub async fn sprite_rig(unattended: bool) -> (Rig, Fake) {
+async fn sprite_rig(unattended: bool) -> (Rig, Fake) {
     let root = tempfile::tempdir().unwrap().keep();
     let fake = Fake::start(&root).await;
     let base = fake.base.clone();

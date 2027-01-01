@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-11. ADR `a-tick-asks-the-gate-too` adds the ticks. Mark asked for it after his skills littleguy found
+Accepted, 2026-12-11. Mark asked for it after his skills littleguy found
 arXiv 2612.10543 (gwSkills). Mark: "it's all context injection ...
 putting a smart if (system 1 model) in front of that would be good,
 versus any deterministic conditional logic." The skills littleguy filed
@@ -48,7 +48,7 @@ today:
 | Notes, plans, projects | Only on a tool call | Later: name the notes or project that fit |
 | Owner profile, AGENTS.md (`owner_profile`) | Always, first in the request | No |
 | Clock line (`clock`) | Always, at the head of the message | No |
-| Tick prompt and tick rule (`wake`, `ticks`) | Time and attendance | The work that a tick reads: ADR `a-tick-asks-the-gate-too` |
+| Tick prompt and tick rule (`wake`, `ticks`) | Time and attendance | Later: the precheck already asks a model |
 
 The profile, AGENTS.md and the clock stay fixed. They are small, and the
 profile is the head of the prompt cache. A gate there would change the
@@ -96,8 +96,7 @@ prefix at each op and cost more than it saves.
 - **A gate never blocks a message.** The daemon waits up to `timeout_ms`.
   A gate that fails or runs late names nothing, and the op goes on.
 - **Message ops only.** The gate runs before each op of a message: a
-  person, a channel or a colleague. A tick keeps its fixed prompt, and asks
-  the gate about the work in its plans (ADR `a-tick-asks-the-gate-too`).
+  person, a channel or a colleague. A tick keeps its fixed prompt.
 - **A load event.** After each message op, the daemon records one row per
   piece that the gate named or that the run loaded: `load_skill` with its
   name, or a call of a catalog tool. Each row says whether the gate named
@@ -161,5 +160,5 @@ prefix at each op and cost more than it saves.
   wrong ones.
 - The gate line names a catalog tool, but the tool still waits behind
   `execute_tool`. The tools block and the cache stay as they were.
-- The memory and notes places in the table are the next consumers.
+- The memory, notes and tick places in the table are the next consumers.
   Each one needs its own question and its own line, not a new gate.

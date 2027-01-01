@@ -20,8 +20,8 @@ time. Most often no node waits.
 ## Decision
 
 - **Each lookup by a key has a property index.** `lookup::INDEXED` lists
-  the 16 pairs. Each open enables those that are missing, because a
-  directory of an older engine and one from a backup have none.
+  the 16 pairs. Each open enables them, because a directory of an older
+  engine and one from a backup have none.
 - **A lookup with no index fails in a debug build.** `Reads::find` checks
   the pair, so a test that runs a new lookup finds the gap.
 - **`scope` and `kind` have no index**, except for episodes and entities.

@@ -12,11 +12,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use autumn_harvest_agent::{LiveEvent, LiveSink};
-use littleguy_core::{MessageId, OpRunId};
 use tokio::sync::mpsc;
 
 use crate::protocol::Response;
-use crate::ticks::starts;
 
 /// How many pieces wait for a slow reader. The harness joins small deltas,
 /// so this holds many seconds of text. A piece that does not fit is
@@ -25,7 +23,8 @@ pub const LIVE_PIECES: usize = 256;
 
 /// Why a tool call of a stopped op fails, and why each of its editor calls
 /// ends. The model reads it, so it says what to do next.
-pub const STOPPED: &str = "The owner stopped this op. Call no more tools. \
+#[cfg(feature = "acp")]
+pub const STOPPED: &str = "The owner stopped this op in the editor. Call no more tools. \
                            End the turn with one short line.";
 
 /// One piece of a live answer, in order.
@@ -102,21 +101,6 @@ struct Taps {
     /// The owner stopped the op of that message.
     #[cfg(feature = "acp")]
     stopped: bool,
-    /// The op of the assistant that runs now, whatever started it.
-    op: Option<Op>,
-    /// The run of the op that the owner stopped by its run id.
-    halted: Option<OpRunId>,
-}
-
-/// An op of the assistant that runs: a message, a heartbeat, a wake, or
-/// work that goes on after a decision (ADR `the-owner-stops-any-op`).
-#[derive(Debug)]
-struct Op {
-    /// Its run id.
-    run: OpRunId,
-    /// When its first model call or tool call of this drive started, in
-    /// epoch milliseconds.
-    since_ms: i64,
 }
 
 /// Which run is the op of the current message.
@@ -276,99 +260,17 @@ impl Live {
         if taps.current.as_deref() != Some(message_id) {
             return false;
         }
-        self.end_calls(&mut taps);
-        drop(taps);
-        true
-    }
-
-    /// Marks the op of the current message as stopped, and ends each
-    /// editor call that waits. Only the op of the drive makes editor
-    /// calls, so each one is its. The caller holds the lock of `taps`, so
-    /// no call slips in after the drain.
-    #[cfg(feature = "acp")]
-    fn end_calls(&self, taps: &mut Taps) {
         taps.stopped = true;
-        for (_, call) in self.calls().drain() {
+        // Only the op of the drive makes editor calls, so each one is its.
+        // The drain holds the taps lock, so no call slips in after it.
+        let waiting: Vec<_> = self.calls().drain().collect();
+        drop(taps);
+        for (_, call) in waiting {
             let _ = call.send(crate::protocol::EditorAnswer::Failed {
                 message: String::from(STOPPED),
             });
         }
-    }
-
-    /// Notes that `run_id` calls the model or a tool. An approved tool call
-    /// runs before the next model call. A child run is a part of the op that
-    /// started it, and it can go on first after a decision.
-    pub(crate) fn works(&self, run_id: &str) {
-        // The engine makes each run id, so a bad one does not occur.
-        let Ok(run) = OpRunId::of(run_id) else {
-            return;
-        };
-        let mut taps = self.taps();
-        if taps.op.as_ref().is_none_or(|op| op.run != run) {
-            taps.op = Some(Op {
-                run,
-                since_ms: jiff::Timestamp::now().as_millisecond(),
-            });
-        }
-    }
-
-    /// The op that runs now, whatever started it. `None` while the
-    /// assistant rests or waits for a decision.
-    pub fn running(&self) -> Option<crate::protocol::RunningOp> {
-        let taps = self.taps();
-        let op = taps.op.as_ref()?;
-        let ours = matches!(&taps.run, Run::Id(id) if id == op.run.as_str());
-        let running = crate::protocol::RunningOp {
-            run: op.run.clone(),
-            since_ms: op.since_ms,
-            about: None,
-            message_id: taps
-                .current
-                .as_deref()
-                .filter(|_| ours)
-                .and_then(|id| MessageId::new(id).ok()),
-            stopping: halts(&taps, op.run.as_str()),
-        };
-        drop(taps);
-        #[cfg(feature = "thread-steps")]
-        let running = crate::protocol::RunningOp {
-            about: self.step_now().map(|step| step.about),
-            ..running
-        };
-        Some(running)
-    }
-
-    /// Stops the op of `run`, when it runs now, whatever started it (ADR
-    /// `the-owner-stops-any-op`). Returns whether it ran. Another op that
-    /// runs by now goes on: the owner did not see that one.
-    pub fn stop_run(&self, run: &OpRunId) -> bool {
-        let mut taps = self.taps();
-        if taps.op.as_ref().is_none_or(|op| op.run != *run) {
-            return false;
-        }
-        taps.halted = Some(run.clone());
-        #[cfg(feature = "acp")]
-        if matches!(&taps.run, Run::Id(id) if id == run.as_str()) {
-            self.end_calls(&mut taps);
-        }
-        drop(taps);
         true
-    }
-
-    /// Whether the owner stopped the op that ran last. The mark goes, so
-    /// one stop interrupts the run once. A stop of an op before that one
-    /// interrupts nothing.
-    pub(crate) fn take_halt(&self) -> bool {
-        let mut taps = self.taps();
-        let halted = taps.halted.take();
-        halted.is_some() && halted.as_ref() == taps.op.as_ref().map(|op| &op.run)
-    }
-
-    /// The drive ended, so no op runs.
-    pub(crate) fn rests(&self) {
-        let mut taps = self.taps();
-        taps.op = None;
-        taps.halted = None;
     }
 
     /// Stops the op of the drive that runs now, whatever its message, as
@@ -380,16 +282,31 @@ impl Live {
         current.is_some_and(|message_id| self.stop(&message_id))
     }
 
-    /// Whether the owner stopped the op of `run_id`, or the op that started
-    /// that run.
+    /// Whether `run_id` is the op of a message that the owner stopped.
+    #[cfg(feature = "acp")]
     pub fn stopped(&self, run_id: &str) -> bool {
-        halts(&self.taps(), run_id)
+        let taps = self.taps();
+        taps.stopped && taps.run == Run::Id(run_id.to_owned())
     }
 
     /// Why a tool call of `run_id` must not run, when the owner stopped its
-    /// op.
+    /// op. Only an editor stops an op.
+    #[cfg_attr(
+        not(feature = "acp"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only an editor stops an op, and this build has none"
+        )
+    )]
     pub fn refusal(&self, run_id: &str) -> Option<&'static str> {
-        self.stopped(run_id).then_some(STOPPED)
+        #[cfg(feature = "acp")]
+        return self.stopped(run_id).then_some(STOPPED);
+        #[cfg(not(feature = "acp"))]
+        {
+            let _ = run_id;
+            None
+        }
     }
 
     /// Whether the owner stopped the op of the current message. The mark
@@ -490,18 +407,6 @@ impl Live {
     }
 }
 
-/// Whether `taps` holds a stop of the op of `run_id`, or of the op that
-/// started that run.
-fn halts(taps: &Taps, run_id: &str) -> bool {
-    #[cfg(feature = "acp")]
-    if taps.stopped && matches!(&taps.run, Run::Id(run) if starts(run, run_id)) {
-        return true;
-    }
-    taps.halted
-        .as_ref()
-        .is_some_and(|run| starts(run.as_str(), run_id))
-}
-
 /// A tool call that runs until this drops.
 #[cfg(feature = "thread-steps")]
 #[derive(Debug)]
@@ -520,9 +425,6 @@ impl Drop for RunningStep<'_> {
 impl LiveSink for Live {
     fn send(&self, event: &LiveEvent) {
         let (LiveEvent::Start { run_id, .. } | LiveEvent::Delta { run_id, .. }) = event;
-        if matches!(event, LiveEvent::Start { .. }) {
-            self.works(run_id);
-        }
         // Every run leaves its text in the traces, watched or not.
         #[cfg(feature = "self-debug")]
         match event {
@@ -647,79 +549,5 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Piece::Text(String::from("a"))));
         // The map held the last sender, so the channel is closed now.
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
-    }
-
-    fn op(run: &str) -> OpRunId {
-        OpRunId::new(run).unwrap()
-    }
-
-    fn start(run: &str) -> LiveEvent {
-        LiveEvent::Start {
-            run_id: run.to_owned(),
-            step: 0,
-        }
-    }
-
-    #[test]
-    fn a_stop_by_run_takes_the_op_and_what_it_started() {
-        let live = Live::default();
-        assert_eq!(live.running(), None);
-        assert!(!live.stop_run(&op("a:s1")), "nothing runs");
-        live.send(&start("a:s1"));
-        live.send(&start("a:s1:scout"));
-        assert_eq!(live.running().unwrap().run, op("a:s1"), "a child is no op");
-        assert!(!live.stop_run(&op("a:s2")));
-        assert_eq!(live.refusal("a:s1"), None);
-        assert!(live.stop_run(&op("a:s1")));
-        assert!(live.running().unwrap().stopping);
-        assert_eq!(live.refusal("a:s1"), Some(STOPPED));
-        assert_eq!(live.refusal("a:s1:scout"), Some(STOPPED));
-        assert_eq!(live.refusal("a:s10"), None, "another op");
-        assert!(live.take_halt());
-        assert!(!live.take_halt(), "one stop interrupts once");
-        live.rests();
-        assert_eq!(live.running(), None);
-    }
-
-    #[test]
-    fn a_tool_call_names_the_op_before_a_model_call_does() {
-        let live = Live::default();
-        live.works("a:s1:d1");
-        assert_eq!(
-            live.running().unwrap().run,
-            op("a:s1"),
-            "a child goes on first"
-        );
-        assert!(live.stop_run(&op("a:s1")));
-        live.send(&start("a:s1"));
-        assert_eq!(live.refusal("a:s1"), Some(STOPPED), "the stop stays");
-        assert!(live.take_halt());
-    }
-
-    #[test]
-    fn a_stop_of_an_op_that_ended_interrupts_no_later_one() {
-        let live = Live::default();
-        live.send(&start("a:s1"));
-        assert!(live.stop_run(&op("a:s1")));
-        live.send(&start("a:s2"));
-        assert!(!live.running().unwrap().stopping);
-        assert_eq!(live.refusal("a:s2"), None);
-        assert!(!live.take_halt());
-    }
-
-    #[test]
-    fn the_op_names_its_own_message_only() {
-        let live = Live::default();
-        live.begin("m-1");
-        live.send(&start("a:s1"));
-        assert_eq!(
-            live.running().unwrap().message_id,
-            None,
-            "a tick runs first"
-        );
-        live.expect("a:s2");
-        live.send(&start("a:s2"));
-        let now = live.running().unwrap();
-        assert_eq!(now.message_id, Some(MessageId::new("m-1").unwrap()));
     }
 }

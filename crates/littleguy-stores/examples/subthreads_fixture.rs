@@ -55,7 +55,7 @@ const fn more_messages(n: u32) -> u32 {
 fn run_asks(stores: &SqliteStores, id: SubthreadId, now_ms: &mut i64) -> Outcome {
     while let Some(ask) = stores.next_ask(id)? {
         stores.move_subthread(id, Event::Start, *now_ms)?;
-        stores.begin_turn(id, ask.attended, true, 0)?;
+        stores.begin_turn(id, ask.attended, true)?;
         *now_ms += MINUTE_MS;
         stores.end_ask(ask.id)?;
         stores.move_subthread(id, Event::End, *now_ms)?;

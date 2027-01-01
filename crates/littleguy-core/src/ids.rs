@@ -165,26 +165,6 @@ id_type!(
     OwnerName,
     "owner name"
 );
-id_type!(
-    /// The run id of one op: a message, a heartbeat, a wake, or work that
-    /// goes on after a decision (ADR `the-owner-stops-any-op`).
-    OpRunId,
-    "run id"
-);
-
-impl OpRunId {
-    /// The op that the run `run_id` is a part of. The engine names an op
-    /// `<incarnation>:s<n>`, and each run below it adds a part. An
-    /// incarnation is a UUID, so it holds no colon.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the text is not a valid id.
-    pub fn of(run_id: &str) -> Result<Self, IdError> {
-        let end = run_id.match_indices(':').nth(1).map(|(end, _)| end);
-        Self::new(&run_id[..end.unwrap_or(run_id.len())])
-    }
-}
 
 /// The number of a side thread (ADR `a-littleguy-has-side-threads`).
 ///
@@ -322,17 +302,6 @@ mod tests {
             step,
             ..ToolContext::new(autumn_harvest_agent::RunId::new(run), call.to_owned())
         }
-    }
-
-    #[test]
-    fn a_run_names_its_op_and_a_bad_run_id_does_not_read() {
-        for run in ["a:s1", "a:s1:d2", "a:s1:d2:x"] {
-            assert_eq!(OpRunId::of(run).unwrap().as_str(), "a:s1");
-        }
-        assert_eq!(OpRunId::of("a").unwrap().as_str(), "a");
-        assert!(OpRunId::of("").is_err());
-        assert!(serde_json::from_str::<OpRunId>(r#""a:s1""#).is_ok());
-        assert!(serde_json::from_str::<OpRunId>(r#""a s1""#).is_err());
     }
 
     #[test]

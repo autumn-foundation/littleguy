@@ -292,22 +292,6 @@ fn the_op_ends_at_the_next_user_message() {
     assert_eq!(op_messages(&undone, "hi").len(), 3);
 }
 
-#[test]
-fn a_tick_starts_at_its_prompt_and_ends_at_the_next_message() {
-    let said = |role, text: &str| ChatMessage::text(role, text);
-    let ok = said(ChatRole::Assistant, "ok");
-    let transcript = vec![
-        said(ChatRole::User, "[littleguy heartbeat]\nold"),
-        ok.clone(),
-        said(ChatRole::User, "[littleguy heartbeat]\nnew"),
-        ok.clone(),
-        said(ChatRole::User, "hi"),
-        ok,
-    ];
-    assert_eq!(tick_messages(&transcript), &transcript[2..4]);
-    assert_eq!(tick_messages(&transcript[4..]), &[] as &[ChatMessage]);
-}
-
 #[tokio::test]
 async fn each_named_or_loaded_piece_is_one_row() {
     let config = config(GateBackend::Words);
@@ -317,7 +301,7 @@ async fn each_named_or_loaded_piece_is_one_row() {
         (Kind::Skill, String::from("surrogate")),
         (Kind::Skill, String::from("triage-inbox")),
     ];
-    let rows = loads(&routed, &loaded, 7, Some(&MessageId::new("lg-1").unwrap()));
+    let rows = loads(&routed, &loaded, 7, &MessageId::new("lg-1").unwrap());
     let view: Vec<(&str, bool, bool, Option<u16>)> = rows
         .iter()
         .map(|row| (row.name.as_str(), row.routed, row.loaded, row.p))
@@ -337,7 +321,7 @@ async fn each_named_or_loaded_piece_is_one_row() {
     );
     // With no gate, a load is still a row.
     let id = MessageId::new("lg-2").unwrap();
-    let none = loads(&Routed::none(), &loaded[..1], 1, Some(&id));
+    let none = loads(&Routed::none(), &loaded[..1], 1, &id);
     assert_eq!(none.len(), 1);
     assert_eq!((none[0].fingerprint.as_str(), none[0].p), (NO_GATE, None));
 }

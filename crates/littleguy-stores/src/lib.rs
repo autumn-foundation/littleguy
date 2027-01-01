@@ -147,7 +147,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 56;
+pub const SCHEMA_VERSION: i64 = 55;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -216,8 +216,7 @@ CREATE TABLE IF NOT EXISTS subthreads (
     stopping   INTEGER NOT NULL DEFAULT 0,
     base       TEXT,
     project    TEXT,
-    model      TEXT,
-    failures_before INTEGER
+    model      TEXT
 );
 CREATE TABLE IF NOT EXISTS subthread_asks (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2013,9 +2012,6 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 54 (ADR `a-thread-picks-its-model`): the model that the thread
     // asked for, as JSON. A thread on the model of the main chat has none.
     ("subthreads", "model", "TEXT"),
-    // Version 56: the failure count at the start of a side thread turn.
-    // Older turns have no baseline.
-    ("subthreads", "failures_before", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

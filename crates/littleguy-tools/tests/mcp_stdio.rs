@@ -95,7 +95,6 @@ async fn a_child_server_gives_its_tools_and_only_the_named_variables() -> Outcom
                 "kid__meta",
                 "kid__picture",
                 "kid__structured",
-                "kid__wrong",
             ],
         "the tool names differ",
     )?;

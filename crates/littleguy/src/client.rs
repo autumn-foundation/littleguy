@@ -524,14 +524,7 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
-        Response::Stopped { stopped: false } => (String::from("that op does not run"), true),
-        Response::Running { op: None } => (String::from("nothing runs now"), true),
-        Response::Running { op: Some(op) } => (
-            op.about
-                .clone()
-                .unwrap_or_else(|| String::from("the assistant thinks")),
-            true,
-        ),
+        Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
             entries,
             keep_days,

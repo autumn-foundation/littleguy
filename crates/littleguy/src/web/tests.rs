@@ -3444,27 +3444,6 @@ fn starting_client(starting: Starting) -> TestClient {
         .build()
 }
 
-/// Routes with no daemon behind them help no one, and the service starts
-/// lg again only when the process ends.
-#[tokio::test]
-async fn a_daemon_that_fails_after_it_serves_ends_the_app() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .unwrap();
-    let plan = Plan {
-        bind: port,
-        pages: true,
-        hooks: false,
-    };
-    let served = serve(Starting::default(), &plan, |_stop, _ready| {
-        tokio::spawn(async { anyhow::bail!("the ship did not start") })
-    });
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), served)
-        .await
-        .expect("the app must end when its daemon fails");
-    assert_eq!(ended.unwrap_err().to_string(), "the ship did not start");
-}
-
 #[tokio::test]
 async fn a_hook_before_the_daemons_serve_says_lg_starts() {
     let client = starting_client(Starting::default());
@@ -3490,25 +3469,6 @@ async fn a_hook_during_a_start_names_the_step() {
     let answer = client.post("/hooks/tick").send().await;
     answer.assert_status(503);
     answer.assert_body_contains("lg is starting\nthe open of the memory runs for 0 s");
-}
-
-#[tokio::test]
-async fn a_hook_during_a_start_lists_the_steps_that_ended() {
-    let starting = Starting::default();
-    let steps = starting.steps();
-    let client = starting_client(starting);
-    steps.enter("the open of the tenant database");
-    steps.enter("the read of the keys");
-    steps.enter("the open of the memory");
-    let answer = client.post("/hooks/owner").send().await;
-    answer.assert_status(503);
-    assert_eq!(
-        answer.text(),
-        "lg is starting\n\
-         the open of the memory runs for 0 s\n\
-         done: the open of the tenant database in 0 s\n\
-         done: the read of the keys in 0 s\n"
-    );
 }
 
 #[cfg(feature = "aletheia")]

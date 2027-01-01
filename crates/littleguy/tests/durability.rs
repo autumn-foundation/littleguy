@@ -391,15 +391,6 @@ fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
     );
     assert!(exists(&other.path("fleet/memory/mark.aletheia/data")));
     assert!(!text.contains("the memory does not open"), "{text}");
-    // The port serves before the tenant database opens, so a page can say
-    // what a slow open does (ADR `a-start-shows-its-steps`).
-    let at = |words: &str| {
-        text.find(words)
-            .ok_or_else(|| format!("no `{words}`: {text}"))
-    };
-    let step = at("the open of the tenant database")?;
-    assert!(at("the pages serve")? < step, "{text}");
-    assert!(step < at("the tenant database is durable")?, "{text}");
     Ok(())
 }
 
@@ -432,44 +423,6 @@ fn a_restart_keeps_the_notes_of_the_tenant_current() -> TestResult {
         assert!(!found.contains("(not current)"), "start {start}: {found}");
         assert!(!exists(&host.path("memory.db")), "start {start}");
     }
-    Ok(())
-}
-
-/// The first ship copies the whole runtime file, which holds the disk. So it
-/// begins only once lg listens (ADR `a-start-leaves-the-disk-to-itself`).
-#[test]
-fn the_runtime_ships_only_once_lg_listens() -> TestResult {
-    let host = host()?;
-    let log = host.path("lg.log");
-    let child = serve_command(&host)
-        .env("LG_LOG", "info")
-        .stdin(Stdio::null())
-        .stdout(std::fs::File::create(&log)?)
-        .stderr(std::fs::File::options().append(true).open(&log)?)
-        .spawn()?;
-    let running = Running(child);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let shipped = "the runtime starts to ship";
-    let text = loop {
-        let text = std::fs::read_to_string(&log)?;
-        if text.contains(shipped) {
-            break text;
-        }
-        if Instant::now() > deadline {
-            return Err(format!("the runtime did not ship: {text}").into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    stop(running)?;
-    let ships = text.find(shipped);
-    let listens = text.find("littleguy is listening");
-    assert!(listens.is_some() && listens < ships, "{text}");
-    // The daemon gives the files back, so the stop closes them.
-    let text = std::fs::read_to_string(&log)?;
-    assert!(
-        !text.contains("the durable files are still in use"),
-        "{text}"
-    );
     Ok(())
 }
 

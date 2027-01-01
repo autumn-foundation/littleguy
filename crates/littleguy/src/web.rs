@@ -134,9 +134,7 @@ impl Starting {
     }
 
     /// The body of the answer: the failure, or that lg starts, with the
-    /// step that runs, each move of the memory in flight, and each step
-    /// that ended. zerg reads these lines, so a change here needs one there
-    /// (ADR `a-start-shows-its-steps`).
+    /// step that runs and each move of the memory in flight.
     #[must_use]
     pub fn text(&self) -> String {
         if let Some(why) = self
@@ -152,9 +150,6 @@ impl Starting {
             lines.insert(0, format!("{step} runs for {}", age_text(age)));
         }
         lines.insert(0, String::from("lg is starting"));
-        for (step, took) in self.steps.done() {
-            lines.push(format!("done: {step} in {}", age_text(took)));
-        }
         lines.join("\n") + "\n"
     }
 }
@@ -549,7 +544,7 @@ pub fn with_assets(app: AppBuilder, plan: &Plan) -> AppBuilder {
 ///
 /// # Errors
 ///
-/// Returns an error when the daemon fails, also after its start.
+/// Returns an error when the job loop fails.
 pub async fn serve<F>(starting: Starting, plan: &Plan, daemon: F) -> anyhow::Result<()>
 where
     F: FnOnce(Arc<Notify>, Ready) -> JoinHandle<anyhow::Result<()>> + Send + 'static,
@@ -558,9 +553,7 @@ where
     let task: Arc<Mutex<Option<JoinHandle<anyhow::Result<()>>>>> = Arc::new(Mutex::new(None));
     // It turns true when the daemons end.
     let (ended, done) = tokio::sync::watch::channel(false);
-    // It wakes when the daemon fails by itself.
-    let failed = Arc::new(Notify::new());
-    let start = Mutex::new(Some((daemon, ended, Arc::clone(&failed))));
+    let start = Mutex::new(Some((daemon, ended)));
     let (start_stop, start_task) = (Arc::clone(&stop), Arc::clone(&task));
     let hook_stop = Arc::clone(&stop);
     if plan.pages {
@@ -574,14 +567,11 @@ where
             .on_startup(move |state| {
                 // The hook is `Fn`, and the daemon starts once.
                 let daemon = start.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some((daemon, ended, failed)) = daemon {
+                if let Some((daemon, ended)) = daemon {
                     let running = daemon(Arc::clone(&start_stop), Ready(state));
                     let watched = tokio::spawn(async move {
                         let result = running.await;
                         let _ = ended.send(true);
-                        if !matches!(result, Ok(Ok(()))) {
-                            failed.notify_one();
-                        }
                         result?
                     });
                     *start_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(watched);
@@ -605,11 +595,6 @@ where
         () = app => {}
         () = crate::system::stop_asked() => {
             tracing::info!("lg serve stops itself");
-        }
-        // Routes with no daemon behind them help no one. The service starts
-        // lg again only when the process ends.
-        () = failed.notified() => {
-            tracing::error!("the daemon failed, so lg serve stops");
         }
     }
     // The app can also end without its hooks, as when no route serves.

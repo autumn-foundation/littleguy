@@ -66,18 +66,13 @@ conversation in the same file waits for the first one, whatever `lg` does.
 - **A message waits on disk.** Each message of the main chat is a row in
   `subthread_asks` with the key of its tool call. The call returns at once,
   and the thread runs its messages in order. A restart goes on with them.
-  A thread with a queued message cannot be archived, even before its turn starts.
 - **A report is a wake.** A turn that the main chat asked for ends with a wake
   that is due now, so the main chat goes on by itself. The report has no
-  place in the count of chained wakes. A failed turn reports failure, never
-  an earlier answer. `read_thread` shows `last_error` beside the turns when
-  the last call failed, even if it left no turn in the transcript.
-  A turn that the owner asked for gives
+  place in the count of chained wakes. A turn that the owner asked for gives
   no report: the owner reads the answer in the thread. With `[tools] plans`
   off there is no wake, and the main chat reads the thread itself.
 - **The owner's threads stay with the owner.** The main chat reads a thread
-  that the owner opened, and writes there only while the owner watches (ADR
-  `the-main-chat-writes-to-the-threads-of-the-owner`). "Send to main chat" puts a
+  that the owner opened, but it never writes there. "Send to main chat" puts a
   message in the box of the main chat that names the thread, and the owner
   sends it. `lg threads send 3` does the same.
 - **No thread has more rights than the run that asked.** A turn that a
@@ -103,7 +98,7 @@ conversation in the same file waits for the first one, whatever `lg` does.
   own turn, and the thread starts with those.
 - **A loop is refused, not a number.** The same brief while its first thread
   is not archived, and the same message to one thread within an hour, are
-  refused. A message dropped before its turn does not count.
+  refused.
 - **A stop ends the turn soon, not at once.** A turn that runs calls no more
   tools. A turn that waits for the owner ends, with its request. Messages that
   wait are dropped, and no report comes.

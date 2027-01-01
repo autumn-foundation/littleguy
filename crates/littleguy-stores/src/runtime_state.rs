@@ -61,31 +61,6 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
     )
 }
 
-/// Whether Harvest already has this signal key in any run of the workflow.
-/// Match the chain-wide duplicate check of Harvest SQLite 0.12.
-///
-/// # Errors
-///
-/// Returns an error when the runtime cannot be read.
-#[cfg(feature = "subthreads")]
-pub fn has_signal_key(
-    db: &impl crate::runtime_reads::RuntimeFile,
-    workflow: &str,
-    id: &str,
-    key: &str,
-) -> Result<bool, AgentError> {
-    db.read(read_error, |conn| {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harvest_executions AS e \
-             JOIN harvest_signals AS s ON s.exec_id = e.exec_id \
-             WHERE e.workflow_name = ?1 AND e.workflow_id = ?2 AND s.idempotency_key = ?3)",
-            params![workflow, id, key],
-            |row| row.get(0),
-        )
-        .map_err(|error| read_error(&error))
-    })
-}
-
 /// A connection to `db` that cannot write, which reports to the SQL
 /// profile (ADR sql-profiling).
 pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {

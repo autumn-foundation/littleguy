@@ -323,6 +323,8 @@ impl Daemon {
             "the op has not ended, so the daemon naps and drives it again"
         );
         tokio::time::sleep(pause).await;
-        Ok(Some(self.drive_op(id).await?))
+        Ok(Some(
+            super::busy::drive(&mut self.rt, &self.kit.runtime, id).await?,
+        ))
     }
 }

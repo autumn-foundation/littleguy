@@ -72,7 +72,7 @@ impl Daemon {
             );
             let op = AgentOp::Control(Control::ReloadProfile);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
-            self.drive_unasked(&id).await?;
+            super::busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         }
         self.reload_due = false;
         self.profile_read = None;

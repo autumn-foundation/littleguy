@@ -49,12 +49,7 @@ pub(super) fn covered(label: &str, property: &str) -> bool {
     WHOLE.contains(&property) || INDEXED.contains(&(label, property))
 }
 
-/// Enables the property indexes of [`INDEXED`] that the engine does not
-/// have yet.
-///
-/// The engine saves its whole list at each `enable`, also for an index that
-/// it has. A save waits twice for the disk. On the busy disk of a Sprite,
-/// the 32 waits held each start (ADR `a-start-leaves-the-disk-to-itself`).
+/// Enables the property indexes of [`INDEXED`].
 ///
 /// # Errors
 ///
@@ -63,9 +58,7 @@ pub(super) fn covered(label: &str, property: &str) -> bool {
 pub(super) async fn index(db: &super::health::Db) -> Result<(), AletheiaDbError> {
     db.with_engine("memory_lookups", |engine| {
         for (label, property) in INDEXED {
-            if !engine.has_property_index(label, property) {
-                engine.property_index(label, property).enable()?;
-            }
+            engine.property_index(label, property).enable()?;
         }
         Ok::<_, aletheiadb::Error>(())
     })
@@ -123,42 +116,6 @@ mod tests {
         }
         assert_eq!(removed, 1);
         assert_eq!(indexes(&dir).await, all);
-    }
-
-    /// The file identity of each saved list of indexes below `dir`. A save
-    /// renames a new file over the old one, so the identity changes.
-    #[cfg(unix)]
-    fn saved_lists(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
-        use std::os::unix::fs::MetadataExt;
-
-        let mut found = Vec::new();
-        let mut left = vec![dir.to_path_buf()];
-        while let Some(at) = left.pop() {
-            for entry in std::fs::read_dir(at).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    left.push(path);
-                } else if path.ends_with("property_indexes.dat") {
-                    let id = std::fs::metadata(&path).unwrap().ino();
-                    found.push((path, id));
-                }
-            }
-        }
-        found
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_reopen_saves_no_index_that_the_disk_has() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join(DIRECTORY);
-        indexes(&dir).await;
-        let before = saved_lists(&dir);
-        assert_eq!(before.len(), 1);
-        // The held file keeps its inode number from a second use.
-        let _held = std::fs::File::open(&before[0].0).unwrap();
-        assert_eq!(indexes(&dir).await.len(), INDEXED.len());
-        assert_eq!(saved_lists(&dir), before, "a reopen wrote the list again");
     }
 
     #[test]

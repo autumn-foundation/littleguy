@@ -1,9 +1,9 @@
 //! The tools of the main chat for its side threads (ADR
 //! `a-littleguy-has-side-threads`).
 //!
-//! `threads` opens a thread for a job, writes to it, stops it and archives
-//! it. It only writes rows, and the host runs them. So the main chat goes
-//! on at once. `read_thread` lists and reads the threads, and
+//! `threads` lists the threads, opens one for a job, writes to it, stops it
+//! and archives it. It only writes rows, and the host runs them. So the main
+//! chat goes on at once. `read_thread` lists and reads the threads, and
 //! `take_thread_files` merges the files of one into the workspace.
 //!
 //! A side thread has none of these tools, so threads never nest.
@@ -96,6 +96,7 @@ fn row(thread: &Subthread) -> Value {
         "thread": thread.id.get(),
         "name": entry.name(),
         "state": entry.phase.label(),
+        "project": thread.project,
         "opened_by": match thread.opener {
             Opener::Owner => "owner",
             Opener::Assistant => "you",
@@ -136,7 +137,8 @@ impl Main {
                 name(&thread)
             ),
             Asked::OfOwner(thread) => format!(
-                "the owner opened side thread {}. You can read it, but only the owner writes in it",
+                "the owner opened side thread {}. You write in it only in a turn where the owner \
+                 asks you to, and only the owner stops or archives it",
                 name(&thread)
             ),
             Asked::Archived(thread) => {
@@ -159,7 +161,9 @@ impl Main {
             now_ms: now_ms(),
         };
         let started = |thread: &Subthread| {
-            let next = if self.reports {
+            // A thread of the owner reports to the owner, in its own chat.
+            let reports = self.reports && thread.opener == Opener::Assistant;
+            let next = if reports {
                 "It works on its own now, and its answer wakes you. Do not wait for it."
             } else {
                 "It works on its own now. Read its answer later with read_thread."
@@ -167,6 +171,7 @@ impl Main {
             json!({"thread": thread.id.get(), "name": entry_of(thread).name(), "next": next})
         };
         match tool_args::text(input, "action").map_err(refused)? {
+            "list" => Ok(json!({"threads": self.listed(row)?})),
             "open" => {
                 let brief = filled(input, "message")?;
                 let named = input["name"].as_str().unwrap_or(brief);
@@ -200,9 +205,18 @@ impl Main {
                 Ok(row)
             }
             other => Err(refused(format!(
-                "there is no action `{other}`. Use one of: open, message, stop, archive"
+                "there is no action `{other}`. Use one of: list, open, message, stop, archive"
             ))),
         }
+    }
+
+    /// The threads that are not archived, each one as `shown` gives it.
+    fn listed(&self, shown: impl Fn(&Subthread) -> Value) -> Result<Vec<Value>, AgentError> {
+        let threads = self.stores.subthreads()?;
+        let live = threads
+            .iter()
+            .filter(|thread| thread.phase != Phase::Archived);
+        Ok(live.map(shown).collect())
     }
 
     /// Archives the thread `id`, when the assistant opened it and it rests.
@@ -234,13 +248,7 @@ impl Main {
     /// What `read_thread` answers to `input`.
     async fn read(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         if input["thread"].is_null() {
-            let threads: Vec<Value> = self
-                .stores
-                .subthreads()?
-                .iter()
-                .filter(|thread| thread.phase != Phase::Archived)
-                .map(|thread| self.seen(thread))
-                .collect();
+            let threads = self.listed(|thread| self.seen(thread))?;
             return Ok(json!({"threads": threads}));
         }
         let id = number(input)?;
@@ -267,8 +275,19 @@ impl Main {
             .and_then(|last| usize::try_from(last).ok())
             .unwrap_or(DEFAULT_TURNS)
             .clamp(1, MAX_TURNS);
-        let turns = host.turns(id).await.map_err(|error| failed(&error))?;
+        let conversation = host
+            .conversation(id)
+            .await
+            .map_err(|error| failed(&error))?;
+        let state = conversation.as_deref().map(super::Conversation::state);
+        let turns = super::super::turns_at(state);
         let mut answer = self.seen(&thread);
+        if let Some(state) = state
+            && let Some(turn) = self.stores.turn_of(id)?
+            && let Some(error) = super::report::failure_at(state, turn.failures_before)
+        {
+            answer["last_error"] = json!(error);
+        }
         answer["turns"] = json!(shown(&turns, find, last));
         match sides {
             Ok(sides) => answer["changed_files"] = json!(sides.changed()),
@@ -332,10 +351,13 @@ const THREADS: &str = "Give a job to a side thread of yours. It is you, in a con
     workspace files, and does not see this chat. Use it for a job that takes many steps or that \
     can run while you go on, and one thread for each job. A small job you do here. One action \
     per call:\n\
+    - list: each open thread with its number, name, state, project and who opened it. Use it to \
+    find the threads that a message is for.\n\
     - open (message, name): open a thread for a job. The message is all that it knows, so say the \
     goal, what you know already, and what to give back.\n\
-    - message (thread, message): write to a thread that you opened, for more work or a \
-    correction. It waits until the turn of the thread ends.\n\
+    - message (thread, message): send a message to a thread, for more work or a correction. It \
+    waits until the turn of the thread ends. In a thread that the owner opened, write only what \
+    the owner asks you to pass on. For more than one thread, make one call for each.\n\
     - stop (thread): end the turn of a thread that you opened. It gives no report.\n\
     - archive (thread): put a thread that you opened away when its job is done.";
 
@@ -348,7 +370,7 @@ fn threads(main: &Main) -> Arc<dyn Tool> {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["open", "message", "stop", "archive"]},
+                "action": {"type": "string", "enum": ["list", "open", "message", "stop", "archive"]},
                 "thread": {"type": "integer", "minimum": 1, "description": "The number of the thread."},
                 "message": {"type": "string", "description": "For open: the job. For message: the text."},
                 "name": {"type": "string", "description": "For open: a short name for the owner."},
@@ -373,7 +395,7 @@ fn read_thread(main: &Main) -> Arc<dyn Tool> {
     FnTool::with_context(
         "read_thread",
         format!(
-            "Read a side thread: its state, what it does now, its turns and the files that it \
+            "Read a side thread: its state, what it does now, its turns, `last_error` if it failed, and the files that it \
              changed. Without `thread`, list the threads, also those that the owner opened. `find` keeps only the \
              turns with those words. `last` sets how many turns, {DEFAULT_TURNS} when left out \
              and at most {MAX_TURNS}. `file` reads one file of the thread in place of its turns."

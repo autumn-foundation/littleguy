@@ -75,7 +75,7 @@ impl Skills {
             ops: meter
                 .u64_counter("lg.skill.ops")
                 .with_description(
-                    "The message ops with a skill that the gate named or the op loaded",
+                    "The ops and ticks with a skill that the gate named or the op loaded",
                 )
                 .build(),
             #[cfg(feature = "skills")]
@@ -182,7 +182,7 @@ pub fn skill_load(name: &str) {
     }
 }
 
-/// Records what one message op did with the skill `name`.
+/// Records what one message op or tick did with the skill `name`.
 #[cfg(feature = "gate")]
 pub fn skill_op(name: &str, load: Load) {
     if let Some(skills) = SKILLS.get() {

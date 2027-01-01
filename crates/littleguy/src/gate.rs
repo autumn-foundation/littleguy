@@ -11,6 +11,9 @@
 //! ones the run loaded, in `gate_log`. It records the loads with no gate
 //! too. So an owner can see the load rate of each skill.
 //!
+//! A tick has no message. Its gate asks about each piece of work that it
+//! reads from its plans ([`work`], ADR `a-tick-asks-the-gate-too`).
+//!
 //! A gate never blocks a message. A gate that fails or runs past
 //! `timeout_ms` names nothing, and the op goes on.
 
@@ -135,6 +138,26 @@ impl Routed {
 }
 
 impl Routed {
+    /// The pieces that the gate named, best first.
+    #[must_use]
+    pub fn picked(&self) -> Vec<&Question> {
+        self.named
+            .iter()
+            .filter_map(|&at| self.scored.get(at))
+            .map(|(piece, _)| piece)
+            .collect()
+    }
+
+    /// The name and the probability of each piece that the gate named.
+    #[must_use]
+    pub fn names(&self) -> Vec<(&str, u16)> {
+        self.named
+            .iter()
+            .filter_map(|&at| self.scored.get(at))
+            .map(|(piece, p)| (piece.name.as_str(), *p))
+            .collect()
+    }
+
     /// The routing of an op with no gate.
     #[must_use]
     pub fn none() -> Self {
@@ -261,25 +284,44 @@ pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatM
                         if littleguy_core::clock::unstamped(text.trim()).trim() == asked)
                 })
         })
-        .map_or(&[], |start| {
-            // A tick can run after the op in the same drive. The op ends
-            // at the next user message, so a tick load is not counted.
-            let end = transcript[start + 1..]
-                .iter()
-                .position(crate::engine_note::opens_turn)
-                .map_or(transcript.len(), |at| start + 1 + at);
-            &transcript[start..end]
+        // A tick can run after the op in the same drive. The op ends at the
+        // next user message, so a tick load is not counted.
+        .map_or(&[], |start| op_from(transcript, start))
+}
+
+/// The messages of the newest tick of `transcript`, up to the next user
+/// message. A transcript with no tick has none.
+#[must_use]
+pub fn tick_messages(transcript: &[ChatMessage]) -> &[ChatMessage] {
+    transcript
+        .iter()
+        .rposition(|message| {
+            message.role == ChatRole::User
+                && message.content.iter().any(
+                    |part| matches!(part, ContentPart::Text(text) if crate::wake::is_tick(text)),
+                )
         })
+        .map_or(&[], |start| op_from(transcript, start))
+}
+
+/// The messages of `transcript` from `start` up to the next user message.
+/// The note of an undo is part of the op.
+fn op_from(transcript: &[ChatMessage], start: usize) -> &[ChatMessage] {
+    let end = transcript[start + 1..]
+        .iter()
+        .position(crate::engine_note::opens_turn)
+        .map_or(transcript.len(), |at| start + 1 + at);
+    &transcript[start..end]
 }
 
 /// The rows of one op: each piece that the line named or that the op
-/// loaded.
+/// loaded. A tick has no `message`.
 #[must_use]
 pub fn loads(
     routed: &Routed,
     loaded: &[(Kind, String)],
     at_ms: i64,
-    message: &MessageId,
+    message: Option<&MessageId>,
 ) -> Vec<Load> {
     let mut rows: Vec<Load> = routed
         .named
@@ -293,7 +335,7 @@ pub fn loads(
             p: Some(*p),
             routed: true,
             loaded: loaded.contains(&(piece.kind, piece.name.clone())),
-            message: Some(message.clone()),
+            message: message.cloned(),
         })
         .collect();
     for (kind, name) in loaded {
@@ -316,7 +358,7 @@ pub fn loads(
             p,
             routed: false,
             loaded: true,
-            message: Some(message.clone()),
+            message: message.cloned(),
         });
     }
     rows
@@ -324,3 +366,4 @@ pub fn loads(
 
 #[cfg(test)]
 mod tests;
+pub mod work;

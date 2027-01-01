@@ -50,9 +50,11 @@ impl AgentModel for Gated {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let held = littleguy_core::op_plan::before_tail(&request.messages)
+        let text = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
-            .is_some_and(|message| MemoryModel::text(message).starts_with("hold"));
+            .map(MemoryModel::text)
+            .unwrap_or_default();
+        let held = text.starts_with("hold");
         Box::pin(async move {
             let session = crate::telemetry::session_now();
             self.sessions.lock().unwrap().push(session);
@@ -61,6 +63,12 @@ impl AgentModel for Gated {
             }
             let system = request.messages.first().map(MemoryModel::text);
             let of_thread = system.is_some_and(|text| text.contains("side thread #"));
+            if of_thread && text.starts_with("refuse this") {
+                return Err(AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Provider,
+                    "HTTP 400: refused",
+                ));
+            }
             let next = (!of_thread)
                 .then(|| self.script.lock().unwrap().pop_front())
                 .flatten();
@@ -1012,6 +1020,119 @@ async fn reported(stores: &SqliteStores, turn: u64) {
         .unwrap_or_else(|_| panic!("no report {key}"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_thread_keeps_its_failure_when_it_refuses_a_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let thread = new_thread(&handle, "open-1").await;
+        say(&handle, thread, "m-1", "first question").await;
+        let failed = ask(&handle, beside(thread, request("m-2", "refuse this"))).await;
+        assert!(
+            matches!(&failed, Response::NoAnswer { reason } if reason.contains("HTTP 400")),
+            "{failed:?}"
+        );
+        ask(&handle, Request::SubthreadArchive { thread }).await;
+        let refused = ask(&handle, beside(thread, request("m-3", "try again"))).await;
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("archived")),
+            "{refused:?}"
+        );
+        let restored = ask(&handle, Request::SubthreadRestore { thread }).await;
+        assert!(
+            matches!(restored, Response::Subthread { .. }),
+            "{restored:?}"
+        );
+        let read = call(
+            &handle,
+            "read-restored",
+            "read_thread",
+            &json!({"thread": 1}),
+        )
+        .await;
+        assert!(
+            read.contains("last_error") && read.contains("HTTP 400"),
+            "{read}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaying_a_message_keeps_the_failure_of_the_latest_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let thread = new_thread(&handle, "open-1").await;
+        say(&handle, thread, "m-1", "first question").await;
+        let failed = ask(&handle, beside(thread, request("m-2", "refuse this"))).await;
+        assert!(
+            matches!(&failed, Response::NoAnswer { reason } if reason.contains("HTTP 400")),
+            "{failed:?}"
+        );
+        for (key, text) in [("m-2", "refuse this"), ("m-1", "first question")] {
+            let replay = ask(&handle, beside(thread, request(key, text))).await;
+            assert!(matches!(replay, Response::Duplicate { .. }), "{replay:?}");
+            let read = call(
+                &handle,
+                &format!("read-{key}"),
+                "read_thread",
+                &json!({"thread": 1}),
+            )
+            .await;
+            assert!(
+                read.contains("last_error") && read.contains("HTTP 400"),
+                "{read}"
+            );
+        }
+    })
+    .await;
+}
+
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_second_message_reports_the_failure_and_keeps_the_first_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let open = json!({"action": "open", "name": "Job", "message": "first question"});
+        call(&handle, "c-1", "threads", &open).await;
+        reported(&stores, 1).await;
+        let more = json!({"action": "message", "thread": 1, "message": "refuse this"});
+        call(&handle, "c-2", "threads", &more).await;
+        reported(&stores, 2).await;
+        let wakes = stores.pending_wakes().unwrap();
+        let report = &wakes.last().unwrap().about;
+        assert!(
+            report.contains("It failed:") && report.contains("HTTP 400"),
+            "{report}"
+        );
+        assert!(!report.contains("first question"), "{report}");
+        let read = call(&handle, "c-3", "read_thread", &json!({"thread": 1})).await;
+        assert!(read.contains("first question"), "{read}");
+        assert!(
+            read.contains("last_error") && read.contains("HTTP 400"),
+            "{read}"
+        );
+        let retry = json!({"action": "message", "thread": 1, "message": "third question"});
+        call(&handle, "c-4", "threads", &retry).await;
+        reported(&stores, 3).await;
+        let wakes = stores.pending_wakes().unwrap();
+        let report = &wakes.last().unwrap().about;
+        assert!(
+            report.contains("outside") && !report.contains("failed"),
+            "{report}"
+        );
+        let read = call(&handle, "c-5", "read_thread", &json!({"thread": 1})).await;
+        assert!(
+            read.contains("ok: third question") && !read.contains("last_error"),
+            "{read}"
+        );
+    })
+    .await;
+}
+
 #[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_main_chat_gives_a_thread_a_job_and_takes_its_files() {
@@ -1229,6 +1350,45 @@ async fn one_due_goal_or_a_person_gets_no_hint() {
     .await;
 }
 
+/// ADR `the-main-chat-writes-to-the-threads-of-the-owner`: one request of
+/// the owner to the main chat reaches the threads that the owner opened, and
+/// brings them no mark. A heartbeat reaches none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_chat_passes_a_message_on_to_the_threads_of_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let ids = [
+            new_thread(&handle, "k-1").await,
+            new_thread(&handle, "k-2").await,
+        ];
+        let list = call(&handle, "c-1", "threads", &json!({"action": "list"})).await;
+        assert_eq!(list.matches(r#""opened_by":"owner""#).count(), 2, "{list}");
+        for (n, id) in ids.into_iter().enumerate() {
+            let pull = json!({"action": "message", "thread": id.get(), "message": "pull main"});
+            let sent = call(&handle, &format!("m-{n}"), "threads", &pull).await;
+            assert!(sent.contains("Read its answer later"), "{sent}");
+            let wait = async {
+                while turns_of(&handle, id).await < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(LONG, wait).await.unwrap();
+            let shown = ask(&handle, beside(id, Request::Thread)).await;
+            let shown = format!("{shown:?}");
+            assert!(shown.contains("The main chat passes this on"), "{shown}");
+            assert!(shown.contains("pull main"), "{shown}");
+            let turn = stores.turn_of(id).unwrap().unwrap();
+            assert!(!turn.owes && !turn.marks.outside, "{turn:?}");
+        }
+        let stop = json!({"action": "stop", "thread": ids[0].get()});
+        let stop = call(&handle, "c-2", "threads", &stop).await;
+        assert!(stop.contains("only the owner stops"), "{stop}");
+    })
+    .await;
+}
+
 /// The main chat writes a file and opens a thread in one turn. The engine
 /// did not commit that file yet, and the thread starts with it.
 #[cfg(feature = "followups")]
@@ -1270,8 +1430,8 @@ async fn a_thread_starts_with_the_files_of_the_turn_that_opens_it() {
     .await;
 }
 
-/// The owner reads the answer in the thread, so only a turn that the main
-/// chat asked for gives a report.
+/// The owner reads the answer in the thread, so a thread of the owner gives
+/// no report, also after a message that the main chat passed on.
 #[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_of_the_owner_gives_no_report() {
@@ -1282,13 +1442,20 @@ async fn a_turn_of_the_owner_gives_no_report() {
         let owned = new_thread(&handle, "k-1").await;
         say(&handle, owned, "c-1", "hello").await;
         let write = json!({"action": "message", "thread": 1, "message": "more"});
-        let refused = call(&handle, "c-2", "threads", &write).await;
-        assert!(refused.contains("only the owner writes"), "{refused}");
+        call(&handle, "c-2", "threads", &write).await;
+        let wait = async {
+            while turns_of(&handle, owned).await < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(LONG, wait).await.unwrap();
+        // The thread comes to rest after its report, if it gives one.
+        until(&handle, owned, SubthreadPhase::Idle).await;
         let folder = stores.subthreads().unwrap()[0].folder();
-        assert_eq!(
-            stores.wake_by_key(&format!("thread:{folder}:1")).unwrap(),
-            None
-        );
+        for turn in 1..=2 {
+            let key = format!("thread:{folder}:{turn}");
+            assert_eq!(stores.wake_by_key(&key).unwrap(), None, "{key}");
+        }
     })
     .await;
 }
@@ -1944,6 +2111,89 @@ mod asking {
             until(&handle, one, SubthreadPhase::Idle).await;
             assert!(listed(&handle).await.iter().all(|entry| entry.step.is_none()));
             assert_eq!(say(&handle, two, "c-4", "hello").await, "ok: hello");
+        })
+        .await;
+    }
+
+    /// Each conversation says what it runs and stops it, beside its loop
+    /// (ADR `the-owner-stops-any-op`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_by_run_reaches_its_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Semaphore::new(0));
+        let backend = Arc::new(CountingBackend {
+            gate: Some(Arc::clone(&gate)),
+            ..CountingBackend::default()
+        });
+        let mut config = sandbox_config(None, 3600);
+        config.tools.catalog = Some(false);
+        config.sandbox.as_mut().unwrap().approve = littleguy_core::SandboxApprove::Dangerous;
+        let daemon = open_asking(dir.path(), &config, &backend);
+        serving(dir.path(), daemon, move |handle| async move {
+            let running = |answer| {
+                let Response::Running { op } = answer else {
+                    panic!("the op comes back: {answer:?}");
+                };
+                op
+            };
+            let one = new_thread(&handle, "k-1").await;
+            let nobody = SubthreadId::new(99).unwrap();
+            let unknown = ask(&handle, beside(nobody, Request::Running)).await;
+            assert!(matches!(unknown, Response::Error { .. }), "{unknown:?}");
+            let idle = ask(&handle, beside(one, Request::Running)).await;
+            assert_eq!(running(idle), None);
+            for thread in [Some(one), None] {
+                let within = |request| match thread {
+                    Some(thread) => beside(thread, request),
+                    None => request,
+                };
+                let other = |request| match thread {
+                    Some(_) => request,
+                    None => beside(one, request),
+                };
+                let turn = tokio::spawn({
+                    let handle = handle.clone();
+                    let message = within(request("c-1", "run echo hi"));
+                    async move { ask(&handle, message).await }
+                });
+                let look = async {
+                    loop {
+                        let op = running(ask(&handle, within(Request::Running)).await);
+                        // The model thinks first, and a build with
+                        // `thread-steps` then names the call.
+                        if let Some(op) = op
+                            && (op.about.is_some() || cfg!(not(feature = "thread-steps")))
+                        {
+                            return op;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                let op = tokio::time::timeout(LONG, look).await.unwrap();
+                assert_eq!(
+                    op.message_id,
+                    Some(littleguy_core::MessageId::new("c-1").unwrap())
+                );
+                assert_eq!(
+                    op.about.as_deref(),
+                    cfg!(feature = "thread-steps").then_some("Running echo hi")
+                );
+                assert_eq!(running(ask(&handle, other(Request::Running)).await), None);
+                let stop = Request::StopRun {
+                    run: op.run.clone(),
+                };
+                let elsewhere = ask(&handle, other(stop.clone())).await;
+                assert_eq!(elsewhere, Response::Stopped { stopped: false });
+                let stopped = ask(&handle, within(stop.clone())).await;
+                assert_eq!(stopped, Response::Stopped { stopped: true });
+                let now = running(ask(&handle, within(Request::Running)).await).unwrap();
+                assert!(now.stopping);
+                // The call that runs still ends.
+                gate.add_permits(1);
+                assert_eq!(reply(turn.await.unwrap()), "ran: hi");
+                let late = ask(&handle, within(stop)).await;
+                assert_eq!(late, Response::Stopped { stopped: false });
+            }
         })
         .await;
     }

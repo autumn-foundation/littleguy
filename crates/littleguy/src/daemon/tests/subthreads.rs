@@ -1099,6 +1099,17 @@ async fn replaying_a_message_keeps_the_failure_of_the_latest_turn() {
         let bad = ask(&handle, beside(thread, request("", "invalid"))).await;
         assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
         assert!(listed(&handle).await[0].last_turn_failed);
+        #[cfg(not(feature = "acp"))]
+        {
+            let editor = Request::EditorChat {
+                message_id: "m-3".into(),
+                text: "unsupported".into(),
+                editor: None,
+            };
+            let bad = ask(&handle, beside(thread, editor)).await;
+            assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
+            assert!(listed(&handle).await[0].last_turn_failed);
+        }
         for (key, text) in [("m-2", "refuse this"), ("m-1", "first question")] {
             let replay = ask(&handle, beside(thread, request(key, text))).await;
             assert!(matches!(replay, Response::Duplicate { .. }), "{replay:?}");

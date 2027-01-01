@@ -418,6 +418,10 @@ impl Daemon {
             // The reviewer may have noted why the owner decides.
             let record = stores.approval(id)?.unwrap_or(record);
             let key = notice_key(id, self.approver.now().as_ref());
+            #[cfg(feature = "thread-notices")]
+            {
+                self.checked_notice = Some(key.clone());
+            }
             if !stores.was_sent(&key)? {
                 #[cfg(feature = "oauth")]
                 let link = if connect {
@@ -437,6 +441,10 @@ impl Daemon {
                 let current = notice_key(id, approver.as_ref());
                 let chats = Arc::clone(&self.chats);
                 let (link, asker) = (link.as_deref(), asker.as_deref());
+                #[cfg(feature = "thread-notices")]
+                {
+                    self.checked_notice = Some(current.clone());
+                }
                 if (current == key || !stores.was_sent(&current)?)
                     && notify(approver, &chats, &record, link, &extras, asker).await
                 {

@@ -684,6 +684,14 @@ const fn needs_threads(request: &Request) -> bool {
 
 /// Whether `request` runs a turn of the thread.
 const fn runs(request: &Request) -> bool {
+    if !cfg!(feature = "acp")
+        && matches!(
+            request,
+            Request::EditorChat { .. } | Request::EditorDecide { .. }
+        )
+    {
+        return false;
+    }
     matches!(
         request,
         Request::Chat { .. }

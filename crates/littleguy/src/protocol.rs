@@ -5025,6 +5025,17 @@ mod tests {
             step: None,
         };
         assert_eq!(entry.name(), "Thread #3");
+        let failed = SubthreadEntry {
+            phase: SubthreadPhase::Idle,
+            last_turn_failed: true,
+            ..entry.clone()
+        };
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["last_turn_failed"], true);
+        assert_eq!(
+            serde_json::from_value::<SubthreadEntry>(value).unwrap(),
+            failed
+        );
         let shape = r#"{"id":3,"phase":"waiting","opener":"owner","created_ms":10,"active_ms":20}"#;
         for (answer, wire) in [
             (

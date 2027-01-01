@@ -209,7 +209,20 @@ impl Threads {
         let mut notices = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
         match unsent {
             Some(key) => {
-                let tries = Tries::after(notices.remove(&id), key, now_ms());
+                // A reload during delivery is not a failure for the new recipient.
+                let tries = if daemon
+                    .checked_notice
+                    .as_ref()
+                    .is_some_and(|old| old != &key)
+                {
+                    Tries {
+                        key,
+                        failed: 0,
+                        next_ms: Some(now_ms()),
+                    }
+                } else {
+                    Tries::after(notices.remove(&id), key, now_ms())
+                };
                 notices.insert(id, tries);
             }
             None => {

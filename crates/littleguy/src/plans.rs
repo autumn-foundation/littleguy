@@ -244,6 +244,8 @@ pub struct SkillsDir {
     tools: Arc<std::sync::RwLock<Option<std::collections::BTreeSet<String>>>>,
     #[cfg(feature = "reflexes")]
     reflexes: crate::reflexes::OfSkills,
+    #[cfg(feature = "reflexes")]
+    past: Arc<std::sync::RwLock<Option<crate::reflexes::past::Past>>>,
 }
 
 /// The tools that the engine adds to a run by itself. The tool list of
@@ -282,6 +284,24 @@ impl SkillsDir {
     /// The folder now.
     pub(crate) fn get(&self) -> Option<std::path::PathBuf> {
         self.dir
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sets the past calls that a new reflex runs over.
+    #[cfg(feature = "reflexes")]
+    pub(crate) fn set_past(&self, past: crate::reflexes::past::Past) {
+        *self
+            .past
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(past);
+    }
+
+    /// The past calls, once the daemon set them.
+    #[cfg(feature = "reflexes")]
+    fn past(&self) -> Option<crate::reflexes::past::Past> {
+        self.past
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1427,7 +1447,9 @@ const SKILL_REFLEXES: &str = " A skill can come up by itself in the middle of a 
      move then names the skill. A `move` is `searches` (with `pattern`), `reads` or `edits` \
      (`path`), `runs` or `fails` (`command`, `output`) or `calls` (`tool`). `*` stands for \
      any text in a path, a command and a tool; `pattern` and `output` are regular \
-     expressions. Pick a move that rarely happens without the need for the skill.";
+     expressions. Pick a move that rarely happens without the need for the skill. The answer \
+     says in how many past tasks each one would have spoken. When that is most of them, \
+     draft the skill again with a narrower move.";
 
 /// A build without reflexes says nothing about them.
 #[cfg(all(feature = "skills", not(feature = "reflexes")))]
@@ -1474,7 +1496,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 let drafted = draft_skill(&stores, &shelf, &input, &ctx).map_err(as_refusal);
                 let outcome = if drafted.is_ok() { "drafted" } else { "refused" };
                 crate::telemetry::metrics::skill_proposal(outcome);
-                drafted
+                let answer = drafted?;
+                #[cfg(feature = "reflexes")]
+                let answer = add_tries(&shelf, &input, answer).await;
+                Ok(answer)
             }
         },
     )
@@ -1483,6 +1508,38 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
     // and its key. A call that a restart starts again would then miss its
     // key and write over the later draft, so the engine refuses it.
     .shared()
+}
+
+/// Adds to `answer` what each reflex of the draft in `input` would have done
+/// on the past calls. The draft stands, so a read that fails only goes to
+/// the log.
+#[cfg(all(feature = "skills", feature = "reflexes"))]
+async fn add_tries(shelf: &SkillsDir, input: &Value, mut answer: Value) -> Value {
+    use crate::protocol::PastMatch;
+
+    let field = |key: &str| input[key].as_str().unwrap_or_default();
+    let rules = littleguy_core::reflex_skill::of_skill(field("name").trim(), field("body"));
+    let (Ok(rules), Some(past)) = (rules, shelf.past()) else {
+        return answer;
+    };
+    if rules.is_empty() {
+        return answer;
+    }
+    match past.try_on(rules).await {
+        Ok(tries) => {
+            answer["reflexes_on_past_calls"] = tries
+                .iter()
+                .map(|tried| {
+                    let calls: Vec<String> = tried.calls.iter().map(PastMatch::line).collect();
+                    json!({"reflex": tried.name, "result": tried.words(), "calls": calls})
+                })
+                .collect();
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "a try of a reflex on the past failed");
+        }
+    }
+    answer
 }
 
 /// The draft of one `propose_skill` call.

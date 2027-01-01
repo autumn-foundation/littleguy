@@ -14,6 +14,7 @@
 //!   [`littleguy_core::reflex_rules`] reads the rules. Both are pure.
 //! - [`measure::Measure`] says whether a rule speaks at all, and holds back
 //!   one op in four to see whether the text changes anything.
+//! - [`past::Past`] runs a rule over the past calls, before it starts.
 //! - [`Book`] holds the rules and what each op did so far.
 //! - [`Reflexed`] joins them around a tool. It never changes or stops the
 //!   call. A question goes out beside the call, so a fast answer costs no
@@ -24,6 +25,7 @@ pub mod code_search;
 #[cfg(feature = "index-reflex")]
 pub mod index;
 pub mod measure;
+pub mod past;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -40,7 +42,7 @@ use autumn_harvest_agent::{
 };
 use littleguy_core::moves::{self, Move, Outcome};
 use littleguy_core::reflex::{End, end};
-use littleguy_core::reflex_rules::{Ask, Expect, MAX_SUBJECTS, Reflex, Then, Values, When};
+use littleguy_core::reflex_rules::{self, Ask, Expect, Reflex, Then, Values, When};
 use littleguy_core::reflex_verdict::Act;
 use serde_json::{Value, json};
 
@@ -63,6 +65,17 @@ pub const NOTE_KEY: &str = "reflex_notes";
 /// The tools that send words to the open web. No reflex asks them, because
 /// nobody sees what goes out.
 const NEVER_ASKED: [&str; 4] = ["web_fetch", "web_search", "api_get", "call_route"];
+
+/// The repository of each project of `config`, by its name.
+#[must_use]
+pub fn repos(config: &littleguy_core::Config) -> BTreeMap<String, String> {
+    config
+        .projects
+        .iter()
+        .flat_map(|projects| &projects.projects)
+        .map(|project| (project.name.clone(), project.repo.clone()))
+        .collect()
+}
 
 /// A subject that a rule met in a run, and how often.
 struct Met {
@@ -383,18 +396,11 @@ impl Book {
             if !rule.works() || (rule.reflex.needs_repo() && seen.repo.is_none()) {
                 continue;
             }
-            let found: Vec<(Move, String)> = seen
-                .of(&rule.reflex.when)
-                .flat_map(|made| {
-                    let subjects = rule.reflex.when.subjects(made);
-                    subjects.into_iter().map(|one| (made.clone(), one))
-                })
-                .collect();
-            let fresh = self.fresh(seen.run, &rule, found);
+            let fresh = self.fresh(seen.run, &rule, seen.of(&rule.reflex.when));
             let Some((made, _)) = fresh.first() else {
                 continue;
             };
-            let made = made.clone();
+            let made = Move::clone(made);
             let texts = u32::try_from(before + picks.len()).unwrap_or(u32::MAX);
             let act = self.act(&rule, seen.run, texts);
             let subjects: Vec<String> = fresh.into_iter().map(|(_, subject)| subject).collect();
@@ -414,39 +420,32 @@ impl Book {
         picks
     }
 
-    /// Counts the subjects of `found` for `rule` in `run`, and returns the
+    /// Counts the subjects of `made` for `rule` in `run`, and returns the
     /// few that the run met now as often as the rule asks.
-    fn fresh(&self, run: &str, rule: &Rule, found: Vec<(Move, String)>) -> Vec<(Move, String)> {
+    fn fresh<'a>(
+        &self,
+        run: &str,
+        rule: &Rule,
+        made: impl Iterator<Item = &'a Move>,
+    ) -> Vec<(&'a Move, String)> {
         let mut memory = self.memory();
-        let mut fresh: Vec<(Move, String)> = Vec::new();
-        let mut counted: Vec<String> = Vec::new();
-        for (made, subject) in found {
-            // One call counts once for a subject. The names that do not fit
-            // stay new, so a later call can ask about them.
-            if fresh.len() == MAX_SUBJECTS || counted.contains(&subject) {
-                continue;
-            }
-            counted.push(subject.clone());
+        let fresh = reflex_rules::fresh(&rule.reflex.when, made, |subject| {
             let met = memory
                 .met
                 .iter_mut()
                 .find(|met| met.run == run && rule.is(met) && met.subject == subject);
-            let now = if let Some(met) = met {
+            if let Some(met) = met {
                 met.times = met.times.saturating_add(1);
-                met.times
-            } else {
-                memory.met.push_back(Met {
-                    run: run.to_owned(),
-                    rule: (rule.reflex.name.clone(), rule.version),
-                    subject: subject.clone(),
-                    times: 1,
-                });
-                1
-            };
-            if now == rule.reflex.when.times {
-                fresh.push((made, subject));
+                return met.times;
             }
-        }
+            memory.met.push_back(Met {
+                run: run.to_owned(),
+                rule: (rule.reflex.name.clone(), rule.version),
+                subject: subject.to_owned(),
+                times: 1,
+            });
+            1
+        });
         while memory.met.len() > MEMORY {
             memory.met.pop_front();
         }

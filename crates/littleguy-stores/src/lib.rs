@@ -93,6 +93,8 @@ pub mod notes;
 pub mod off_ledger;
 #[cfg(feature = "skills")]
 pub mod outside_merges;
+#[cfg(feature = "reflexes")]
+pub mod past_calls;
 #[cfg(feature = "patches")]
 pub mod patches;
 #[cfg(feature = "plans")]

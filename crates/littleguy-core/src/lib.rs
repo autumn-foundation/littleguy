@@ -78,6 +78,7 @@ pub mod recall_window;
 pub mod reembed;
 pub mod ref_clash;
 pub mod reflex;
+pub mod reflex_past;
 pub mod reflex_rules;
 pub mod reflex_skill;
 pub mod reflex_verdict;

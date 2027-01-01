@@ -294,7 +294,12 @@ const fn reversibility_routes() -> Vec<autumn_web::Route> {
 /// The routes of the Reflexes page (ADR `a-reflex-answers-a-move`).
 #[cfg(feature = "reflexes")]
 fn reflex_routes() -> Vec<autumn_web::Route> {
-    routes![reflexes::reflexes_page, reflexes::set_reflex]
+    routes![
+        reflexes::reflexes_page,
+        reflexes::set_reflex,
+        reflexes::try_reflex,
+        reflexes::try_draft
+    ]
 }
 
 /// No Reflexes page in a build without reflexes.
@@ -2077,10 +2082,23 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
                 Some(run) => (eval_panel(run)),
                 None => p.note { "No evals ran." },
             }
+            (draft_reflexes(draft))
             h3 { "SKILL.md" }
             (markdown(&draft.body))
         }
     }
+}
+
+/// The reflexes of `draft`, which the owner can try on the past calls.
+#[cfg(all(feature = "skills", feature = "reflexes"))]
+fn draft_reflexes(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    reflexes::of_draft(draft)
+}
+
+/// A build without reflexes shows none.
+#[cfg(not(all(feature = "skills", feature = "reflexes")))]
+fn draft_reflexes(_draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    Markup::default()
 }
 
 /// The vet of a skill or a script (ADR `a-skill-is-vetted-for-its-use`):

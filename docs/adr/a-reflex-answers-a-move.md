@@ -152,10 +152,25 @@ call goes on as it is.
 
 The runtime database keeps each tool call for `[runs] keep_days`. So
 before a reflex starts, littleguy runs its `when` over those calls, with
-no model and no cost. The owner sees "would have spoken in 6 of 212 ops"
-and up to three of the calls. The assistant gets the same answer from
-`propose_skill`. A `when` that never matched is not refused,
+no model and no cost. The owner sees "would have spoken in 6 of the 212 past
+tasks that called a tool" and up to three of the calls. The assistant gets the
+same answer from `propose_skill`. A `when` that never matched is not refused,
 since the case may be new. The page says that it never matched.
+
+- **Where.** A button on a skill draft, before the owner accepts it, and one
+  beside each reflex on the Reflexes page. `lg reflexes try <name>` and
+  `lg reflexes try --draft <number>` do the same. A page does not run it by
+  itself, because the read can take seconds.
+- **The same rules.** The try reads a call with the same code as the running
+  reflex: its moves, its subjects, `times`, and the silence after the run
+  loaded the skill. Switches, the hold-out and the three texts of one op do
+  not count, since they say when a reflex may speak and not what it notices.
+- **A time limit, not a count.** The read goes from the newest op back and
+  stops after five seconds. The database of a busy agent has gigabytes. The
+  answer then says that older tasks do not count.
+- **Results on demand.** A rule on `fails` or `output` needs the result of a
+  call. The engine keeps results in the event log with no index on the call.
+  So the try reads them only for a command that the rule names.
 
 ### Does it change anything
 
@@ -285,7 +300,7 @@ press on a page would have to write that file.
    the wrapper around each tool (built). Then zerg brings the index reflex,
    and the one that is built in goes away.
 4. The reflexes of a skill, with the vet, the digests and `propose_skill`
-   (built). Then the try on the past.
+   and the try on the past (built).
 5. The owner form on the Reflexes page here, then the page in zerg.
 6. **Learned reflexes.** After the nightly reflection, code looks for a
    skill that runs loaded after the same kind of move, in three ops or

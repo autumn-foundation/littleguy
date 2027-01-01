@@ -285,6 +285,17 @@ impl When {
         }
     }
 
+    /// Whether only the result of the call can say if `made` is the move of
+    /// this rule.
+    #[must_use]
+    pub fn waits_for(&self, made: &Move) -> bool {
+        let Move::Runs(command) = made else {
+            return false;
+        };
+        let named = self.command.as_ref();
+        self.needs_outcome() && named.is_none_or(|rule| glob(rule, command))
+    }
+
     /// What `made` is about. A reflex speaks once for each subject in an op.
     /// A search for names has each name as a subject.
     #[must_use]
@@ -354,6 +365,36 @@ impl When {
         }
         text
     }
+}
+
+/// The subjects of `made`, the moves of one call that `when` matches, on
+/// which the rule speaks now. `count` adds one to the times that the task
+/// met a subject, and returns the new number.
+///
+/// One call counts once for a subject. The names over [`MAX_SUBJECTS`] are
+/// not counted, so a later call can ask about them.
+pub fn fresh<'a>(
+    when: &When,
+    made: impl Iterator<Item = &'a Move>,
+    mut count: impl FnMut(&str) -> u32,
+) -> Vec<(&'a Move, String)> {
+    let mut fresh: Vec<(&Move, String)> = Vec::new();
+    let mut counted: Vec<String> = Vec::new();
+    for (made, subject) in
+        made.flat_map(|made| when.subjects(made).into_iter().map(move |one| (made, one)))
+    {
+        if fresh.len() == MAX_SUBJECTS {
+            break;
+        }
+        if counted.contains(&subject) {
+            continue;
+        }
+        counted.push(subject.clone());
+        if count(&subject) == when.times {
+            fresh.push((made, subject));
+        }
+    }
+    fresh
 }
 
 /// What a reflex adds.

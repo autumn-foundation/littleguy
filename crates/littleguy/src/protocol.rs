@@ -764,6 +764,18 @@ pub enum Request {
         /// The new position. `measured` starts its numbers again from zero.
         switch: littleguy_core::reflex_verdict::Switch,
     },
+    /// Run one reflex over the past calls. It changes nothing. Only the
+    /// owner may.
+    TryReflex {
+        /// The name of the reflex.
+        name: String,
+    },
+    /// Run the reflexes of a skill that waits over the past calls. It
+    /// changes nothing. Only the owner may.
+    TryDraftReflexes {
+        /// The number of the draft.
+        draft: i64,
+    },
     /// The pages that `web_fetch` read in the last `days` days, host by
     /// host, and whether the thin ones call for a browser (ADR
     /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
@@ -2853,6 +2865,66 @@ impl ReflexView {
     }
 }
 
+/// One reflex on the past calls of the assistant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflexTry {
+    /// Its name.
+    pub name: String,
+    /// The tasks where it would have spoken.
+    pub spoke: u64,
+    /// The tasks that the try read. Each one called a tool.
+    pub tasks: u64,
+    /// Whether the try read every task that the database keeps.
+    pub whole: bool,
+    /// The newest calls that it would have answered.
+    pub calls: Vec<PastMatch>,
+}
+
+impl ReflexTry {
+    /// The try in words.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let Self { spoke, tasks, .. } = self;
+        let mut text = match (tasks, spoke) {
+            (0, _) => String::from("It read no past task that called a tool."),
+            (_, 0) => format!(
+                "It would have spoken in none of the {tasks} past tasks that called a tool. \
+                 The case can be new."
+            ),
+            _ => format!(
+                "It would have spoken in {spoke} of the {tasks} past tasks that called a tool."
+            ),
+        };
+        if !self.whole {
+            text.push_str(" The read ran out of time, so older tasks do not count.");
+        }
+        text
+    }
+}
+
+/// One past call that a reflex would have answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastMatch {
+    /// When it ran, in epoch milliseconds.
+    pub at_ms: i64,
+    /// The tool.
+    pub tool: String,
+    /// What it was about, such as the command, on one line.
+    pub text: String,
+}
+
+impl PastMatch {
+    /// The call in one line, with its day in UTC.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let day = jiff::Timestamp::from_millisecond(self.at_ms).map_or_else(
+            |_| String::from("?"),
+            |at| at.strftime("%Y-%m-%d").to_string(),
+        );
+        format!("{day}, {}: {}", self.tool, self.text)
+    }
+}
+
 /// A tool that did more than its class says, so each of its calls reads as
 /// one that nobody can take back (ADR `the-owner-undoes-a-step`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3528,6 +3600,11 @@ pub enum Response {
     Reflexes {
         /// The reflexes, by name.
         reflexes: Vec<ReflexView>,
+    },
+    /// What some reflexes would have done on the past calls.
+    ReflexTries {
+        /// One try for each reflex.
+        tries: Vec<ReflexTry>,
     },
     /// The pages that `web_fetch` read in a window, host by host.
     Sources {
@@ -5411,6 +5488,34 @@ mod tests {
     }
 
     #[test]
+    fn a_try_says_how_often_a_reflex_would_have_spoken() {
+        let words = |spoke, tasks, whole| {
+            let calls = Vec::new();
+            let name = String::from("linker");
+            ReflexTry {
+                name,
+                spoke,
+                tasks,
+                whole,
+                calls,
+            }
+            .words()
+        };
+        assert!(words(0, 0, true).contains("no past task"));
+        assert!(words(0, 9, true).contains("none of the 9 past tasks"));
+        let some = words(6, 212, true);
+        assert!(some.contains("6 of the 212 past tasks"), "{some}");
+        assert!(!some.contains("out of time"));
+        assert!(words(6, 212, false).contains("out of time"));
+        let call = PastMatch {
+            at_ms: 1_767_225_600_000,
+            tool: String::from("run_code"),
+            text: String::from("cargo test"),
+        };
+        assert_eq!(call.line(), "2026-01-01, run_code: cargo test");
+    }
+
+    #[test]
     fn the_reflex_requests_and_answer_round_trip() {
         use littleguy_core::reflex_verdict::{Arms, Switch, Verdict};
 
@@ -5422,6 +5527,16 @@ mod tests {
                     switch: Switch::Kept,
                 },
                 r#"{"kind":"set_reflex","name":"index","switch":"always"}"#,
+            ),
+            (
+                Request::TryReflex {
+                    name: String::from("index"),
+                },
+                r#"{"kind":"try_reflex","name":"index"}"#,
+            ),
+            (
+                Request::TryDraftReflexes { draft: 7 },
+                r#"{"kind":"try_draft_reflexes","draft":7}"#,
             ),
         ] {
             let line = serde_json::to_string(&request).unwrap();

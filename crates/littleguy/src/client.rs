@@ -609,6 +609,7 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::Reflexes { reflexes } => (render_reflexes(reflexes), true),
+        Response::ReflexTries { tries } => (render_tries(tries), true),
         Response::Shelf {
             now_ms,
             days,
@@ -1477,6 +1478,19 @@ fn render_rhythm(
     lines.push(advice.text());
     if let Some(snippet) = advice.snippet() {
         lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
+/// What some reflexes would have done on the past calls.
+fn render_tries(tries: &[crate::protocol::ReflexTry]) -> String {
+    if tries.is_empty() {
+        return String::from("The skill brings no reflex.");
+    }
+    let mut lines = Vec::new();
+    for tried in tries {
+        lines.push(format!("{}: {}", tried.name, tried.words()));
+        lines.extend(tried.calls.iter().map(|call| format!("  {}", call.line())));
     }
     lines.join("\n")
 }
@@ -2451,6 +2465,24 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_try_shows_the_calls_that_a_reflex_would_have_answered() {
+        let text = render_tries(&[crate::protocol::ReflexTry {
+            name: String::from("linker"),
+            spoke: 1,
+            tasks: 4,
+            whole: true,
+            calls: vec![crate::protocol::PastMatch {
+                at_ms: 0,
+                tool: String::from("run_code"),
+                text: String::from("cargo build"),
+            }],
+        }]);
+        assert!(text.starts_with("linker: It would have spoken in 1 of the 4"));
+        assert!(text.ends_with("\n  1970-01-01, run_code: cargo build"));
+        assert_eq!(render_tries(&[]), "The skill brings no reflex.");
+    }
+
     #[test]
     fn the_reflexes_show_their_switch_and_their_numbers() {
         use littleguy_core::reflex_verdict::{Arms, Switch, Verdict};

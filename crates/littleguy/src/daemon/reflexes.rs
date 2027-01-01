@@ -101,6 +101,34 @@ pub(super) fn list(rules: &[Reflex], stores: Option<&SqliteStores>) -> Result<Re
     Ok(Response::Reflexes { reflexes })
 }
 
+/// The rule `name` of `rules`, or why it cannot run over the past calls.
+pub(super) fn named(rules: &[Reflex], name: &str) -> Result<Vec<Reflex>, String> {
+    let found = rules.iter().find(|rule| rule.name == name);
+    found
+        .map(|rule| vec![rule.clone()])
+        .ok_or_else(|| format!("no rule with the name `{name}` can run over the past calls"))
+}
+
+/// The reflexes of the skill draft `id`, or why it has none to try.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read.
+#[cfg(feature = "skills")]
+pub(super) fn of_draft(
+    stores: Option<&SqliteStores>,
+    id: i64,
+) -> Result<Result<Vec<Reflex>, String>> {
+    let draft = stores.map(|stores| stores.skill_draft(id)).transpose()?;
+    let Some(draft) = draft.flatten() else {
+        return Ok(Err(format!("no skill draft has the number {id}")));
+    };
+    Ok(littleguy_core::reflex_skill::of_skill(
+        &draft.name,
+        &draft.body,
+    ))
+}
+
 /// Turns the switch of the reflex `name` to `switch`.
 ///
 /// # Errors
@@ -159,6 +187,21 @@ mod tests {
         let stores = SqliteStores::open_in_memory().unwrap();
         let answer = set(&rules(), &stores, "gone", Switch::Off).unwrap();
         assert!(matches!(answer, Response::Error { message } if message.contains("`gone`")));
+    }
+
+    #[test]
+    fn a_try_takes_a_rule_by_its_name() {
+        let found = named(&rules(), "linker").unwrap();
+        assert_eq!(found, rules()[..1]);
+        assert!(named(&rules(), "gone").unwrap_err().contains("`gone`"));
+    }
+
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_draft_that_does_not_wait_has_nothing_to_try() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let why = of_draft(Some(&stores), 7).unwrap().unwrap_err();
+        assert!(why.contains("number 7"));
     }
 
     #[test]

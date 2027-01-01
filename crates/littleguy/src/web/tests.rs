@@ -1768,6 +1768,23 @@ async fn the_reflexes_page_answers_the_owner() {
     pressed.assert_status(200);
     pressed.assert_selector_count("section[data-switch=\"always\"]", built);
     pressed.assert_selector_count("p.error", 1 - built);
+
+    for (path, form) in [
+        ("/reflexes/try", "name=gone"),
+        ("/reflexes/try-draft/9", ""),
+    ] {
+        let forged = rig.client.post(path).form(form).send().await;
+        forged.assert_status(403);
+        let answer = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form(form)
+            .send()
+            .await;
+        answer.assert_status(200);
+        answer.assert_selector_count("p.error", 1);
+    }
 }
 
 #[cfg(feature = "reversibility")]

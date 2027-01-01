@@ -222,6 +222,17 @@ impl Reads {
     }
 }
 
+/// The answer to a read of the overlays in a build without them. A list is
+/// off, and one overlay is an error.
+#[cfg(not(feature = "refine"))]
+fn no_refine(request: &Request) -> Response {
+    let message = crate::features::missing("lg refine", "refine");
+    match request {
+        Request::Overlays => Response::Off { message },
+        _ => Response::Error { message },
+    }
+}
+
 impl View {
     /// The answer to a read of the memory store (ADR memory-health).
     #[cfg(feature = "aletheia")]
@@ -547,6 +558,38 @@ impl View {
         super::reflex_list(&self.config, self.stores.as_deref())
     }
 
+    /// The reflexes that `request` names, on the past calls.
+    #[cfg(feature = "reflexes")]
+    async fn try_reflexes(&self, request: &Request) -> Result<Response> {
+        let rules = match request {
+            Request::TryReflex { name } => super::reflexes::named(&self.reflex_rules, name),
+            #[cfg(feature = "skills")]
+            Request::TryDraftReflexes { draft } => {
+                super::reflexes::of_draft(self.stores.as_deref(), *draft)?
+            }
+            _ => Err(crate::features::missing("skills", "skills")),
+        };
+        let rules = match rules {
+            Ok(rules) => rules,
+            Err(message) => return Ok(Response::Error { message }),
+        };
+        let past = crate::reflexes::past::Past::new(&self.runtime, &self.assistant, &self.config);
+        let tries = past.try_on(rules).await?;
+        Ok(Response::ReflexTries { tries })
+    }
+
+    /// A build without reflexes has none to try.
+    #[cfg(not(feature = "reflexes"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reflexes reads the runtime database"
+    )]
+    fn try_reflexes(&self, _request: &Request) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("the reflexes", "reflexes"),
+        }))
+    }
+
     /// The look-ahead list, the look-back list, the shelf, the
     /// reversibility counters, the reflexes or the sources, for a request of one of
     /// them. `None` for any other request, and for a state that the
@@ -675,6 +718,9 @@ impl View {
             | Request::Sources { .. } => {
                 return self.looks(request);
             }
+            Request::TryReflex { .. } | Request::TryDraftReflexes { .. } => {
+                self.try_reflexes(request).await
+            }
             Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
@@ -703,13 +749,7 @@ impl View {
             #[cfg(feature = "oauth")]
             Request::Connections => crate::oauth::listing(self.connections.as_ref()).await,
             #[cfg(not(feature = "refine"))]
-            Request::Overlays => Ok(Response::Off {
-                message: crate::features::missing("lg refine", "refine"),
-            }),
-            #[cfg(not(feature = "refine"))]
-            Request::OverlayShow { .. } => Ok(Response::Error {
-                message: crate::features::missing("lg refine", "refine"),
-            }),
+            Request::Overlays | Request::OverlayShow { .. } => Ok(no_refine(request)),
             #[cfg(not(feature = "oauth"))]
             Request::Connections => Ok(Response::Off {
                 message: crate::features::missing("an OAuth connection", "oauth"),

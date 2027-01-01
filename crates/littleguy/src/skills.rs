@@ -662,6 +662,7 @@ mod tests {
         write(dir.path(), "note", "Notes.", "v1", "littleguy").unwrap();
         let shelf = load(dir.path()).unwrap();
         assert_eq!(shelf.skills[0].name, "note");
+        assert_eq!(shelf.skills[0].body, "v1");
         assert_eq!(
             shelf.skills[0].category.as_deref(),
             Some("notes\nname: other")

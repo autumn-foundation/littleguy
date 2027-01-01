@@ -238,6 +238,8 @@ pub fn refusal(stores: &SqliteStores, body: &str) -> Option<String> {
 ///
 /// Returns an error when the folder or a file cannot be read or written.
 pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<Vec<String>> {
+    #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
     let mut changed = Vec::new();
     for skill in crate::skills::load(dir)?.skills {
         if !named(&skill.body).iter().any(|marked| marked == name) {
@@ -257,14 +259,16 @@ pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<
         };
         std::fs::write(&installed.path, filled)?;
         #[cfg(feature = "aletheia")]
-        stores.record_skill_changes(
+        if let Err(error) = stores.record_skill_changes(
             &[(skill.name.clone(), crate::mirror::skill_text(&skill))].into(),
             &[(
                 installed.name.clone(),
                 crate::mirror::skill_text(&installed),
             )]
             .into(),
-        )?;
+        ) {
+            tracing::warn!(%error, "skill history missed a script section update");
+        }
         changed.push(skill.name);
     }
     Ok(changed)

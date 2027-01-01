@@ -110,13 +110,14 @@ impl Mirrored {
     pub(crate) fn enqueue(
         self,
         tx: &rusqlite::Transaction<'_>,
+        scope: &str,
         name: &str,
         text: Option<&str>,
         at: i64,
     ) -> rusqlite::Result<()> {
         tx.execute(
-            "INSERT INTO mirror_changes (kind, name, text, at_ms) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![self.label(), name, text, at],
+            "INSERT INTO mirror_changes (kind, name, text, at_ms, scope) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![self.label(), name, text, at, scope],
         )?;
         Ok(())
     }
@@ -124,15 +125,25 @@ impl Mirrored {
 
 impl crate::SqliteStores {
     /// Switch capture for all handles sharing this record on config reload.
-    pub fn set_mirror_enabled(&self, enabled: bool) {
-        self.mirror_enabled
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    pub fn set_mirror_scopes(&self, scopes: Option<(MemoryScope, MemoryScope)>) {
+        *self
+            .mirror_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            scopes.map(|(plans, skills)| (plans.as_str().to_owned(), skills.as_str().to_owned()));
     }
 
     #[cfg(any(feature = "plans", feature = "scripts", feature = "skills"))]
-    pub(crate) fn capture_changes(&self) -> bool {
-        self.mirror_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn capture_scope(&self, kind: Mirrored) -> Option<String> {
+        self.mirror_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(plans, skills)| match kind {
+                Mirrored::Idea | Mirrored::Goal => Some(plans.clone()),
+                Mirrored::Skill | Mirrored::Script => Some(skills.clone()),
+                _ => None,
+            })
     }
 
     /// Record changes in the visible skills, including newly exposed files.
@@ -145,35 +156,40 @@ impl crate::SqliteStores {
         before: &BTreeMap<String, String>,
         after: &BTreeMap<String, String>,
     ) -> Result<(), AgentError> {
-        if !self.capture_changes() {
+        let Some(scope) = self.capture_scope(Mirrored::Skill) else {
             return Ok(());
-        }
+        };
         let at = now_ms();
         let changes = plan(after, before);
         self.write(|tx| {
             for change in &changes {
-                Mirrored::Skill.enqueue(tx, &change.name, change.text.as_deref(), at)?;
+                Mirrored::Skill.enqueue(tx, &scope, &change.name, change.text.as_deref(), at)?;
             }
             Ok(())
         })
     }
 
-    fn latest_change(&self, kind: Mirrored) -> Result<i64, AgentError> {
+    fn latest_change(&self, kind: Mirrored, scope: &MemoryScope) -> Result<i64, AgentError> {
         self.read(|conn| {
             Ok(conn.query_row(
-                "SELECT coalesce(max(id), 0) FROM mirror_changes WHERE kind = ?1",
-                [kind.label()],
+                "SELECT coalesce(max(id), 0) FROM mirror_changes WHERE kind = ?1 AND scope = ?2",
+                [kind.label(), scope.as_str()],
                 |row| row.get(0),
             )?)
         })
     }
 
-    fn next_change(&self, kind: Mirrored) -> Result<Option<(i64, NoteChange, i64)>, AgentError> {
-        use rusqlite::OptionalExtension as _;
-        self.read(|conn| Ok(conn.query_row(
-            "SELECT id, name, text, at_ms FROM mirror_changes WHERE kind = ?1 ORDER BY id LIMIT 1",
-            [kind.label()], |row| Ok((row.get(0)?, NoteChange {name: row.get(1)?, text: row.get(2)?}, row.get(3)?)),
-        ).optional()?))
+    fn pending_changes(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        through: i64,
+    ) -> Result<Vec<(i64, NoteChange, i64)>, AgentError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id, name, text, at_ms FROM mirror_changes WHERE kind = ?1 AND scope = ?2 AND id <= ?3 ORDER BY id LIMIT 32")?;
+            let rows = stmt.query_map(rusqlite::params![kind.label(), scope.as_str(), through], |row| Ok((row.get(0)?, NoteChange {name: row.get(1)?, text: row.get(2)?}, row.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 }
 
@@ -197,19 +213,37 @@ impl AletheiaStores {
         // Bound replay before awaiting any embeddings. If a writer raced
         // the read, replay its dated change but defer drift repair: the
         // snapshot could otherwise undo it or give it the refresh date.
-        let before = record.latest_change(kind)?;
+        let before = record.latest_change(kind, scope)?;
         let observed = now_ms();
         let docs = current()?;
-        let through = record.latest_change(kind)?;
-        while let Some((id, change, at)) = record.next_change(kind)? {
-            if id > through {
+        let through = record.latest_change(kind, scope)?;
+        loop {
+            let batch = record.pending_changes(kind, scope, through)?;
+            if batch.is_empty() {
                 break;
             }
-            wrote += self.put_at(kind, scope, vec![change], Some(at)).await?;
-            record.write(|tx| {
-                tx.execute("DELETE FROM mirror_changes WHERE id = ?1", [id])?;
-                Ok(())
-            })?;
+            // Embed together, but acknowledge each graph write individually:
+            // retrying a whole batch could replay a superseded version.
+            let inputs: Vec<_> = batch
+                .iter()
+                .filter_map(|(_, change, _)| {
+                    change
+                        .text
+                        .as_deref()
+                        .map(|text| kind.embed_input(&change.name, text))
+                })
+                .collect();
+            let mut vectors = self.embed_quietly(&inputs).await.into_iter();
+            for (id, change, at) in batch {
+                let vector = change.text.as_ref().and_then(|_| vectors.next().flatten());
+                wrote += self
+                    .apply_versions(kind, scope, vec![(change, vector)], Some(at))
+                    .await?;
+                record.write(|tx| {
+                    tx.execute("DELETE FROM mirror_changes WHERE id = ?1", [id])?;
+                    Ok(())
+                })?;
+            }
         }
         if before == through {
             let changes = plan(&docs, &self.mirrored_docs(kind, scope).await?);
@@ -258,7 +292,6 @@ impl AletheiaStores {
         changes: Vec<NoteChange>,
         at_ms: Option<i64>,
     ) -> Result<usize, AgentError> {
-        let label = kind.label();
         let inputs: Vec<String> = changes
             .iter()
             .filter_map(|change| {
@@ -280,6 +313,17 @@ impl AletheiaStores {
                 (change, embedding)
             })
             .collect();
+        self.apply_versions(kind, scope, planned, at_ms).await
+    }
+
+    async fn apply_versions(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        planned: Vec<(NoteChange, Option<Vec<f32>>)>,
+        at_ms: Option<i64>,
+    ) -> Result<usize, AgentError> {
+        let label = kind.label();
         let scope = scope.as_str().to_owned();
         let _writer = self.writer.lock().await;
         self.db
@@ -534,6 +578,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replay_batches_stop_at_the_snapshot_and_keep_other_scopes_pending() {
+        let record = crate::SqliteStores::open_in_memory().unwrap();
+        let kind = Mirrored::Note;
+        let other = MemoryScope::new("other:notes");
+        let enqueue = |owner: &MemoryScope, at| {
+            record
+                .write(|tx| {
+                    kind.enqueue(tx, owner.as_str(), "pier", Some("walrus"), at)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        enqueue(&other, 1);
+        enqueue(&scope(), 2);
+        let through = record.latest_change(kind, &scope()).unwrap();
+        enqueue(&scope(), 3);
+        let batch = |owner: &MemoryScope, bound| {
+            record
+                .pending_changes(kind, owner, bound)
+                .unwrap()
+                .into_iter()
+                .map(|(_, _, at)| at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(batch(&scope(), through), [2]);
+        assert_eq!(batch(&scope(), i64::MAX), [2, 3]);
+        assert_eq!(batch(&other, i64::MAX), [1]);
+    }
+
     #[tokio::test]
     async fn replay_respects_a_write_during_the_read_and_a_late_end() {
         let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 16)
@@ -543,7 +617,9 @@ mod tests {
         let kind = Mirrored::Note;
         stores
             .refresh_docs(&record, kind, &scope(), || {
-                record.write(|tx| Ok(kind.enqueue(tx, "pier", Some("walrus"), 5)?))?;
+                record.write(|tx| {
+                    Ok(kind.enqueue(tx, scope().as_str(), "pier", Some("walrus"), 5)?)
+                })?;
                 Ok(BTreeMap::new())
             })
             .await
@@ -559,7 +635,7 @@ mod tests {
         );
         let end = now_ms();
         record
-            .write(|tx| Ok(kind.enqueue(tx, "pier", None, end)?))
+            .write(|tx| Ok(kind.enqueue(tx, scope().as_str(), "pier", None, end)?))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         stores

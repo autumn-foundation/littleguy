@@ -458,16 +458,16 @@ impl SqliteStores {
         #[cfg(feature = "aletheia")]
         self.write(|tx| {
             use crate::aletheia::{Mirrored, now_ms, plan_notes};
-            if !self.capture_changes() {
+            let Some(scope) = self.capture_scope(Mirrored::Idea) else {
                 return f(tx);
-            }
+            };
             let before = listing(tx, Answered::Skip)?;
             let result = f(tx)?;
             let after = listing(tx, Answered::Skip)?;
             let at = at.unwrap_or_else(now_ms);
             for kind in [Mirrored::Idea, Mirrored::Goal] {
                 for change in plan_notes(&documents(&after, kind), &documents(&before, kind)) {
-                    kind.enqueue(tx, &change.name, change.text.as_deref(), at)?;
+                    kind.enqueue(tx, &scope, &change.name, change.text.as_deref(), at)?;
                 }
             }
             Ok(result)

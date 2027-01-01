@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use autumn_harvest_agent::AgentError;
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::model::BoxFuture;
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
@@ -42,14 +41,12 @@ pub trait Refresh: Send + Sync {
     fn refresh(&self) -> BoxFuture<'_, ()>;
 }
 
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 /// The scope of the mirrored ideas and goals of `owner`.
 #[must_use]
 pub fn plans_scope(owner: &str) -> MemoryScope {
     MemoryScope::new(format!("{}:plans", crate::recall::scope_of(owner).as_str()))
 }
 
-#[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 /// The scope of the mirrored skills and scripts of `owner`.
 #[must_use]
 pub fn skills_scope(owner: &str) -> MemoryScope {
@@ -120,6 +117,7 @@ impl KnowledgeMirror {
         };
         self.stores
             .refresh_docs(&self.record, Mirrored::Skill, &self.skills, || {
+                let _guard = lock_shelf();
                 let loaded = crate::skills::load(&dir).map_err(|error| {
                     AgentError::new(
                         autumn_harvest_agent::ErrorKind::Unavailable,
@@ -367,13 +365,18 @@ impl crate::discover::Meaning for MirrorSearch {
     }
 }
 
+/// Keep refresh from seeing a half-installed skill. Never held over an await.
+#[cfg(feature = "skills")]
+pub fn lock_shelf() -> std::sync::MutexGuard<'static, ()> {
+    static SHELF: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SHELF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A change to one folder may expose a duplicate or a skill beyond the limit.
 #[cfg(feature = "skills")]
-pub(crate) fn record_shelf(
-    stores: &SqliteStores,
-    before: &crate::skills::Shelf,
-    dir: &std::path::Path,
-) -> anyhow::Result<()> {
+pub fn record_shelf(stores: &SqliteStores, before: &crate::skills::Shelf, dir: &std::path::Path) {
     let docs = |shelf: &crate::skills::Shelf| {
         shelf
             .skills
@@ -381,8 +384,12 @@ pub(crate) fn record_shelf(
             .map(|s| (s.name.clone(), skill_text(s)))
             .collect()
     };
-    stores.record_skill_changes(&docs(before), &docs(&crate::skills::load(dir)?))?;
-    Ok(())
+    // The file already changed. Do not skip validation and cleanup on failure.
+    let result = crate::skills::load(dir)
+        .and_then(|after| Ok(stores.record_skill_changes(&docs(before), &docs(&after))?));
+    if let Err(error) = result {
+        tracing::warn!(%error, "skill history missed a change; the next search repairs the current version");
+    }
 }
 
 /// The text of `skill` in the mirror: when to load it, then the know-how.
@@ -402,7 +409,10 @@ mod tests {
 
     async fn stores() -> anyhow::Result<(Arc<SqliteStores>, Arc<AletheiaStores>)> {
         let record = SqliteStores::open_in_memory()?;
-        record.set_mirror_enabled(true);
+        record.set_mirror_scopes(Some((
+            crate::mirror::plans_scope("mark"),
+            crate::mirror::skills_scope("mark"),
+        )));
         let record = Arc::new(record);
         let stores = Arc::new(
             AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0).await?,
@@ -624,7 +634,7 @@ mod tests {
         record.put_owner_script(&changed).unwrap();
         mirror.refresh().await;
         query.window = littleguy_stores::aletheia::Window::Then(gap);
-        assert!(stores.recall(&query).await.unwrap().is_empty());
+        assert_eq!(stores.recall(&query).await.unwrap(), []);
     }
 }
 

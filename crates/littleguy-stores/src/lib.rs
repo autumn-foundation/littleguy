@@ -242,12 +242,13 @@ CREATE TABLE IF NOT EXISTS kept_answers (
 );
 CREATE TABLE IF NOT EXISTS mirror_changes (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
     kind  TEXT NOT NULL,
     name  TEXT NOT NULL,
     text  TEXT,
     at_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS mirror_changes_kind ON mirror_changes(kind, id);
+CREATE INDEX IF NOT EXISTS mirror_changes_kind ON mirror_changes(scope, kind, id);
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     title      TEXT NOT NULL,
@@ -1021,7 +1022,7 @@ enum Source {
 /// personal data.
 pub struct SqliteStores {
     #[cfg(feature = "aletheia")]
-    mirror_enabled: Arc<std::sync::atomic::AtomicBool>,
+    mirror_scopes: Arc<std::sync::Mutex<Option<(String, String)>>>,
     source: Arc<Source>,
     /// The side thread that uses these stores, or none for the main chat.
     /// It only scopes the approvals ([`approvals`]).
@@ -1086,7 +1087,7 @@ impl SqliteStores {
                 kept: KeptConnection::default(),
             }),
             #[cfg(feature = "aletheia")]
-            mirror_enabled: Arc::default(),
+            mirror_scopes: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -1143,7 +1144,7 @@ impl SqliteStores {
         Ok(Self {
             source: Arc::new(Source::Held(Mutex::new(conn))),
             #[cfg(feature = "aletheia")]
-            mirror_enabled: Arc::default(),
+            mirror_scopes: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),

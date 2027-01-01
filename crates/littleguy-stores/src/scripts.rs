@@ -351,6 +351,10 @@ impl SqliteStores {
                 params![id],
             )? == 1;
             if closed {
+                #[cfg(feature = "aletheia")]
+                let capture = self.capture_scope(crate::aletheia::Mirrored::Script);
+                #[cfg(feature = "aletheia")]
+                let changed = capture.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM scripts WHERE name=?1 AND runtime=?2 AND description=?3)", params![script.name,script.runtime,script.description], |row| row.get::<_,bool>(0))?;
                 tx.execute(
                     "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
                      draft, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
@@ -371,9 +375,9 @@ impl SqliteStores {
                     ],
                 )?;
                 #[cfg(feature = "aletheia")]
-                if self.capture_changes() {
+                if let Some(scope) = capture.filter(|_| changed) {
                     crate::aletheia::Mirrored::Script.enqueue(
-                        tx,
+                        tx, &scope,
                         &script.name,
                         Some(&script_text(script)),
                         script.accepted_ms,
@@ -393,6 +397,10 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn put_owner_script(&self, script: &Script) -> Result<(), AgentError> {
         self.write(|tx| {
+            #[cfg(feature = "aletheia")]
+            let capture = self.capture_scope(crate::aletheia::Mirrored::Script);
+            #[cfg(feature = "aletheia")]
+            let changed = capture.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM scripts WHERE name=?1 AND runtime=?2 AND description=?3)", params![script.name,script.runtime,script.description], |row| row.get::<_,bool>(0))?;
             tx.execute(
                 "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
                  draft, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7) \
@@ -411,9 +419,9 @@ impl SqliteStores {
                 ],
             )?;
             #[cfg(feature = "aletheia")]
-            if self.capture_changes() {
+            if let Some(scope) = capture.filter(|_| changed) {
                 crate::aletheia::Mirrored::Script.enqueue(
-                    tx,
+                    tx, &scope,
                     &script.name,
                     Some(&script_text(script)),
                     script.accepted_ms,
@@ -521,9 +529,13 @@ impl SqliteStores {
             tx.execute("DELETE FROM script_exits WHERE name = ?1", params![name])?;
             let retired = tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1;
             #[cfg(feature = "aletheia")]
-            if retired && self.capture_changes() {
+            if let Some(scope) = self
+                .capture_scope(crate::aletheia::Mirrored::Script)
+                .filter(|_| retired)
+            {
                 crate::aletheia::Mirrored::Script.enqueue(
                     tx,
+                    &scope,
                     name,
                     None,
                     crate::aletheia::now_ms(),

@@ -179,7 +179,7 @@ impl SqliteStores {
         Self {
             source: Arc::clone(&self.source),
             #[cfg(feature = "aletheia")]
-            mirror_enabled: Arc::clone(&self.mirror_enabled),
+            mirror_scopes: Arc::clone(&self.mirror_scopes),
             seat: Some(id),
             template: Mutex::new(template),
             news: Mutex::new(None),

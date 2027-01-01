@@ -676,10 +676,12 @@ pub(super) fn write_draft(
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
     #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
+    #[cfg(feature = "aletheia")]
     let before = skills::load(dir)?;
     skills::write(dir, &found.name, &found.description, &body, author)?;
     #[cfg(feature = "aletheia")]
-    crate::mirror::record_shelf(stores, &before, dir)?;
+    crate::mirror::record_shelf(stores, &before, dir);
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
     Ok(None)
 }
@@ -925,6 +927,8 @@ fn add_owner_skill(
     if let Err(reason) = skills::check(&candidate) {
         return Ok(Some(reason));
     }
+    #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
     let taken = candidate.path.exists();
     let before = skills::load(dir)?;
     if let Some(reason) = add_refusal(&before, name, taken, replace) {
@@ -935,7 +939,7 @@ fn add_owner_skill(
     // the new one.
     if let Some(stores) = stores {
         #[cfg(feature = "aletheia")]
-        crate::mirror::record_shelf(stores, &before, dir)?;
+        crate::mirror::record_shelf(stores, &before, dir);
         stores.forget_skill_record(name)?;
         stores.forget_skill_validation(name)?;
         // The vet never refuses an add. It keeps a verdict to show (ADR
@@ -1199,6 +1203,8 @@ fn retire_owner_skill(
     name: &str,
 ) -> Result<Option<String>> {
     #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
+    #[cfg(feature = "aletheia")]
     let before = skills::load(dir)?;
     if !skills::retire(dir, name)? {
         return Ok(Some(format!("no skill is named {name}")));
@@ -1207,7 +1213,7 @@ fn retire_owner_skill(
     // its variant.
     if let Some(stores) = stores {
         #[cfg(feature = "aletheia")]
-        crate::mirror::record_shelf(stores, &before, dir)?;
+        crate::mirror::record_shelf(stores, &before, dir);
         stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
         stores.forget_skill_record(name)?;
         #[cfg(feature = "session-cases")]
@@ -2037,7 +2043,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("memory.db");
         let record = SqliteStores::open(&db)?;
-        record.set_mirror_enabled(true);
+        record.set_mirror_scopes(Some((
+            crate::mirror::plans_scope("mark"),
+            crate::mirror::skills_scope("mark"),
+        )));
         let add = |body, replace| {
             add_owner_skill(
                 Some(&record),

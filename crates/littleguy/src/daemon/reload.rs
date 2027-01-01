@@ -445,6 +445,21 @@ impl Kit {
         merge
     }
 
+    #[cfg(feature = "aletheia")]
+    fn configure_capture(&self, record: &SqliteStores) {
+        if !self.is_seated() {
+            let owner = self.config.owner.as_str();
+            let enabled = self.config.memory.enabled
+                && (self.aletheia.is_some() || self.memory_down.is_some());
+            record.set_mirror_scopes(enabled.then(|| {
+                (
+                    crate::mirror::plans_scope(owner),
+                    crate::mirror::skills_scope(owner),
+                )
+            }));
+        }
+    }
+
     /// The memory store. It opens at the first call.
     pub(super) fn stores(&mut self) -> Result<Arc<SqliteStores>> {
         if let Some(stores) = &self.stores {
@@ -452,9 +467,7 @@ impl Kit {
         }
         let stores = crate::memory::open(&self.db, self.tenant.as_deref())?;
         #[cfg(feature = "aletheia")]
-        stores.set_mirror_enabled(
-            self.config.memory.enabled && (self.aletheia.is_some() || self.memory_down.is_some()),
-        );
+        self.configure_capture(&stores);
         self.stores = Some(Arc::clone(&stores));
         Ok(stores)
     }
@@ -2098,10 +2111,7 @@ impl Daemon {
         let old = std::mem::replace(&mut self.kit.config, config);
         #[cfg(feature = "aletheia")]
         if let Some(record) = &self.kit.stores {
-            record.set_mirror_enabled(
-                self.kit.config.memory.enabled
-                    && (self.kit.aletheia.is_some() || self.kit.memory_down.is_some()),
-            );
+            self.kit.configure_capture(record);
         }
         // Two reloads can come before the engine reads the profile again.
         // The engine then still runs on the first config.

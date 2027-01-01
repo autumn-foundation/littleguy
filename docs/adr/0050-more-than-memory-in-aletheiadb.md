@@ -204,7 +204,9 @@ The order of the build:
 
 A search must see a version even if another write replaced or ended it
 before the first search. Keep changes to the searchable text in SQLite at
-write time. Replay them in order before reconciling the current records,
+write time, scoped to the owner. Embed up to 32 changes at once but
+apply and acknowledge each separately so a retry cannot replay an older
+version over a later one. Reconcile the current records after replay,
 using the time of the change for both ends of a replacement. A search
 still picks up edits made outside littleguy, but cannot recover versions
 that came and went outside it or before this change.

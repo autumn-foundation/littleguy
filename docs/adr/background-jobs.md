@@ -239,6 +239,8 @@ and its turn stood still.
   wake for a project Sprite job, the daemon saves the same bounded view
   that `job_status` returns. It keeps the last 32 such results in SQLite.
   A lookup by id needs neither a new poll nor permission to run code.
+  Reading the result cancels a pending wake. If the daemon stopped before
+  cleanup, it retries the keyed wake without polling the Sprite again.
   The full log stays on the Sprite. Sandbox results stay in memory.
 
 A wake is an unattended run. In a project whose `unattended` switch is off,

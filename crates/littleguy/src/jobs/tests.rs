@@ -489,7 +489,7 @@ fn a_wait_ends_before_the_tool_timeout() {
 }
 
 #[test]
-fn ids_carry_the_start_in_base_36() {
+fn ids_carry_the_prefix_in_base_36() {
     assert_eq!(base36(0), "0");
     assert_eq!(base36(35), "z");
     assert_eq!(base36(36), "10");

@@ -227,13 +227,27 @@ pub(super) fn resume_at(
     pace: Pace,
 ) {
     for kept in jobs.lost() {
+        let starter = starter_of(kept.seat);
+        let entry = Entry {
+            runtime: kept.runtime.clone(),
+            project: Some(kept.project.clone()),
+            waker: starter.waker,
+            thread: Some(kept.seat).filter(|seat| *seat != 0),
+        };
+        match jobs.replay_end(&kept, &entry) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, job = %kept.id, "could not check for a saved result");
+                continue;
+            }
+        }
         let Ok(project) = projects.project(&kept.project).cloned() else {
             if now_ms().saturating_sub(kept.started_ms) > ORPHAN_MS {
                 jobs.forget(&kept.id);
             }
             continue;
         };
-        let starter = starter_of(kept.seat);
         #[cfg(feature = "subthreads")]
         let projects = Arc::new(projects.at_seat(kept.seat, starter.own));
         #[cfg(not(feature = "subthreads"))]
@@ -247,7 +261,6 @@ pub(super) fn resume_at(
             key: kept.run.clone(),
             pace,
         };
-        let entry = remote.entry(&kept.runtime, starter.waker);
         let followed = jobs.resume(&kept, entry, |work| async move {
             Some(remote.follow(&work).await)
         });

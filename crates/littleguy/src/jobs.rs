@@ -309,7 +309,9 @@ impl Jobs {
         waker: Option<Arc<dyn Waker>>,
         hold: bool,
     ) -> Self {
-        let start = u64::try_from(now_ms() / 1000).unwrap_or_default();
+        // Avoid reusing cached ids on a restart in the same second.
+        let start =
+            getrandom::u64().unwrap_or_else(|_| u64::try_from(now_ms()).unwrap_or_default());
         Self {
             runtime,
             running: usize::try_from(running).unwrap_or(1).max(1),
@@ -478,12 +480,52 @@ impl Jobs {
         self.enter_as(key, entry, None, work)
     }
 
+    /// Replay a completed job before looking up its project.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the saved result cannot be read.
+    #[cfg(feature = "project-sprite")]
+    pub fn replay_end(&self, kept: &KeptJob, entry: &Entry) -> Result<bool, AgentError> {
+        // A stop between saving the result and forgetting the running row
+        // leaves both. Replay only the keyed wake, never the remote poll.
+        if let Some(stores) = self.stores.get()
+            && let Some(result) = stores.job_result(&kept.id)?
+        {
+            let note = end_note(entry);
+            if let Some(bell) = entry.waker.clone().or_else(|| self.waker()) {
+                let about = end_message(
+                    &kept.id,
+                    &note,
+                    result["outcome"].as_str().unwrap_or("ended"),
+                    result["log"].as_str(),
+                );
+                if bell
+                    .book(
+                        &format!("{}{}", littleguy_stores::kept_jobs::END_KEY, kept.call),
+                        &kept.id,
+                        &about,
+                    )
+                    .is_none()
+                    && bell.thread().is_none()
+                {
+                    // Retry on reload. An archived side thread, by contrast,
+                    // will never accept a wake.
+                    return Ok(true);
+                }
+            }
+            self.forget(&kept.id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Goes on with the job `kept` of an older daemon, with its id. The
     /// bound on running jobs does not hold it: it runs already.
     ///
     /// # Errors
     ///
-    /// Returns an error if the saved result cannot be read.
+    /// None today: the bound is the one refusal of a new job.
     #[cfg(feature = "project-sprite")]
     pub fn resume<F, Fut>(
         self: &Arc<Self>,
@@ -495,28 +537,6 @@ impl Jobs {
         F: FnOnce(Work) -> Fut,
         Fut: Future<Output = Option<Ended>> + Send + 'static,
     {
-        // A stop between saving the result and forgetting the running row
-        // leaves both. Replay only the keyed wake, never the remote poll.
-        if let Some(stores) = self.stores.get()
-            && let Some(result) = stores.job_result(&kept.id)?
-        {
-            let note = end_note(&entry);
-            if let Some(bell) = entry.waker.or_else(|| self.waker()) {
-                let about = end_message(
-                    &kept.id,
-                    &note,
-                    result["outcome"].as_str().unwrap_or("ended"),
-                    result["log"].as_str(),
-                );
-                let _ = bell.book(
-                    &format!("{}{}", littleguy_stores::kept_jobs::END_KEY, kept.call),
-                    &kept.id,
-                    &about,
-                );
-            }
-            self.forget(&kept.id);
-            return Ok(kept.id.clone());
-        }
         let resumed = Resumed {
             id: kept.id.clone(),
             started_ms: kept.started_ms,
@@ -685,7 +705,7 @@ impl Jobs {
                 .filter(|job| job.project.is_some())
                 .map(|job| view(id.as_str(), job, Some(&ended), now_ms()));
             if let Some(result) = result
-                && let Err(error) = stores.save_job_result(&id, &result)
+                && let Err(error) = stores.save_job_result(&id, &key, &result)
             {
                 tracing::warn!(%error, job = %id, "a restart will lose this result");
             }
@@ -732,7 +752,7 @@ impl Jobs {
     }
 
     /// The view of the job `id`. A view that shows the end cancels its
-    /// wake in this registry. An older result has no live wake handle.
+    /// pending wake, including after a restart.
     ///
     /// # Errors
     ///
@@ -746,6 +766,9 @@ impl Jobs {
             if let Some(stores) = self.stores.get()
                 && let Some(result) = stores.job_result(&key)?
             {
+                if let Err(error) = stores.acknowledge_job(&key, now_ms()) {
+                    tracing::warn!(%error, job = %id, "the wake of a job did not cancel");
+                }
                 return Ok(result);
             }
             return Err(refuse(format!(

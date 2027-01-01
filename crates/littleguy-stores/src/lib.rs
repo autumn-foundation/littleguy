@@ -623,6 +623,7 @@ CREATE TABLE IF NOT EXISTS kept_jobs (
 CREATE TABLE IF NOT EXISTS job_results (
     id INTEGER PRIMARY KEY,
     job TEXT NOT NULL UNIQUE,
+    wake_key TEXT NOT NULL,
     result TEXT NOT NULL
 );
 -- Version 55 (ADR `fresh-eyes-before-a-pr`): the reviews of the pushed

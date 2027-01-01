@@ -2247,25 +2247,27 @@ mod jobs {
     // Regression: an upgrade of `lg` during a build lost the job, and the
     // assistant never heard of its end.
     #[cfg(feature = "followups")]
+    #[derive(Debug)]
+    struct CheckBooking(crate::jobs::StoredWaker);
+
+    #[cfg(feature = "followups")]
+    impl crate::jobs::Waker for CheckBooking {
+        fn book(&self, key: &str, job: &crate::jobs::JobId, about: &str) -> Option<i64> {
+            let reader = Jobs::new(None, 1, None, false);
+            reader.keep_in(Arc::clone(&self.0.stores));
+            assert_eq!(reader.status(job.as_str()).unwrap()["stdout"], "ok\n");
+            self.0.book(key, job, about)
+        }
+
+        fn cancel(&self, wake: i64) {
+            self.0.cancel(wake);
+        }
+    }
+
+    #[cfg(feature = "followups")]
     #[tokio::test]
     async fn a_restart_goes_on_with_a_job_and_wakes_at_its_end() {
         use super::super::super::sprite_jobs::{Starter, resume_at};
-
-        #[derive(Debug)]
-        struct CheckBooking(crate::jobs::StoredWaker);
-
-        impl crate::jobs::Waker for CheckBooking {
-            fn book(&self, key: &str, job: &crate::jobs::JobId, about: &str) -> Option<i64> {
-                let reader = Jobs::new(None, 1, None, false);
-                reader.keep_in(Arc::clone(&self.0.stores));
-                assert_eq!(reader.status(job.as_str()).unwrap()["stdout"], "ok\n");
-                self.0.book(key, job, about)
-            }
-
-            fn cancel(&self, wake: i64) {
-                self.0.cancel(wake);
-            }
-        }
 
         let (rig, fake) = sprite_rig(false).await;
         let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
@@ -2341,13 +2343,28 @@ mod jobs {
         assert_eq!(view["log"], "/home/sprite/.lg-runs/ab.log");
         assert_eq!(third.wait(id.as_str(), Duration::ZERO).await.unwrap(), view);
 
-        // A stop before cleanup leaves both rows. Only replay the keyed wake.
+        assert_eq!(stores.pending_wakes().unwrap(), Vec::new());
+
+        // A stop before booking leaves both rows and no wake.
+        let mut running = running;
+        running.call = littleguy_stores::kept_jobs::CallKey::new("new-call");
+        running.project = "removed".to_owned();
+        stores
+            .save_job_result(&id, running.call.as_str(), &view)
+            .unwrap();
         stores.keep_job(&running).unwrap();
         let fourth = registry();
         resume_at(&fourth, &projects, |_| Starter::default(), PACE);
-        assert_eq!(fourth.status(id.as_str()).unwrap(), view);
         assert_eq!(stores.kept_jobs().unwrap(), Vec::new());
-        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+        let replay = stores.pending_wakes().unwrap();
+        assert_eq!(replay.len(), 1);
+        assert!(replay[0].about.contains("exited 0"));
+        assert!(replay[0].about.contains(".lg-runs/ab.log"));
+        assert_eq!(
+            fourth.wait(id.as_str(), Duration::ZERO).await.unwrap(),
+            view
+        );
+        assert_eq!(stores.pending_wakes().unwrap(), Vec::new());
     }
 
     /// The bell of a side thread, which records each end.

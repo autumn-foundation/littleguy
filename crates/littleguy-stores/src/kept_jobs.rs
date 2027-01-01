@@ -47,7 +47,7 @@ macro_rules! job_text {
 }
 
 job_text!(
-    /// The id that the assistant knows a job by: the start of the daemon in
+    /// The id that the assistant knows a job by: a per-daemon prefix in
     /// base 36, and a count.
     JobId
 );
@@ -88,11 +88,15 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn save_job_result(&self, id: &JobId, view: &Value) -> Result<(), AgentError> {
+    pub fn save_job_result(&self, id: &JobId, call: &str, view: &Value) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO job_results (job, result) VALUES (?1, ?2)",
-                params![id.as_str(), super::encode(view)?],
+                "INSERT OR REPLACE INTO job_results (job, wake_key, result) VALUES (?1, ?2, ?3)",
+                params![
+                    id.as_str(),
+                    format!("{END_KEY}{call}"),
+                    super::encode(view)?
+                ],
             )?;
             tx.execute(
                 "DELETE FROM job_results WHERE id <= \
@@ -119,6 +123,28 @@ impl SqliteStores {
                 )
                 .optional()?;
             result.as_deref().map(super::decode).transpose()
+        })
+    }
+
+    /// Take back a pending wake when a saved result is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn acknowledge_job(&self, id: &JobId, now_ms: i64) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE wakes SET status = 'cancelled' \
+                 WHERE key = (SELECT wake_key FROM job_results WHERE job = ?1) \
+                 AND status = 'pending' AND at_ms > ?2",
+                params![id.as_str(), now_ms],
+            )?;
+            tx.execute(
+                "UPDATE subthread_asks SET state = 'stopped' \
+                 WHERE key = (SELECT wake_key FROM job_results WHERE job = ?1) AND state = 'waits'",
+                params![id.as_str()],
+            )?;
+            Ok(())
         })
     }
 
@@ -198,7 +224,7 @@ mod tests {
         let id = |n: usize| JobId::new(format!("job-{n}"));
         let view = serde_json::json!({"exit_code": 101, "stdout": "test failed"});
         for n in 0..=KEPT_ENDED {
-            stores.save_job_result(&id(n), &view).unwrap();
+            stores.save_job_result(&id(n), "call", &view).unwrap();
         }
         drop(stores);
         let stores = SqliteStores::open(&path).unwrap();

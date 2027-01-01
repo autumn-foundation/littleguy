@@ -240,7 +240,7 @@ pub fn sample(
             places.entry(function).or_default().insert(file);
         }
     }
-    let named = |name: &str| {
+    let in_a_test = |name: &str| {
         function_of(name)
             .and_then(|function| places.get(function))
             .is_some_and(|files| files.len() <= MAX_NAMESAKES)
@@ -248,7 +248,7 @@ pub fn sample(
     let mut keyed: Vec<(u8, [u8; 32], &String)> = unique
         .iter()
         .filter_map(|name| {
-            let part = match (named(name), changed.near(name)) {
+            let part = match (in_a_test(name), changed.near(name)) {
                 (true, true) => 0,
                 (true, false) => 1,
                 (false, true) => 2,

@@ -425,7 +425,7 @@ async fn a_branch_that_only_edits_a_test_must_lose_no_kill() {
 /// An upgrade can come in the middle of a run that measured all the tests.
 #[tokio::test]
 async fn a_run_of_an_older_version_starts_again() {
-    let (rig, stores, id, _zerg) = queued().await;
+    let (rig, stores, id, _proxy) = queued().await;
     assert_eq!(stores.start_mutant_run(id, 1, 100).unwrap(), Start::Started);
     let old = json!({"step": 5, "prepared": true, "picked": 100, "left": ["m1"]});
     stores

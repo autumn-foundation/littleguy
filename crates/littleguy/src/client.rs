@@ -18,7 +18,9 @@ use crate::protocol::{
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
-use crate::protocol::{ModelSpend, SubthreadEntry, SubthreadOpener, ThreadSpend};
+use crate::protocol::{
+    ModelSpend, SubthreadEntry, SubthreadOpener, ThreadSpend, UnansweredMessage,
+};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
 
 /// The prefix of each message id of the web and the CLI. The history shows
@@ -341,6 +343,10 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Pairs { entries } => (render_pairs(entries), true),
         Response::Subthreads { entries } => (render_subthreads(entries), true),
         Response::Subthread { entry } => (subthread_line(entry), true),
+        Response::SubthreadUnanswered { entries } => (render_unanswered(entries), true),
+        Response::SubthreadsResent { messages, threads } => {
+            (render_resent(*messages, threads), true)
+        }
         Response::Unpaired { removed: true } => (String::from("unpaired"), true),
         Response::ConnectLink { link } => (
             format!("Open this link in a browser on this machine:\n{link}"),
@@ -2246,6 +2252,32 @@ fn render_subthreads(entries: &[SubthreadEntry]) -> String {
         .join("\n")
 }
 
+/// Each message that got no answer, with the reason.
+fn render_unanswered(entries: &[UnansweredMessage]) -> String {
+    if entries.is_empty() {
+        return String::from("each message got its answer");
+    }
+    entries
+        .iter()
+        .map(|entry| format!("{}\n   no answer: {}", entry.text, entry.error))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The threads that got their `messages` messages again.
+fn render_resent(messages: u64, threads: &[SubthreadEntry]) -> String {
+    if messages == 0 {
+        return String::from("each message got its answer, so nothing went out again");
+    }
+    let noun = if messages == 1 { "message" } else { "messages" };
+    let names = threads
+        .iter()
+        .map(|entry| format!("{} {}", entry.id, plain(&entry.name())))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("sent {messages} {noun} again:\n{names}")
+}
+
 /// `lg threads show` adds live status to history. Only refresh an empty history.
 pub async fn render_for(socket: &Path, request: &Request, response: &Response) -> (String, bool) {
     let (Request::InSubthread { thread, .. }, Response::History { turns }) = (request, response)
@@ -2306,9 +2338,13 @@ fn render_thread_history(entry: &SubthreadEntry, turns: &[Turn]) -> String {
     format!("{header}\n\n{}", render_history(turns))
 }
 
+/// `text` in one line, with no control byte for the terminal.
+fn plain(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 /// One side thread as a line: its number, where it stands, and its name.
 fn subthread_line(entry: &SubthreadEntry) -> String {
-    let plain = |text: &str| text.replace(char::is_control, " ");
     let opener = match entry.opener {
         SubthreadOpener::Owner => "",
         SubthreadOpener::Assistant => " (opened by the assistant)",
@@ -2323,8 +2359,13 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
         .model
         .as_ref()
         .map_or_else(String::new, |model| format!(" [{}]", plain(&model.line())));
+    let lost = match entry.unanswered {
+        0 => String::new(),
+        1 => String::from("\n   1 message got no answer"),
+        more => format!("\n   {more} messages got no answer"),
+    };
     format!(
-        "{} {}: {}{opener}{model}{doing}",
+        "{} {}: {}{opener}{model}{doing}{lost}",
         entry.id,
         if entry.last_turn_failed && entry.phase == crate::protocol::SubthreadPhase::Idle {
             "idle (last turn failed)"
@@ -2443,6 +2484,8 @@ mod tests {
     fn working_thread() -> SubthreadEntry {
         super::SubthreadEntry {
             last_turn_failed: false,
+            queued: 0,
+            unanswered: 0,
             id: littleguy_core::SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: crate::protocol::SubthreadPhase::Working,
@@ -2612,6 +2655,15 @@ mod tests {
             super::subthread_line(&entry),
             "#3 idle (last turn failed): Docs"
         );
+        entry.unanswered = 2;
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 idle (last turn failed): Docs\n   2 messages got no answer"
+        );
+        let sent = super::render_resent(1, std::slice::from_ref(&entry));
+        assert_eq!(sent, "sent 1 message again:\n#3 Docs");
+        assert!(super::render_resent(0, &[]).contains("nothing went out"));
+        entry.unanswered = 0;
         entry.phase = crate::protocol::SubthreadPhase::Working;
         entry.model = Some(littleguy_core::thread_model::ThreadModel {
             provider: Some(littleguy_core::ModelProvider::Claude),

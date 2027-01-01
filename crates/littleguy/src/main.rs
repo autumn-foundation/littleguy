@@ -3420,6 +3420,34 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     Ok(ok)
 }
 
+/// `lg threads`.
+async fn threads(socket: &Path, command: Option<threads_command::ThreadsCommand>) -> Result<bool> {
+    #[cfg(feature = "thread-resend")]
+    if let Some(threads_command::ThreadsCommand::Show { thread }) = command {
+        return show_thread(socket, thread).await;
+    }
+    ask(socket, &threads_command::ThreadsCommand::request(command)).await
+}
+
+/// Prints the turns of the side thread `thread`, then each message that got
+/// no answer there.
+#[cfg(feature = "thread-resend")]
+async fn show_thread(socket: &Path, thread: littleguy_core::SubthreadId) -> Result<bool> {
+    let show = Some(threads_command::ThreadsCommand::Show { thread });
+    let shown = ask(socket, &threads_command::ThreadsCommand::request(show)).await?;
+    let lost = client::send(socket, &Request::SubthreadUnanswered { thread }).await?;
+    if let Response::SubthreadUnanswered { entries } = &lost
+        && !entries.is_empty()
+    {
+        out::line(&client::render(&lost).0)?;
+        out::line(&format!(
+            "`lg threads resend {0}` sends it again, `lg threads dismiss {0}` lets it go",
+            thread.get()
+        ))?;
+    }
+    Ok(shown)
+}
+
 /// Prints the Ahead list of the next `hours` as an iCalendar file. A
 /// refusal of the daemon goes to the error stream, so the output stays a
 /// file or nothing.
@@ -3578,9 +3606,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
-        Command::Threads { command } => {
-            ask(&socket, &threads_command::ThreadsCommand::request(command)).await
-        }
+        Command::Threads { command } => threads(&socket, command).await,
         #[cfg(feature = "ahead-ics")]
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
@@ -4900,6 +4926,22 @@ mod tests {
             Request::SubthreadArchive { thread: third }
         );
         assert!(Cli::try_parse_from(["lg", "threads", "archive", "0"]).is_err());
+        #[cfg(feature = "thread-resend")]
+        for (words, thread) in [
+            (vec!["lg", "threads", "resend"], None),
+            (vec!["lg", "threads", "resend", "3"], Some(third)),
+        ] {
+            let Command::Threads { command } = Cli::try_parse_from(words).unwrap().command else {
+                panic!("not threads");
+            };
+            assert_eq!(
+                threads_command::ThreadsCommand::request(command),
+                Request::SubthreadResend {
+                    thread,
+                    message: None
+                }
+            );
+        }
         let cli = Cli::try_parse_from(["lg", "threads", "send", "3", "ship", "it"]).unwrap();
         let Command::Threads { command } = cli.command else {
             panic!("not threads");

@@ -2276,6 +2276,18 @@ name: "tell each open thread of littleguy to pull main". It does so only when
 you ask, never on a heartbeat. Each thread answers in its own chat
 ([ADR](docs/adr/the-main-chat-writes-to-the-threads-of-the-owner.md)).
 
+When the model provider refuses such a turn, the message and its error stay on
+the page of the thread. **Send again** is beside it. One command sends each
+such message again, in every thread:
+
+```sh
+lg threads            # "1 message got no answer"
+lg threads show 1     # the message, and why
+lg threads resend     # or only one thread: lg threads resend 1
+```
+
+([ADR](docs/adr/a-side-thread-keeps-an-unanswered-message.md)).
+
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).

@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use littleguy_core::thread_model::ThreadModel;
-use littleguy_core::{MessageId, OpRunId, SubthreadId};
+use littleguy_core::{MessageId, OpRunId, SubthreadId, ThreadMessageId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
@@ -293,6 +293,31 @@ pub enum Request {
     SubthreadRestore {
         /// The thread.
         thread: SubthreadId,
+    },
+    /// Read the messages of a side thread that got no answer (ADR
+    /// `a-side-thread-keeps-an-unanswered-message`). Only the owner may.
+    SubthreadUnanswered {
+        /// The thread.
+        thread: SubthreadId,
+    },
+    /// Send each message that got no answer again. A message goes out once,
+    /// so a second request sends nothing. Only the owner may.
+    SubthreadResend {
+        /// The thread. Without it, each thread that is not archived.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<SubthreadId>,
+        /// Only this message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<ThreadMessageId>,
+    },
+    /// Let each message of a side thread go that got no answer. Only the
+    /// owner may.
+    SubthreadDismiss {
+        /// The thread.
+        thread: SubthreadId,
+        /// Only this message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<ThreadMessageId>,
     },
     /// Send `request` to a side thread. A thread takes a chat, a decision
     /// of its own call, and a read of its conversation and its files. Only
@@ -2635,6 +2660,13 @@ pub struct SubthreadEntry {
     /// Whether the last completed turn failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_turn_failed: bool,
+    /// How many messages wait for their turn.
+    #[serde(default, skip_serializing_if = "none_of")]
+    pub queued: u32,
+    /// How many messages got no answer, and wait for the owner (ADR
+    /// `a-side-thread-keeps-an-unanswered-message`).
+    #[serde(default, skip_serializing_if = "none_of")]
+    pub unanswered: u32,
     /// Who opened it.
     pub opener: SubthreadOpener,
     /// The project where it has a project Sprite of its own.
@@ -2653,6 +2685,28 @@ pub struct SubthreadEntry {
     /// thinks, and from a build without `thread-steps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<SubthreadStep>,
+}
+
+/// Whether a count is zero, and so stays off the wire.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde gives the field by reference"
+)]
+const fn none_of(count: &u32) -> bool {
+    *count == 0
+}
+
+/// One message of a side thread that got no answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnansweredMessage {
+    /// Its number.
+    pub id: ThreadMessageId,
+    /// The message.
+    pub text: String,
+    /// Why there is no answer.
+    pub error: String,
+    /// When it was sent, in epoch milliseconds.
+    pub at_ms: i64,
 }
 
 /// The tool call that a side thread runs now.
@@ -3179,6 +3233,19 @@ pub enum Response {
     Subthread {
         /// The thread.
         entry: SubthreadEntry,
+    },
+    /// The messages of a side thread that got no answer, the first one
+    /// first.
+    SubthreadUnanswered {
+        /// One entry a message.
+        entries: Vec<UnansweredMessage>,
+    },
+    /// The threads that got their messages again.
+    SubthreadsResent {
+        /// How many messages went out.
+        messages: u64,
+        /// Each thread that got one.
+        threads: Vec<SubthreadEntry>,
     },
     /// The allowed senders.
     Pairs {
@@ -5075,6 +5142,21 @@ mod tests {
             Request::SubthreadRestore {
                 thread: SubthreadId::new(3).unwrap(),
             },
+            Request::SubthreadUnanswered {
+                thread: SubthreadId::new(3).unwrap(),
+            },
+            Request::SubthreadResend {
+                thread: None,
+                message: None,
+            },
+            Request::SubthreadResend {
+                thread: Some(SubthreadId::new(3).unwrap()),
+                message: Some(ThreadMessageId::new(7)),
+            },
+            Request::SubthreadDismiss {
+                thread: SubthreadId::new(3).unwrap(),
+                message: Some(ThreadMessageId::new(7)),
+            },
             Request::InSubthread {
                 thread: SubthreadId::new(3).unwrap(),
                 request: Box::new(Request::ChatStream {
@@ -5094,6 +5176,8 @@ mod tests {
     fn the_answers_of_the_side_threads_round_trip() {
         let entry = SubthreadEntry {
             last_turn_failed: false,
+            queued: 0,
+            unanswered: 0,
             id: SubthreadId::new(3).unwrap(),
             title: None,
             phase: SubthreadPhase::Waiting,
@@ -5108,10 +5192,12 @@ mod tests {
         let failed = SubthreadEntry {
             phase: SubthreadPhase::Idle,
             last_turn_failed: true,
+            unanswered: 2,
             ..entry.clone()
         };
         let value = serde_json::to_value(&failed).unwrap();
         assert_eq!(value["last_turn_failed"], true);
+        assert_eq!(value["unanswered"], 2);
         assert_eq!(
             serde_json::from_value::<SubthreadEntry>(value).unwrap(),
             failed
@@ -5125,8 +5211,30 @@ mod tests {
                 format!(r#"{{"kind":"subthreads","entries":[{shape}]}}"#),
             ),
             (
-                Response::Subthread { entry },
+                Response::Subthread {
+                    entry: entry.clone(),
+                },
                 format!(r#"{{"kind":"subthread","entry":{shape}}}"#),
+            ),
+            (
+                Response::SubthreadUnanswered {
+                    entries: vec![UnansweredMessage {
+                        id: ThreadMessageId::new(7),
+                        text: String::from("pull main"),
+                        error: String::from("HTTP 400"),
+                        at_ms: 9,
+                    }],
+                },
+                String::from(
+                    r#"{"kind":"subthread_unanswered","entries":[{"id":7,"text":"pull main","error":"HTTP 400","at_ms":9}]}"#,
+                ),
+            ),
+            (
+                Response::SubthreadsResent {
+                    messages: 2,
+                    threads: vec![entry],
+                },
+                format!(r#"{{"kind":"subthreads_resent","messages":2,"threads":[{shape}]}}"#),
             ),
         ] {
             assert_eq!(serde_json::to_string(&answer).unwrap(), wire);

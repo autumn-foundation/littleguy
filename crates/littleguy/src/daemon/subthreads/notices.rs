@@ -310,6 +310,8 @@ mod tests {
             opener: Opener::Owner,
             phase: Phase::Waiting,
             last_turn_failed: false,
+            queued: 0,
+            unanswered: 0,
             project: None,
             model: None,
             created_ms: 0,

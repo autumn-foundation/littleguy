@@ -389,6 +389,7 @@ main.alone {
 }
 
 #thread,
+#unanswered,
 #pending,
 #thinking,
 #composer {
@@ -402,13 +403,15 @@ main.alone {
   gap: 0.9rem;
 }
 
-/* The calls that wait, under the thread. */
+/* The messages with no answer and the calls that wait, under the thread. */
+#unanswered,
 #pending {
   display: flex;
   flex-direction: column;
   gap: 0.9rem;
 }
 
+#unanswered:not(:empty),
 #pending:not(:empty) {
   margin-top: 0.9rem;
 }

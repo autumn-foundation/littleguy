@@ -48,6 +48,18 @@ mod picker {
 }
 use picker::Pick;
 
+#[cfg(feature = "thread-resend")]
+pub(super) mod unanswered;
+/// A build without `thread-resend` keeps no message for the owner.
+#[cfg(not(feature = "thread-resend"))]
+mod unanswered {
+    use super::{Markup, Owner, SubthreadEntry, html};
+
+    pub fn block(_: &Owner, _: &SubthreadEntry, _: bool) -> std::future::Ready<Markup> {
+        std::future::ready(html! {})
+    }
+}
+
 /// The time between two reads of the list.
 const LIST_EVERY: &str = "every 10s, lg-threads";
 
@@ -136,8 +148,8 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-/// One thread of the list. An idle thread says nothing after its name. A
-/// thread that runs a tool call says what the call does (ADR
+/// One thread of the list. An idle thread says nothing after its name, unless
+/// a message got no answer there. A thread that runs a tool call says what the call does (ADR
 /// `a-side-thread-says-what-it-does-now`).
 fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
     let state = match entry.phase {
@@ -151,6 +163,8 @@ fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
             span.name { (entry.name()) }
             @if let Some(state) = state {
                 " " span.state.(state) { (entry.phase.label()) }
+            } @else if entry.unanswered > 0 {
+                " " span.state { "no answer" }
             }
             @if let Some(step) = &entry.step {
                 @let now = now_ms();
@@ -243,6 +257,7 @@ pub(super) async fn list(
         @if let Some(entry) = shown {
             (heading(entry, true))
             (cost(cost_of(&web, entry).await.as_deref(), true))
+            (unanswered::block(&web, entry, true).await)
         }
     }
     .into_response()
@@ -375,9 +390,12 @@ pub(super) async fn show(
         Answer::Thread { turns, .. } => turns,
         _ => &[],
     };
+    // A turn that runs, or a message with no answer, is more than a new thread.
+    let new = turns.is_empty() && entry.unanswered == 0 && entry.phase != SubthreadPhase::Working;
     let count = unread::count(&web).await;
     let cards = pending(&web, Some(id)).await;
     let spent = cost_of(&web, &entry).await;
+    let lost = unanswered::block(&web, &entry, false).await;
     let base = path(id);
     let body = html! {
         (bar(csrf.token(), "/threads", count))
@@ -388,7 +406,7 @@ pub(super) async fn show(
                 head: Some(&head(&entry, spent.as_deref(), csrf.token())),
                 turns: &html! {
                     @match &answer {
-                        Answer::Thread { .. } if turns.is_empty() => p.empty {
+                        Answer::Thread { .. } if new => p.empty {
                             "A new thread. It knows what littleguy remembers, and starts with a \
                              copy of its files. The main chat goes on beside it."
                         },
@@ -396,7 +414,7 @@ pub(super) async fn show(
                         other => (note(other)),
                     }
                 },
-                pending: &cards,
+                pending: &html! { (lost) (cards) },
                 polls: &html! {
                     @if entry.phase == SubthreadPhase::Working { (joined(&entry, turns)) }
                 },
@@ -505,8 +523,9 @@ pub(super) async fn ended(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let works = one(&web, id)
-        .await
+    let now = one(&web, id).await;
+    let works = now
+        .as_ref()
         .filter(|entry| entry.phase == SubthreadPhase::Working);
     if let Some(entry) = works {
         let step = entry.step.as_ref();
@@ -528,6 +547,7 @@ pub(super) async fn ended(
                 other => (note(other)),
             }
         }
+        @if let Some(entry) = &now { (unanswered::block(&web, entry, true).await) }
     }
     .into_response()
 }
@@ -609,6 +629,8 @@ mod tests {
     fn the_list_says_what_a_thread_does_and_for_how_long() {
         let entry = SubthreadEntry {
             last_turn_failed: false,
+            queued: 0,
+            unanswered: 0,
             id: SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: SubthreadPhase::Working,

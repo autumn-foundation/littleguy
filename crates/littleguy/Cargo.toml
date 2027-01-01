@@ -83,7 +83,7 @@ fs4 = { version = "1.1", optional = true, default-features = false }
 win32job = "2.1"
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "reflexes", "sources", "subthreads", "thread-notices", "thread-steps", "thread-connects", "thread-picker", "thread-spend", "session-cases", "skill-improve"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "reflexes", "sources", "subthreads", "thread-notices", "thread-steps", "thread-connects", "thread-picker", "thread-spend", "thread-resend", "session-cases", "skill-improve"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit`, and `[editor]` (ADR
@@ -233,6 +233,12 @@ thread-picker = ["subthreads"]
 # `a-side-thread-shows-its-cost`). Without it, `lg spend` sums the threads by
 # model only.
 thread-spend = ["subthreads", "self-debug"]
+# A message that the main chat or `lg` sent to a side thread and that got no
+# answer, such as at an error of the model provider, stays on the page of the
+# thread and in `lg threads show`. `lg threads resend` sends each one again
+# (ADR `a-side-thread-keeps-an-unanswered-message`). Without it, `lg threads`
+# says only that the last turn failed.
+thread-resend = ["subthreads"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots, the memory pass
 # and the armed heartbeat, and whether that heartbeat spends a model call

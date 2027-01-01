@@ -24,6 +24,16 @@ pub const KEEP_FINISHED: usize = 500;
 /// often ends `unmeasured`, so a crash at each start does not loop.
 pub const MAX_TRIES: u32 = 3;
 
+/// How the mutant runs of a project build, so that the build fits in the
+/// memory of its Sprite. The default is the whole build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MutantBuild {
+    /// One compiler and one test at a time.
+    pub frugal: bool,
+    /// No default features.
+    pub small: bool,
+}
+
 /// Why a run ended after [`MAX_TRIES`] starts.
 pub const TOO_MANY_TRIES: &str = "the run stopped before its end three times";
 
@@ -534,6 +544,56 @@ impl SqliteStores {
                     |row| row.get(0),
                 )
                 .optional()?)
+        })
+    }
+
+    /// Keeps `build` for the next runs of `project`: a larger one took the
+    /// memory of its Sprite at `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn keep_mutant_build(
+        &self,
+        project: &str,
+        build: MutantBuild,
+        now_ms: i64,
+    ) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO mutant_builds (project, frugal, small, learned_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (project) DO UPDATE SET frugal = excluded.frugal,
+                 small = excluded.small, learned_ms = excluded.learned_ms",
+                params![project, build.frugal, build.small, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The build that a new run of `project` starts with. After a day it is
+    /// the whole build again. Another build on the Sprite can be what took
+    /// the memory, and a dependency can get smaller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn mutant_build(&self, project: &str, now_ms: i64) -> Result<MutantBuild, AgentError> {
+        self.read(|conn| {
+            let kept = conn
+                .query_row(
+                    "SELECT frugal, small FROM mutant_builds
+                     WHERE project = ?1 AND learned_ms > ?2",
+                    params![project, now_ms.saturating_sub(DAY_MS)],
+                    |row| {
+                        Ok(MutantBuild {
+                            frugal: row.get(0)?,
+                            small: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(kept.unwrap_or_default())
         })
     }
 

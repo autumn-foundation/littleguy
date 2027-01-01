@@ -527,6 +527,54 @@ async fn a_run_never_mixes_two_builds() {
     assert_eq!(*steps.small.lock().unwrap(), [false; 5]);
 }
 
+/// A push restarts the measure, and the next run has the same memory. It
+/// must not take the memory of the Sprite twice again to learn that.
+#[tokio::test]
+async fn a_later_run_starts_with_the_build_that_fitted() {
+    let (rig, stores, _, _zerg) = queued().await;
+    let steps = fits_when_small(gains);
+    let settings = setup(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
+    assert_eq!(
+        *steps.small.lock().unwrap(),
+        [false, false, true, true],
+        "the first run learns it"
+    );
+    let next = |project: &str, head: &str| NewMutantRun {
+        project: String::from(project),
+        branch: String::from("lg/mark/calc"),
+        head: String::from(head),
+        fork: String::new(),
+        files: vec![String::from("src/calc.rs")],
+        tests: vec![String::from("src/calc/tests.rs")],
+    };
+    let id = stores.queue_mutant_run(&next("app", "newer"), 5).unwrap();
+    let steps = Fake::new(names(2), ok(gains));
+    let settings = setup(&rig, &steps);
+    assert_eq!(pass(&stores, &settings, 2_000).await.unwrap(), Pass::Ended);
+    assert_eq!(*steps.small.lock().unwrap(), [true; 2]);
+    assert_eq!(*steps.frugal.lock().unwrap(), [true; 2]);
+    // The verdict still says what the small build left out.
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert!(run.reason.contains("without default features"), "{run:?}");
+}
+
+/// The build fitted before, so its size is not the cause.
+#[tokio::test]
+async fn a_build_that_fitted_before_blames_what_runs_beside_it() {
+    let done = AtomicU32::new(0);
+    let steps = Fake::new(names(SHARD + 1), move |arm, names| {
+        if done.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Ok(misses(arm, names));
+        }
+        Err(StepError::Memory(String::from("90 of 8000 MB were free")))
+    });
+    let run = end_of(&steps).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+    assert!(run.reason.contains("beside it"), "{}", run.reason);
+    assert!(!run.reason.contains("needs more"), "{}", run.reason);
+}
+
 #[tokio::test]
 async fn a_step_that_nobody_polled_is_no_failure() {
     let paused = || StepError::Unwatched(String::from("unwatched"));

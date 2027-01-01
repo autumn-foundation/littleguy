@@ -458,6 +458,17 @@ bind = "127.0.0.1:3004"
 # repo = "autumn-foundation/littleguy"
 # base = "main"
 
+## Checkouts that the assistant codes in. git clones and pushes with the
+## GitHub account that you connected (`lg connect github`), and each PR opens
+## as a draft (ADR projects-with-your-own-account).
+# [projects]
+# agent = "laptop"      ## names the branches, lg/<agent>/<topic>
+# [[projects.project]]
+# name = "app"
+# integration = "github"
+# repo = "acme/app"
+# unattended = false    ## true lets a heartbeat code here
+
 ## Apache Camel routes that feed the assistant.
 # [[camel.route]]
 # id = "inbox"

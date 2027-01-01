@@ -4,6 +4,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use super::{Git, MAX_OUTPUT, PART};
+use crate::projects::login::{Login, tests::One};
 use crate::projects::tests::sh_git;
 
 /// A git folder with one blob of `size` bytes, and the id of the blob.
@@ -72,8 +73,7 @@ async fn a_git_call_that_fails_says_why() {
 }
 
 /// The head of the first HTTP request that a remote call of `git` sends.
-#[cfg(all(feature = "project-sprite", feature = "subthreads"))]
-async fn sent_head(of: impl FnOnce(Git) -> Git) -> String {
+async fn sent_head(login: impl Into<Login>, of: impl FnOnce(Git) -> Git) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let temp = tempfile::tempdir().unwrap();
     sh_git(temp.path(), &["init", "-q"]);
@@ -83,7 +83,7 @@ async fn sent_head(of: impl FnOnce(Git) -> Git) -> String {
         temp.path().to_path_buf(),
         temp.path().join(".git"),
         url.clone(),
-        String::from("token"),
+        login,
         "mark",
     ));
     // The port closes at the answer, so no later request of git waits.
@@ -115,10 +115,24 @@ async fn sent_head(of: impl FnOnce(Git) -> Git) -> String {
 #[cfg(all(feature = "project-sprite", feature = "subthreads"))]
 #[tokio::test]
 async fn a_thread_with_its_own_sprite_names_itself_to_the_proxy() {
-    let head = sent_head(|git| git.of_seat(3)).await;
+    let head = sent_head(String::from("token"), |git| git.of_seat(3)).await;
     assert!(head.contains("Authorization: Bearer token\r\n"), "{head}");
     assert!(head.contains("Zerg-Thread: 3\r\n"), "{head}");
-    let head = sent_head(|git| git).await;
+    let head = sent_head(String::from("token"), |git| git).await;
     assert!(head.contains("Authorization: Bearer token\r\n"), "{head}");
     assert!(!head.contains("Zerg-Thread"), "{head}");
+}
+
+/// ADR `projects-with-your-own-account`: a git host gets the token of the
+/// account as a basic password.
+#[tokio::test]
+async fn a_connected_account_signs_in_to_the_git_host() {
+    let login = Login::Account {
+        integration: String::from("github"),
+        accounts: std::sync::Arc::new(One("gho_secret")),
+        last: std::sync::Arc::default(),
+    };
+    let head = sent_head(login, |git| git).await;
+    let sent = "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hvX3NlY3JldA==\r\n";
+    assert!(head.contains(sent), "{head}");
 }

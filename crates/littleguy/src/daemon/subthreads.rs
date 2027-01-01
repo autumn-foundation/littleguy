@@ -1142,18 +1142,14 @@ impl Threads {
             {
                 let dir = seed.folders.checkouts.get();
                 let remote = seed.view.config.projects.as_ref().and_then(|config| {
-                    (seed.extras)()
-                        .keys
-                        .get(&config.git_token_env)
-                        .map(|token| (config, token))
+                    let logins = (seed.extras)().logins(config).ok()?;
+                    Some((config, logins))
                 });
                 crate::projects::threads::tidy(
                     &dir,
                     id,
                     &seed.seat.holds,
-                    remote
-                        .as_ref()
-                        .map(|(config, token)| (*config, token.as_str())),
+                    remote.as_ref().map(|(config, logins)| (*config, logins)),
                 )
                 .await;
             }

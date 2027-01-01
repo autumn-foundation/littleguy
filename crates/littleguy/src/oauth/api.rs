@@ -12,6 +12,9 @@ use san_mateo::ProxyRequest;
 use super::Connections;
 use super::callers::Callers;
 
+/// The name of `lg` in a call that leaves from here.
+const USER_AGENT: &str = concat!("littleguy/", env!("CARGO_PKG_VERSION"));
+
 impl Connections {
     /// The proxy for the integrations in `keys`, and what the tools tell
     /// the model about each one. A key that the config does not have is
@@ -33,6 +36,7 @@ impl Connections {
             })
             .collect();
         let proxy = ApiProxy {
+            local: !self.is_remote(),
             callers: self.callers.clone(),
             keys: integrations.iter().map(|i| i.key.clone()).collect(),
         };
@@ -47,6 +51,8 @@ impl Connections {
 #[derive(Clone)]
 pub struct ApiProxy {
     callers: Option<Arc<Callers>>,
+    /// Whether the calls leave from here, and not from a remote.
+    local: bool,
     keys: Vec<String>,
 }
 
@@ -76,6 +82,16 @@ impl ApiProxy {
         let mut proxy = ProxyRequest::new(&call.method, call.path);
         proxy.params = call.params;
         proxy.body = call.body;
+        // GitHub refuses a call that names no agent, and San Mateo adds no
+        // name. A remote names itself.
+        if self.local
+            && !call
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        {
+            proxy = proxy.header("user-agent", USER_AGENT);
+        }
         for (name, value) in call.headers {
             proxy = proxy.header(&name, value);
         }

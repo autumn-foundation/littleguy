@@ -1534,6 +1534,10 @@ pub struct Extras {
     /// The API of the providers, for the `[api]` tools.
     #[cfg(feature = "api")]
     pub api: Option<crate::tools::ApiLink>,
+    /// The connected accounts of the owner, for the git calls of
+    /// `[projects]`.
+    #[cfg(feature = "projects")]
+    pub accounts: Option<Arc<dyn crate::projects::login::Accounts>>,
     /// What the camel routes share with the tools: the producers of the
     /// tool routes, and the `san-mateo:` steps (ADR 0055).
     #[cfg(feature = "camel")]
@@ -1611,6 +1615,17 @@ pub struct Extras {
     /// `a-thread-picks-its-model`). With `None`, no thread picks one.
     #[cfg(feature = "subthreads")]
     pub thread_models: Option<Arc<dyn crate::subthreads::Models>>,
+}
+
+#[cfg(all(feature = "projects", feature = "subthreads"))]
+impl Extras {
+    /// How the git calls of `config` sign in.
+    fn logins(
+        &self,
+        config: &littleguy_core::ProjectsConfig,
+    ) -> Result<crate::projects::login::Logins, String> {
+        crate::projects::login::Logins::of(config, |var| self.keys.get(var), self.accounts.as_ref())
+    }
 }
 
 /// The marker that a runtime leaves at `db` when it moves into the
@@ -1967,6 +1982,8 @@ impl Daemon {
             google: extras.google,
             #[cfg(feature = "api")]
             api: extras.api,
+            #[cfg(feature = "projects")]
+            accounts: extras.accounts,
             #[cfg(feature = "camel")]
             camel: extras.camel,
             #[cfg(feature = "patches")]

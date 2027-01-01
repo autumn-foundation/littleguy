@@ -218,7 +218,8 @@ mod tests {
             review: littleguy_core::ReviewConfig::default(),
             dir: None,
             git_url: String::from("http://127.0.0.1:9/git"),
-            git_token_env: String::from("ZERG_MCP_TOKEN"),
+            agent: None,
+            git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
             tools: littleguy_core::ProjectTools::Typed,
             projects: vec![littleguy_core::Project {
                 name: String::from("app"),

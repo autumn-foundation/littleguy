@@ -1138,7 +1138,9 @@ reaches its folder:
 - **`backend = "host"`**, with `work_dir` as the folder of the clone. The
   assistant reads and changes the files with `run_code`. The code runs as
   you, with no isolation.
-- **`[projects]`**, for an agent behind zerg.
+- **`[projects]`**, with your GitHub account. The assistant clones a
+  repository, edits it, pushes its own branches and opens draft PRs. See
+  [Projects](#projects).
 
 With `backend = "process"`, `~` in a call is the work folder of that call,
 and it goes when the call ends. So a clone into `~` is not there in the
@@ -2059,22 +2061,23 @@ explains the design.
 Feature `projects`, off by default.
 
 With `[projects]`, littleguy codes in a checkout of a repository on its
-own disk. It needs zerg: the daemon clones and pushes through the git
-proxy of zerg with its MCP token, so your GitHub token never reaches the
-machine. Set the integration up on the Integrations page of zerg as a
-repository integration, and list the repositories on its role.
+own disk. The daemon clones, pushes and opens PRs with the GitHub account
+that you connected (ADR
+[`projects-with-your-own-account`](docs/adr/projects-with-your-own-account.md)).
+It needs `git` on the PATH.
 
 ```toml
 [san_mateo]
-remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
 
 [[san_mateo.integration]]
 key = "github"
 provider = "github"
+client_id = "Iv1.0123456789abcdef"
+client_secret_env = "LG_GITHUB_CLIENT_SECRET"
+scopes = ["repo"]
 
 [projects]
-git_url = "https://zerg.example/git"
-git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
+# agent = "laptop"                         # names the branches; the default is littleguy
 # dir = "projects"                         # next to lg.toml; ~ works as in [skills]
 # tools = "typed"                          # "shell" waits for run_code in a project
 
@@ -2085,11 +2088,35 @@ repo = "acme/app"
 # base = "trunk"       # the default is the default branch of the repository
 # unattended = false   # true lets a heartbeat code here, builds included
 # ready_prs = false    # true opens each PR ready for review, not as a draft
-# sprite = false       # zerg writes true when the project has a project Sprite
 
 [projects.review]
 # on = true            # false opens a PR with no review
 # risk = true          # false runs no eg risk
+```
+
+Then run `lg connect github`. Two other providers work too, set up as in
+[Patches](#patches): a fine-grained token (`github-pat`) and a GitHub App
+(`github-app`). Both reach only the repositories that you pick. Give them
+Contents, Pull requests and Issues with write access, and Actions and Checks
+with read access. A ruleset on the default branch keeps the merge with you.
+Give each `lg` that works on one repository an `agent` of its
+own, because two with one name push the same branches.
+
+San Mateo keeps the token sealed. The daemon gives it to one `git` call at a
+time, in the environment of that call. No tool, no file and no `run_code` gets
+it.
+
+A git proxy can stand between, such as the one of zerg. Then the proxy holds
+your account, and the machine holds only the token of the proxy. Each URL is
+`<git_url>/<integration>/<owner>/<name>.git`, and the token goes as a bearer:
+
+```toml
+[san_mateo]
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
+
+[projects]
+git_url = "https://zerg.example/git"
+git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -2098,7 +2125,8 @@ clean checkout to the base or to one of its branches), `project_read`,
 (commit and push `lg/<agent>/<topic>`), `open_pr` (a draft PR, or
 one that is ready for review with `ready_prs = true`) and `project_drop`.
 A review bot that skips drafts, such as Codex, starts by itself on a PR that
-is ready. No tool merges, marks a draft ready or pushes another branch, and zerg refuses such a push too. The git folder of a project
+is ready. No tool merges, marks a draft ready or pushes another branch, and
+zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
 
 `review_change` comes between the push and the PR (ADR
@@ -2135,7 +2163,7 @@ approval and no cap (ADR `one-permission-model`). On the `host` backend
 that code runs as `lg`, with no isolation. `run_code` in an isolated
 checkout waits for the next engine release (ADR `coding-in-a-project`).
 
-With `sprite = true` (feature `project-sprite`), the work tree of the
+With `sprite = true` (feature `project-sprite`) and the git proxy of zerg, the work tree of the
 project lives on a project Sprite of its own, which zerg makes and holds
 ([ADR](docs/adr/a-project-runs-on-its-own-sprite.md)). It holds no key,
 no store and no token, and its network reaches the package registries

@@ -1759,8 +1759,9 @@ mod own_sprite {
         third.write("third.rs").await;
         let mut config = rig.projects.config.clone();
         config.git_url = format!("{}/git", third.fake.base);
+        let logins = crate::projects::login::Logins::from(String::from(TOKEN));
         let id = SubthreadId::new(3).unwrap();
-        let tidy = || threads::tidy(&rig.dir, id, &holds, Some((&config, TOKEN)));
+        let tidy = || threads::tidy(&rig.dir, id, &holds, Some((&config, &logins)));
         let folder = rig.dir.join(".sprite/app_3");
         tidy().await;
         assert!(folder.is_dir(), "the Sprite holds a change");
@@ -1909,8 +1910,9 @@ mod jobs {
         let folder = rig.dir.join(".sprite/app_3");
         let mut config = rig.projects.config.clone();
         config.git_url = format!("{}/git", third.fake.base);
+        let logins = crate::projects::login::Logins::from(String::from(TOKEN));
         let three = littleguy_core::SubthreadId::new(3).unwrap();
-        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, &logins))).await;
         assert!(folder.is_dir(), "an archive takes no checkout of a job");
         let refused = main.call("project_drop", json!({})).await.unwrap_err();
         assert!(refused.to_string().contains("a job of"), "{refused}");
@@ -1918,15 +1920,15 @@ mod jobs {
         third.fake.state.lock().unwrap().polls =
             VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
         end(&jobs, &id).await;
-        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, &logins))).await;
         assert!(!folder.exists(), "the job is over and wrote nothing");
         // A Sprite that is gone has nothing to lose, also with a job on record.
         third.ok("project_sync", json!({})).await;
         let _job = holds.own_job("app", 3);
-        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, &logins))).await;
         assert!(folder.is_dir());
         third.fake.state.lock().unwrap().gone = true;
-        threads::tidy(&rig.dir, three, &holds, Some((&config, TOKEN))).await;
+        threads::tidy(&rig.dir, three, &holds, Some((&config, &logins))).await;
         assert!(!folder.exists());
     }
 

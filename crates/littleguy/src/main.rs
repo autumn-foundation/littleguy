@@ -3014,6 +3014,8 @@ async fn start_owner(
             google: google_api(&config, connections.as_ref()),
             #[cfg(feature = "api")]
             api: api_link(&config, connections.as_ref()),
+            #[cfg(feature = "projects")]
+            accounts: connections.as_ref().and_then(oauth::Connections::accounts),
             #[cfg(feature = "camel-san-mateo")]
             camel: camel::Links {
                 san_mateo: connections.as_ref().map(oauth::Connections::camel_steps),

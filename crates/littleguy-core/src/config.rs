@@ -6923,7 +6923,7 @@ mod tests {
         };
         let token = |remote: &str, keys: &str| {
             let config = parse(remote, keys).unwrap();
-            config.projects.unwrap().git_token_env
+            config.projects.unwrap().git_token_env.unwrap()
         };
         let (bearer, grant) = ("bearer_env = \"MCP\"", "token_env = \"GRANT\"");
         assert_eq!(token(bearer, ""), "MCP");
@@ -6939,6 +6939,48 @@ mod tests {
                 "{remote} {keys}"
             );
         }
+    }
+
+    /// ADR `projects-with-your-own-account`: with no remote and no proxy,
+    /// git reaches GitHub with the connected account.
+    #[test]
+    fn a_project_needs_no_remote_and_no_proxy() {
+        let parse = |keys: &str, provider: &str, more: &str| {
+            Config::parse(&format!(
+                "owner = \"m\"\n[san_mateo]\n[[san_mateo.integration]]\nkey = \"hub\"\n\
+                 provider = \"{provider}\"\n[projects]\n{keys}[[projects.project]]\n\
+                 name = \"app\"\nintegration = \"hub\"\nrepo = \"Acme/App\"\n{more}"
+            ))
+            .map(|config| config.projects.unwrap())
+        };
+        let own = parse("", "github", "").unwrap();
+        assert_eq!((&own.git_token_env, &own.agent), (&None, &None));
+        assert_eq!(
+            own.remote_url(&own.projects[0]),
+            "https://github.com/acme/app.git"
+        );
+        let app = parse("agent = \"desk-2\"\n", "github-app", "").unwrap();
+        assert_eq!(app.agent.as_deref(), Some("desk-2"));
+        // A proxy works with no remote too, and takes the integration.
+        let keys = "git_url = \"https://proxy.example/git/\"\ngit_token_env = \"GIT\"\n";
+        let proxied = parse(keys, "other", "").unwrap();
+        assert_eq!(
+            proxied.remote_url(&proxied.projects[0]),
+            "https://proxy.example/git/hub/acme/app.git"
+        );
+        let bad = |keys: &str, provider: &str, more: &str| match parse(keys, provider, more) {
+            Err(ConfigError::Projects(why)) => why,
+            other => panic!("{keys} {more}: {other:?}"),
+        };
+        assert!(bad("agent = \"a/b\"\n", "github", "").contains("agent `a/b`"));
+        assert!(bad("git_token_env = \"GIT\"\n", "github", "").contains("set git_url"));
+        let half = "git_url = \"https://proxy.example/git\"\n";
+        assert!(bad(half, "github", "").contains("set git_token_env"));
+        // The token of another provider never goes to GitHub.
+        for other in ["google", "github-enterprise"] {
+            assert!(bad("", other, "").contains("one of GitHub"));
+        }
+        assert!(bad("", "github", "sprite = true\n").contains("needs git_url"));
     }
 
     /// ADR `coding-in-a-project`: a PR opens as a draft, unless the owner
@@ -6965,7 +7007,7 @@ mod tests {
     }
 
     #[test]
-    fn the_projects_section_needs_the_remote_and_finds_the_git_proxy() {
+    fn the_projects_section_finds_the_git_proxy_of_the_remote() {
         let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
                       bearer_env = \"ZERG_MCP_TOKEN\" }\n\
                       [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n";
@@ -7039,7 +7081,7 @@ mod tests {
                 .contains("`gl`")
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
-        assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
+        assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("[san_mateo]")));
         // The shell mode needs run_code in each checkout, so each project
         // lives on a project Sprite.
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());

@@ -128,9 +128,9 @@ impl Threads {
             return Ok(false);
         };
         let agent = (seed.extras)()
-            .keys
-            .get(&config.git_token_env)
-            .and_then(|token| crate::projects::agent_of_token(&token));
+            .logins(config)
+            .ok()
+            .and_then(|logins| logins.agent(config));
         let Some(agent) = agent else {
             return Ok(false);
         };

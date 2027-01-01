@@ -48,6 +48,8 @@ use tokio::sync::oneshot;
 
 use crate::protocol::ConnectionEntry;
 
+#[cfg(feature = "projects")]
+mod accounts;
 #[cfg(feature = "api")]
 mod api;
 #[cfg(any(feature = "google", feature = "api"))]

@@ -1,11 +1,11 @@
 //! The `[projects]` section: checkouts that the assistant codes in (ADR
 //! `coding-in-a-project`).
 //!
-//! Each project is a repository that the git proxy of zerg reaches. The
-//! daemon clones and pushes through it with the MCP token of the agent,
-//! so no token of the owner reaches the host. A push goes only to a branch
-//! under `lg/<agent>/`, and the agent opens a PR through the San Mateo
-//! remote. So the section needs `[san_mateo] remote`.
+//! The daemon clones and pushes each project with the account that the
+//! owner connected in `[san_mateo]` (ADR `projects-with-your-own-account`).
+//! With a git proxy, it goes through the proxy with the token of the proxy,
+//! and no token of the owner reaches the host. A push goes only to a branch
+//! under `lg/<agent>/`, and the agent opens a PR through San Mateo.
 
 use std::path::PathBuf;
 
@@ -19,6 +19,13 @@ use super::{
 
 /// The longest project name.
 pub const MAX_PROJECT_NAME: usize = 32;
+
+/// The git host of a connected account.
+const GIT_HOST: &str = "https://github.com";
+
+/// The San Mateo providers whose accounts are on [`GIT_HOST`]. The last one
+/// is for a catalog of the owner. The token of another host never goes there.
+const GIT_HOST_PROVIDERS: [&str; 3] = ["github", "github-app", "github-pat"];
 
 /// The most projects of one config.
 pub const MAX_PROJECTS: usize = 32;
@@ -45,14 +52,19 @@ pub(super) struct RawProjects {
     /// starts at the folder of the config. The default is `projects` beside
     /// the config.
     dir: Option<String>,
-    /// The base URL of the git proxy, such as `https://zerg.example/git`.
-    /// The default takes the URL of `[san_mateo] remote` and puts `/git`
-    /// in place of its last `/sm`.
+    /// The name in the branches, `lg/<agent>/<topic>`: 1 to 32 of `a`-`z`,
+    /// `0`-`9` and `-`. Give each lg that works on one repository its own.
+    /// The default is `littleguy`, or the name in the token of a git proxy.
+    agent: Option<String>,
+    /// The base URL of a git proxy, such as `https://proxy.example/git`.
+    /// Leave it out to reach GitHub with the account that you connected
+    /// with `lg connect`. With `[san_mateo] remote`, the default takes its
+    /// URL and puts `/git` in place of its last `/sm`.
     git_url: Option<String>,
-    /// The variable that holds the token of the git proxy and of the
-    /// project Sprites, such as `ZERG_MCP_TOKEN`. The default is the
-    /// `bearer_env` of `[san_mateo] remote`. With `token_env` there, set
-    /// this key and `git_url`: a grant token opens no git proxy.
+    /// The variable that holds the token of the git proxy. Set it with
+    /// `git_url`. With `[san_mateo] remote`, the default is its
+    /// `bearer_env`. With `token_env` there, set both keys: a grant token
+    /// opens no git proxy.
     git_token_env: Option<String>,
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
@@ -220,7 +232,7 @@ fn mutants(raw: Option<&RawMutants>) -> Result<MutantsConfig, ConfigError> {
 struct RawProject {
     /// The name of the project: 1 to 32 of `a`-`z`, `0`-`9` and `-`.
     name: String,
-    /// The git integration of zerg that reaches the repository.
+    /// The `[[san_mateo.integration]]` that reaches the repository.
     integration: String,
     /// The repository, `owner/name`.
     repo: String,
@@ -256,11 +268,14 @@ pub struct ProjectsConfig {
     /// The folder of the checkouts. [`super::Config::expand_folders`]
     /// expands `~` and joins a relative path to the config folder.
     pub dir: Option<PathBuf>,
-    /// The base URL of the git proxy, with no trailing `/`.
+    /// The name in the branches, when the file sets it.
+    pub agent: Option<String>,
+    /// The base URL of the git host or of the git proxy, with no trailing
+    /// `/`.
     pub git_url: String,
-    /// The variable that holds the token of the git proxy and of the
-    /// project Sprites.
-    pub git_token_env: String,
+    /// The variable that holds the token of the git proxy. `None` is the
+    /// git host itself, with the account of the owner.
+    pub git_token_env: Option<String>,
     /// How the model works on the files of a checkout.
     pub tools: ProjectTools,
     /// The projects, in the order of the file.
@@ -278,6 +293,20 @@ impl ProjectsConfig {
         self.projects.iter().any(|project| project.sprite)
     }
 
+    /// The URL of the repository of `project`. A git proxy takes the
+    /// integration in its path, and a git host takes none.
+    #[must_use]
+    pub fn remote_url(&self, project: &Project) -> String {
+        let Project {
+            integration, repo, ..
+        } = project;
+        if self.git_token_env.is_some() {
+            format!("{}/{integration}/{repo}.git", self.git_url)
+        } else {
+            format!("{}/{repo}.git", self.git_url)
+        }
+    }
+
     /// The project named `name`.
     #[must_use]
     pub fn project(&self, name: &str) -> Option<&Project> {
@@ -290,7 +319,7 @@ impl ProjectsConfig {
 pub struct Project {
     /// The name of the project.
     pub name: String,
-    /// The git integration of zerg that reaches the repository.
+    /// The `[[san_mateo.integration]]` that reaches the repository.
     pub integration: String,
     /// The repository, `owner/name`.
     pub repo: String,
@@ -348,8 +377,10 @@ pub(super) fn with_tools(
     Ok((tools, section))
 }
 
-/// The URL of the git proxy, and the variable of its token. Both follow
-/// from a `remote` with a bearer token. A grant remote needs both keys.
+/// The URL of the git remote, and the variable of the token of a proxy.
+/// With no `remote` and no key, it is the git host and no token: the
+/// account of the owner signs in. Both follow from a `remote` with a bearer
+/// token. A grant remote needs both keys.
 ///
 /// # Errors
 ///
@@ -357,12 +388,21 @@ pub(super) fn with_tools(
 fn git_proxy(
     git_url: Option<String>,
     git_token_env: Option<String>,
-    remote: &RemoteSanMateo,
-) -> Result<(String, String), ConfigError> {
+    remote: Option<&RemoteSanMateo>,
+) -> Result<(String, Option<String>), ConfigError> {
     let bad = |why: String| ConfigError::Projects(why);
-    let git_url = match git_url {
-        Some(url) => url.trim_end_matches('/').to_owned(),
-        None => git_url_of(&remote.url).ok_or_else(|| {
+    let git_url = match (git_url, remote) {
+        (None, None) if git_token_env.is_none() => {
+            return Ok((GIT_HOST.to_owned(), None));
+        }
+        (Some(url), _) => url.trim_end_matches('/').to_owned(),
+        (None, None) => {
+            return Err(bad(String::from(
+                "set git_url, the git proxy that takes the token of git_token_env. With neither \
+                 key, git uses your connected account",
+            )));
+        }
+        (None, Some(remote)) => git_url_of(&remote.url).ok_or_else(|| {
             bad(format!(
                 "set git_url: the remote `{}` does not end in /sm",
                 remote.url
@@ -374,10 +414,16 @@ fn git_proxy(
             "git_url `{git_url}` is not an https URL, or http on a loopback host"
         )));
     }
-    let git_token_env = match (git_token_env, &remote.token) {
+    let git_token_env = match (git_token_env, remote.map(|remote| &remote.token)) {
         (Some(name), _) => name,
-        (None, RemoteToken::Bearer(name)) => name.clone(),
-        (None, RemoteToken::Grant(_)) => {
+        (None, Some(RemoteToken::Bearer(name))) => name.clone(),
+        (None, None) => {
+            return Err(bad(String::from(
+                "set git_token_env, the token of the git proxy at git_url. With neither key, git \
+                 uses your connected account",
+            )));
+        }
+        (None, Some(RemoteToken::Grant(_))) => {
             return Err(bad(String::from(
                 "set git_token_env: the grant token of [san_mateo] remote opens no git proxy",
             )));
@@ -388,10 +434,48 @@ fn git_proxy(
             "git_token_env `{git_token_env}` is not an environment variable name"
         )));
     }
-    Ok((git_url, git_token_env))
+    Ok((git_url, Some(git_token_env)))
 }
 
-/// Checks the `[projects]` section against the San Mateo remote. A
+/// Checks that an integration of `san_mateo` reaches `project`, through a git
+/// proxy with `proxied`.
+///
+/// # Errors
+///
+/// Returns why none does.
+fn reachable(
+    project: &RawProject,
+    san_mateo: &SanMateoConfig,
+    proxied: bool,
+) -> Result<(), String> {
+    let key = &project.integration;
+    // The PR goes through San Mateo, which knows only the integrations of the
+    // config.
+    let known = san_mateo
+        .integrations
+        .iter()
+        .find(|known| known.key == *key && is_name(key))
+        .ok_or_else(|| format!("integration `{key}` is not a [[san_mateo.integration]]"))?;
+    if proxied {
+        return Ok(());
+    }
+    // git sends the token of this account to GitHub, so it must be an account
+    // there.
+    if !GIT_HOST_PROVIDERS.contains(&known.provider.as_str()) {
+        return Err(format!(
+            "integration `{key}` is an account of `{}`, and git needs one of GitHub",
+            known.provider
+        ));
+    }
+    if project.sprite == Some(true) {
+        return Err(String::from(
+            "`sprite = true` needs git_url and git_token_env",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the `[projects]` section against `[san_mateo]`. A
 /// retired key adds a note to `retired`.
 ///
 /// # Errors
@@ -406,13 +490,20 @@ fn projects(
     let mutants = mutants(raw.mutants.as_ref())?;
     let review = review(raw.review.as_ref());
     let tools = raw.tools.unwrap_or_default();
-    let remote = san_mateo
-        .and_then(|section| section.remote.as_ref())
-        .ok_or_else(|| {
-            bad(String::from(
-                "it needs [san_mateo] remote: the daemon clones and pushes through zerg",
-            ))
-        })?;
+    let san_mateo = san_mateo.ok_or_else(|| {
+        bad(String::from(
+            "it needs [san_mateo], which keeps your GitHub account for the clones, the pushes and \
+             the PRs",
+        ))
+    })?;
+    let remote = san_mateo.remote.as_ref();
+    if let Some(agent) = &raw.agent
+        && !is_project_name(agent)
+    {
+        return Err(bad(format!(
+            "agent `{agent}` is not 1 to {MAX_PROJECT_NAME} of a-z, 0-9 and -"
+        )));
+    }
     let (git_url, git_token_env) = git_proxy(raw.git_url, raw.git_token_env, remote)?;
     if raw.project.len() > MAX_PROJECTS {
         return Err(bad(format!("it has more than {MAX_PROJECTS} projects")));
@@ -428,20 +519,9 @@ fn projects(
         if projects.iter().any(|p| p.name == project.name) {
             return Err(bad(format!("two projects are named `{}`", project.name)));
         }
-        // The PR goes through the San Mateo remote, which knows only
-        // the integrations of the config.
-        let known = san_mateo.is_some_and(|section| {
-            section
-                .integrations
-                .iter()
-                .any(|integration| integration.key == project.integration)
-        });
-        if !is_name(&project.integration) || !known {
-            return Err(bad(format!(
-                "project `{}`: integration `{}` is not a [[san_mateo.integration]]",
-                project.name, project.integration
-            )));
-        }
+        let sprite = project.sprite.unwrap_or(false);
+        reachable(&project, san_mateo, git_token_env.is_some())
+            .map_err(|why| bad(format!("project `{}`: {why}", project.name)))?;
         if !is_repo(&project.repo) {
             return Err(bad(format!(
                 "project `{}`: repo `{}` does not read `owner/name`",
@@ -472,7 +552,7 @@ fn projects(
             base: project.base,
             unattended,
             ready_prs: project.ready_prs.unwrap_or(false),
-            sprite: project.sprite.unwrap_or(false),
+            sprite,
         });
     }
     // The shell mode hides the typed file tools, so `run_code` must reach
@@ -488,6 +568,7 @@ fn projects(
     }
     Ok(ProjectsConfig {
         dir: raw.dir.map(PathBuf::from),
+        agent: raw.agent,
         git_url,
         git_token_env,
         tools,

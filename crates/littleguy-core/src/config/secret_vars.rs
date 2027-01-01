@@ -54,7 +54,7 @@ impl Config {
             }
         }
         if let Some(projects) = &self.projects {
-            names.push(&projects.git_token_env);
+            names.extend(projects.git_token_env.as_deref());
         }
         if let Some(telemetry) = &self.telemetry {
             names.extend(telemetry.bearer_env.as_deref());

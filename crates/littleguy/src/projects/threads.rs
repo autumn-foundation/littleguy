@@ -25,6 +25,7 @@ use littleguy_core::{Project, ProjectsConfig, SubthreadId};
 use tokio::sync::OwnedMutexGuard;
 
 use super::git::Git;
+use super::login::Logins;
 use super::{Projects, refuse};
 use crate::subthreads::holds::Holds;
 
@@ -197,7 +198,7 @@ pub async fn tidy(
     dir: &Path,
     id: SubthreadId,
     holds: &Holds,
-    remote: Option<(&ProjectsConfig, &str)>,
+    remote: Option<(&ProjectsConfig, &Logins)>,
 ) {
     let Ok(projects) = std::fs::read_dir(dir.join(".git")) else {
         return;
@@ -220,21 +221,26 @@ pub async fn tidy(
         }
         let safe = if !working && empty_unsynced(&work_tree, &meta_dir) {
             true
-        } else if let Some((config, token)) = remote
+        } else if let Some((config, logins)) = remote
             && let Some(configured) = config.project(&project)
         {
             let git = Git::new(
                 work_tree.clone(),
                 meta_dir.clone(),
-                format!(
-                    "{}/{}/{}.git",
-                    config.git_url, configured.integration, configured.repo
-                ),
-                token.to_owned(),
+                config.remote_url(configured),
+                logins.login(configured),
                 "littleguy",
             );
             if on_sprite {
-                sprite_spent(config, token, &project, id.seat(), &git, working).await
+                sprite_spent(
+                    config,
+                    logins.proxy_token(),
+                    &project,
+                    id.seat(),
+                    &git,
+                    working,
+                )
+                .await
             } else {
                 spent(&git).await
             }
@@ -547,7 +553,15 @@ impl Projects {
             }
             let git = self.git_at(project, work_tree, meta_dir);
             let spent = if on_sprite {
-                sprite_spent(&self.config, &self.token, &project.name, seat, &git, works).await
+                sprite_spent(
+                    &self.config,
+                    self.logins.proxy_token(),
+                    &project.name,
+                    seat,
+                    &git,
+                    works,
+                )
+                .await
             } else {
                 spent(&git).await
             };

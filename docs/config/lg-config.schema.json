@@ -1777,7 +1777,7 @@
           ]
         },
         "integration": {
-          "description": "The git integration of zerg that reaches the repository.",
+          "description": "The `[[san_mateo.integration]]` that reaches the repository.",
           "type": "string"
         },
         "name": {
@@ -1821,6 +1821,13 @@
       "additionalProperties": false,
       "description": "The `[projects]` section as the file holds it.",
       "properties": {
+        "agent": {
+          "description": "The name in the branches, `lg/<agent>/<topic>`: 1 to 32 of `a`-`z`,\n`0`-`9` and `-`. Give each lg that works on one repository its own.\nThe default is `littleguy`, or the name in the token of a git proxy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dir": {
           "description": "The folder of the checkouts. `~` is the home folder. A relative path\nstarts at the folder of the config. The default is `projects` beside\nthe config.",
           "type": [
@@ -1829,14 +1836,14 @@
           ]
         },
         "git_token_env": {
-          "description": "The variable that holds the token of the git proxy and of the\nproject Sprites, such as `ZERG_MCP_TOKEN`. The default is the\n`bearer_env` of `[san_mateo] remote`. With `token_env` there, set\nthis key and `git_url`: a grant token opens no git proxy.",
+          "description": "The variable that holds the token of the git proxy. Set it with\n`git_url`. With `[san_mateo] remote`, the default is its\n`bearer_env`. With `token_env` there, set both keys: a grant token\nopens no git proxy.",
           "type": [
             "string",
             "null"
           ]
         },
         "git_url": {
-          "description": "The base URL of the git proxy, such as `https://zerg.example/git`.\nThe default takes the URL of `[san_mateo] remote` and puts `/git`\nin place of its last `/sm`.",
+          "description": "The base URL of a git proxy, such as `https://proxy.example/git`.\nLeave it out to reach GitHub with the account that you connected\nwith `lg connect`. With `[san_mateo] remote`, the default takes its\nURL and puts `/git` in place of its last `/sm`.",
           "type": [
             "string",
             "null"

@@ -1,14 +1,13 @@
 //! Projects: checkouts that the assistant codes in (ADR
 //! `coding-in-a-project`). Feature `projects`.
 //!
-//! A project is a repository that the git proxy of zerg reaches. The
-//! daemon clones and fetches it into `<dir>/<name>`, with its git folder
-//! at `<dir>/.git/<name>`, outside the checkout. The model reads and edits
-//! the files of the checkout through the daemon, pushes a branch under
-//! `lg/<agent>/` and opens a PR, as a draft unless the owner set
-//! `ready_prs` on the project. No tool merges, marks ready,
-//! deletes a branch or pushes another one, and zerg refuses such a push as
-//! well.
+//! A project is a repository that the account of the owner reaches, or a
+//! git proxy ([`login`]). The daemon clones and fetches it into
+//! `<dir>/<name>`, with its git folder at `<dir>/.git/<name>`, outside the
+//! checkout. The model reads and edits the files of the checkout through the
+//! daemon, pushes a branch under `lg/<agent>/` and opens a PR, as a draft
+//! unless the owner set `ready_prs` on the project. No tool merges, marks
+//! ready, deletes a branch or pushes another one.
 //!
 //! A tick may change a project only when the owner set `unattended = true`
 //! on it ([`crate::ticks::ProjectTicks`]).
@@ -28,6 +27,8 @@ pub mod git;
 #[cfg(feature = "house-rules")]
 pub mod house_rules;
 pub mod issues;
+pub mod job_log;
+pub mod login;
 pub mod no_change;
 pub mod reviews;
 pub mod secret_scan;
@@ -54,10 +55,11 @@ use littleguy_core::project_sprite::Route;
 use littleguy_core::ref_clash::refs_clash;
 use littleguy_core::refusal::{answered, as_refusal, as_unsure, unsure};
 use littleguy_core::{Project, ProjectsConfig};
-use littleguy_tools::api::{ApiCall, ProviderApi};
+use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
 use self::git::Git;
+use self::login::Logins;
 use self::secret_scan::SecretScan;
 use crate::patches::edit::{self, Edit};
 
@@ -82,7 +84,7 @@ const MAX_FAILED_CHECKS: usize = 8;
 const MAX_ANNOTATIONS: usize = 20;
 
 /// The most characters of the tail of one job log that `project_checks`
-/// returns. zerg already cuts a log to its last 64 KiB.
+/// returns. It arrives cut to its last 64 KiB.
 const MAX_LOG_CHARS: usize = 12_000;
 
 /// The most characters of one annotation or check summary.
@@ -128,11 +130,11 @@ pub struct Projects {
     pub config: ProjectsConfig,
     /// The folder of the checkouts.
     pub dir: Dir,
-    /// The name of the agent in zerg, which names its branches.
+    /// The name of the agent, which names its branches.
     pub agent: String,
-    /// The MCP token of the agent.
-    token: String,
-    /// The San Mateo remote, for the PRs.
+    /// How each git call signs in to its remote.
+    logins: Logins,
+    /// San Mateo, for the PRs.
     pub api: Arc<dyn ProviderApi>,
     /// The values of the house keys. A branch that holds one is refused.
     pub secrets: Arc<Vec<String>>,
@@ -190,21 +192,22 @@ pub fn agent_of_token(token: &str) -> Option<String> {
 }
 
 impl Projects {
-    /// The tools of `config` with the token of the agent. `None` when the
-    /// token names no agent.
+    /// The tools of `config` with the sign-in of `logins`. `None` when
+    /// neither names an agent.
     #[must_use]
     pub fn new(
         config: ProjectsConfig,
         dir: Dir,
-        token: String,
+        logins: impl Into<Logins>,
         api: Arc<dyn ProviderApi>,
         secrets: Vec<String>,
     ) -> Option<Self> {
-        let agent = agent_of_token(&token)?;
+        let logins = logins.into();
+        let agent = logins.agent(&config)?;
         #[cfg(feature = "project-sprite")]
         let zerg = config
             .any_sprite()
-            .then(|| match zerg::Zerg::new(&config.git_url, token.clone()) {
+            .then(|| match zerg::Zerg::new(&config.git_url, logins.proxy_token().to_owned()) {
                 Ok(zerg) => Some(Arc::new(zerg)),
                 Err(error) => {
                     tracing::warn!(%error, "no project Sprite answers: the client of zerg did not start");
@@ -216,7 +219,7 @@ impl Projects {
             config,
             dir,
             agent,
-            token,
+            logins,
             api,
             secrets: Arc::new(secrets),
             #[cfg(feature = "mutants")]
@@ -433,11 +436,8 @@ impl Projects {
         Git::new(
             work_tree,
             meta_dir,
-            format!(
-                "{}/{}/{}.git",
-                self.config.git_url, project.integration, project.repo
-            ),
-            self.token.clone(),
+            self.config.remote_url(project),
+            self.logins.login(project),
             &self.agent,
         )
     }
@@ -919,7 +919,7 @@ fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::with_context(
         "project_sync",
-        projects.told_rules(told(projects, "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
+        projects.told_rules(told(projects, "Clone a project, or fetch the newest commits of its base branch. A clean \
          checkout then moves to the head of the base. Name `topic` to go on with a branch that \
          you pushed before (`lg/<you>/<topic>`). A checkout with changes keeps them and only \
          fetches, unless you set `discard` to throw them away.")),
@@ -1260,7 +1260,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::with_context(
         "propose_branch",
-        told(projects, "Commit every change of a project checkout and push it through zerg to your branch \
+        told(projects, "Commit every change of a project checkout and push it to your branch \
          `lg/<you>/<topic>`. Push the same topic again to add commits. Nothing merges; open a \
          PR with open_pr. A branch never changes .github/, and never holds a secret. \
          You cannot have the topic `a` and the topic `a/b` at the same time."),
@@ -1957,14 +1957,14 @@ async fn remote_head(git: &Git, branch: &str) -> Result<String, AgentError> {
         })
 }
 
-/// One GET of the GitHub API of `project` through zerg.
-async fn github_get(
+/// One GET of the GitHub API of `project`, with its whole answer.
+async fn github_answer(
     projects: &Projects,
     project: &Project,
     path: String,
     params: &[(&str, &str)],
-) -> Result<(u16, Vec<u8>), AgentError> {
-    let answer = projects
+) -> Result<ApiAnswer, AgentError> {
+    projects
         .api
         .send(ApiCall {
             integration: project.integration.clone(),
@@ -1982,7 +1982,17 @@ async fn github_get(
         })
         .await
         // A read changes nothing, so its failure is a refusal.
-        .map_err(as_refusal)?;
+        .map_err(as_refusal)
+}
+
+/// The status and the body of one GET of the GitHub API of `project`.
+async fn github_get(
+    projects: &Projects,
+    project: &Project,
+    path: String,
+    params: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), AgentError> {
+    let answer = github_answer(projects, project, path, params).await?;
     Ok((answer.status, answer.body))
 }
 
@@ -2029,7 +2039,7 @@ fn shown_name(projects: &Projects, name: &[u8]) -> String {
         .secrets
         .iter()
         .map(String::as_str)
-        .chain([projects.token.as_str()]);
+        .chain([projects.logins.proxy_token()]);
     let name = hide(&String::from_utf8_lossy(name), values);
     match name.char_indices().nth(MAX_NAME_CHARS) {
         Some((at, _)) => format!("{}…", &name[..at]),
@@ -2187,13 +2197,28 @@ async fn annotations(projects: &Projects, project: &Project, id: u64) -> Vec<Str
 /// The tail of the log of the Actions job `id`, or why it is missing.
 async fn job_log(projects: &Projects, project: &Project, id: u64) -> String {
     let path = format!("/repos/{}/actions/jobs/{id}/logs", project.repo);
-    match github_get(projects, project, path, &[]).await {
-        Ok((200..=299, body)) => tail(
+    let read = match github_answer(projects, project, path, &[]).await {
+        Ok(answer) if (200..300).contains(&answer.status) => Ok(answer.body),
+        // GitHub keeps the log on a storage host, and answers with a link.
+        // A proxy can read it on the way.
+        Ok(answer) => {
+            let link = answer
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"));
+            match link {
+                Some((_, link)) if answer.status == 302 => job_log::read(link).await,
+                _ => Err(format!("status {}", answer.status)),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    match read {
+        Ok(body) => tail(
             &redact(projects, &String::from_utf8_lossy(&body)),
             MAX_LOG_CHARS,
         ),
-        Ok((status, _)) => format!("[the log was not read: status {status}]"),
-        Err(error) => format!("[the log was not read: {error}]"),
+        Err(why) => format!("[the log was not read: {why}]"),
     }
 }
 

@@ -75,9 +75,9 @@ async fn write(dir: &Path, history: usize, range: std::ops::Range<usize>, persis
 /// Opens `dir` with no index from the plugin, and gives what became of the
 /// index of the directory.
 async fn ready(dir: &Path, history: usize) -> (AletheiaDb, Index) {
-    let path = dir.to_string_lossy().into_owned();
-    let mut config = db_config(path, embedder().dimensions(), history);
-    config.auto_vector_index = false;
+    let mut config = fleet_template(embedder().dimensions(), history);
+    assert!(!config.auto_vector_index);
+    config.path = dir.to_string_lossy().into_owned();
     let db = AletheiaDb::open(config).await.unwrap();
     let index = index::ready(&db).await.unwrap();
     (db, index)
@@ -90,11 +90,19 @@ async fn best(dir: &Path, history: usize) -> Vec<String> {
         .unwrap();
     let mut found = Vec::new();
     for topic in TOPICS {
-        let hits = store
-            .recall(&recall(topic, vec![RecallKind::Episode]))
-            .await
-            .unwrap();
-        found.push(hits.first().map(|hit| hit.text.clone()).unwrap_or_default());
+        // Exercise the index even when recall would scan this small store.
+        let query = Search {
+            embedding: embedder()
+                .embed(&[topic.to_owned()])
+                .await
+                .unwrap()
+                .remove(0),
+            k: 1,
+            label: Some(EPISODE),
+            as_of: None,
+        };
+        let hits = store.db.semantic_search(query).await.unwrap();
+        found.push(super::graph::text(&hits[0].node, "text").unwrap());
     }
     found
 }

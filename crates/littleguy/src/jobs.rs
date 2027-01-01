@@ -32,7 +32,6 @@ use autumn_harvest::sandbox::{
 };
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
-use base64::Engine as _;
 use jiff::Timestamp;
 use littleguy_core::call_key;
 pub use littleguy_stores::kept_jobs::{JobId, KEPT_ENDED};
@@ -42,6 +41,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+use crate::sandbox::work_files::{self, Picked};
 
 /// The name of the tool that starts a job. The approval gate holds it as
 /// it holds `run_code`.
@@ -259,7 +260,7 @@ pub struct Jobs {
 }
 
 /// What a `start_job` call asks for.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartJob {
     /// The project whose project Sprite runs the job.
@@ -280,9 +281,26 @@ pub struct StartJob {
     /// Environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The workspace files and folders to copy in. `None` is the whole
+    /// workspace, when it fits.
+    #[serde(default)]
+    pub workspace: Option<Vec<String>>,
     /// A wall clock shorter than the job limit, in seconds.
     #[serde(default, deserialize_with = "whole_secs")]
     pub timeout_secs: Option<u64>,
+}
+
+impl StartJob {
+    /// The request of the sandbox, with no workspace file yet.
+    fn into_request(self) -> SandboxRequest {
+        let mut request = SandboxRequest::new(&self.runtime, self.code);
+        request.args = self.args;
+        request.stdin = self.stdin;
+        request.env = self.env;
+        request.limits.timeout_ms = self.timeout_secs.map(|secs| secs.saturating_mul(1000));
+        request.files = self.files;
+        request
+    }
 }
 
 /// A whole number or null. It takes `60.0` too, as JSON Schema does.
@@ -398,6 +416,28 @@ impl Jobs {
             .is_some_and(|runtime| runtime.policy().network == NetworkPolicy::Allow)
     }
 
+    /// The files of the workspace of `ctx` that go with `job`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the files that `job` names are missing or do
+    /// not fit.
+    fn pick(&self, job: &StartJob, ctx: &ToolContext) -> Result<Picked, AgentError> {
+        let (Some(runtime), Some(workspace)) = (&self.runtime, &ctx.workspace) else {
+            return Ok(Picked::default());
+        };
+        let request = job.clone().into_request();
+        workspace.with(|workspace| {
+            work_files::pick(
+                runtime.policy(),
+                &request,
+                workspace.files(),
+                job.workspace.as_deref(),
+                false,
+            )
+        })
+    }
+
     /// Starts `job` for the call `key`, with the files of `workspace`
     /// first. Returns its id at once. A second call with the same key
     /// returns the first job.
@@ -433,12 +473,7 @@ impl Jobs {
                 self.runtimes().join(", ")
             )));
         }
-        let mut request = SandboxRequest::new(&job.runtime, job.code);
-        request.args = job.args;
-        request.stdin = job.stdin;
-        request.env = job.env;
-        request.limits.timeout_ms = job.timeout_secs.map(|secs| secs.saturating_mul(1000));
-        request.files = job.files;
+        let mut request = job.into_request();
         for file in workspace {
             if request.files.iter().all(|given| given.path != file.path) {
                 request.files.push(file.clone());
@@ -996,24 +1031,6 @@ fn base36(mut value: u64) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// The files of the workspace of `ctx`, as sandbox input files.
-fn workspace_files(ctx: &ToolContext) -> Vec<SandboxFile> {
-    ctx.workspace.as_ref().map_or_else(Vec::new, |workspace| {
-        workspace.with(|workspace| {
-            workspace
-                .files()
-                .iter()
-                .map(|(path, file)| SandboxFile {
-                    path: path.clone(),
-                    text: None,
-                    base64: Some(base64::engine::general_purpose::STANDARD.encode(&file.data)),
-                    executable: file.executable,
-                })
-                .collect()
-        })
-    })
-}
-
 /// The runtime of the jobs: the backend of `[sandbox]` with the limits of
 /// `[jobs]` and the toolchains of `toolchains`. `None` without a `[jobs]`
 /// section.
@@ -1136,9 +1153,14 @@ fn sandbox_text(jobs: &Jobs) -> String {
     } else {
         "A job has no network."
     };
+    let room = jobs
+        .runtime
+        .as_ref()
+        .map(|runtime| format!(" {}", work_files::told(runtime.policy(), false)))
+        .unwrap_or_default();
     format!(
         "It takes what run_code takes, and the files of your workspace are copied in, but a job \
-         writes no workspace file back. It runs for up to {} seconds. {network}",
+         writes no workspace file back.{room} It runs for up to {} seconds. {network}",
         jobs.timeout_secs()
     )
 }
@@ -1173,6 +1195,7 @@ fn start_schema(jobs: &Jobs, sandbox: bool) -> Value {
                 "required": ["path"],
             },
         });
+        properties[work_files::KEY] = work_files::schema();
         properties["env"] = json!({"type": "object", "additionalProperties": {"type": "string"}});
         properties["timeout_secs"] = json!({"type": "integer", "minimum": 1, "maximum": jobs.timeout_secs(), "description": "A shorter wall clock than the job limit."});
     }
@@ -1219,6 +1242,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
             async move {
                 let job: StartJob = serde_json::from_value(input)
                     .map_err(|error| refuse(format!("the job is not valid: {error}")))?;
+                let mut note = None;
                 let id = if job.project.is_some() {
                     #[cfg(feature = "project-sprite")]
                     let started = match &projects {
@@ -1232,17 +1256,24 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
                     let started = Err(refuse(NO_PROJECT_SPRITE));
                     started?
                 } else if sandbox {
-                    jobs.start(&call_key(&ctx), job, &workspace_files(&ctx), waker)?
+                    let picked = jobs.pick(&job, &ctx)?;
+                    note = picked.note;
+                    let files = work_files::to_sandbox(&picked.files);
+                    jobs.start(&call_key(&ctx), job, &files, waker)?
                 } else {
                     return Err(refuse(
                         "name `project`: without [jobs], a job runs only on a project Sprite",
                     ));
                 };
-                Ok(json!({
+                let mut started = json!({
                     "job": id.as_str(),
                     "state": "running",
                     "next": if alerts { ALERT } else { NO_ALERT },
-                }))
+                });
+                if let Some(note) = note {
+                    started["note"] = json!(note);
+                }
+                Ok(started)
             }
         },
     )

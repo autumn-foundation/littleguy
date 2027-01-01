@@ -66,6 +66,8 @@ use autumn_web::replication::{
 };
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
+// Cargo unifies this backend choice with autumn-web, which calls the gzip encoder.
+use flate2 as _;
 use littleguy_core::slot_watch::{SlotWatch, watch_slot};
 use littleguy_core::sprite_hold::lapse_holds;
 use littleguy_core::tenant_name::is_tenant_name;

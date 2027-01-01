@@ -58,6 +58,8 @@ tower = { version = "0.5", optional = true, default-features = false, features =
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio-util = { version = "0.7", optional = true }
+# Select the gzip backend for autumn-web WAL segments even without Camel.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 base64 = { version = "0.23", optional = true }
 autumn-plugin-markstream = "0.5"
 opentelemetry = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "logs"] }
@@ -522,7 +524,7 @@ index-reflex = ["reflexes", "project-sprite", "mcp", "dep:futures-util"]
 # It needs the `sqlite` backend of autumn-web. The plugin of `camel` then
 # needs it too. With `aletheia`, the memory directory ships as generations
 # on the fleet of the AletheiaDB plugin (ADR `aletheiadb-memory-is-durable`).
-durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "autumn-plugin-aletheiadb?/fleet", "dep:tokio-util"]
+durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "autumn-plugin-aletheiadb?/fleet", "dep:flate2", "dep:tokio-util"]
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }

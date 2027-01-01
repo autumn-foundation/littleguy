@@ -489,6 +489,14 @@ impl Tools {
         self
     }
 
+    /// Each tool, as `wrap` returns it.
+    #[cfg(feature = "subthreads")]
+    #[must_use]
+    pub fn mapped(mut self, wrap: impl FnMut(Arc<dyn Tool>) -> Arc<dyn Tool>) -> Self {
+        self.list = self.list.into_iter().map(wrap).collect();
+        self
+    }
+
     /// The tools, with each tool that is not core behind the meta tools,
     /// when `config` turns the catalog on (ADR `tools-behind-a-catalog`).
     /// The meta tools join even with no tool to hide. So the first tool of

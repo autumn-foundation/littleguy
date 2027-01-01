@@ -790,6 +790,7 @@ impl Kit {
         config: &Config,
         mut tools: crate::tools::Tools,
     ) -> Result<crate::tools::Tools> {
+        use super::subthreads::handoff::Handoff;
         if let Some(seat) = &self.seat {
             tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
         }
@@ -801,7 +802,12 @@ impl Kit {
                 watched: Arc::clone(&self.presence.watched),
                 reports: cfg!(feature = "followups") && config.tools.plans,
             };
-            tools = tools.with(super::subthreads::tools::tools(&main, config.tools.files));
+            // A heartbeat reads its due goals with `list_plans`, so the hint
+            // to share them out is there (ADR
+            // `a-heartbeat-hands-goals-to-threads`).
+            tools = tools
+                .mapped(|tool| Handoff::wrap(tool, config, main.reports, &main.watched))
+                .with(super::subthreads::tools::tools(&main, config.tools.files));
         }
         Ok(tools)
     }

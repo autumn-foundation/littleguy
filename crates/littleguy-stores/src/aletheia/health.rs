@@ -209,7 +209,7 @@ pub(crate) struct Search {
     pub as_of: Option<AletheiaTime>,
 }
 
-fn small_memory(total_nodes: usize) -> bool {
+const fn small_memory(total_nodes: usize) -> bool {
     total_nodes <= super::recall::MAX_SEARCH
 }
 

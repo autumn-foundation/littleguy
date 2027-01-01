@@ -717,10 +717,8 @@ mod otel {
         .unwrap()
         .telemetry
         .unwrap();
-        let plan = plan(&config, "mark", |name| {
-            (name == "ZERG_MCP_TOKEN").then(|| String::from("zmcp.mark.abc"))
-        })
-        .unwrap();
+        let var = |name: &str| (name == "ZERG_MCP_TOKEN").then(|| String::from("zmcp.mark.abc"));
+        let plan = plan(&config, "mark", false, var).unwrap();
         assert_eq!(
             plan.headers.get("authorization").map(String::as_str),
             Some("Bearer zmcp.mark.abc")
@@ -730,7 +728,12 @@ mod otel {
             plan.resource
                 .contains(&("service.name", String::from("littleguy")))
         );
-        let error = super::super::otel::plan(&config, "mark", |_| None)
+        // A trial says so, and the daemon never does.
+        let trial = ("lg.trial", String::from("true"));
+        assert!(!plan.resource.contains(&trial));
+        let of_trial = super::super::otel::plan(&config, "mark", true, var).unwrap();
+        assert!(of_trial.resource.contains(&trial));
+        let error = super::super::otel::plan(&config, "mark", false, |_| None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("ZERG_MCP_TOKEN"), "{error}");

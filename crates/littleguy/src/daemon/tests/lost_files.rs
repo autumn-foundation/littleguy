@@ -385,13 +385,27 @@ async fn a_home_with_a_head_spares_the_other_snapshot() {
     save(&mut open(&home), "w-1", "a.md").await;
     save(&mut open(&other), "w-2", "b.md").await;
     let foreign = snapshot(&other);
-    std::fs::rename(
-        &foreign,
-        snapshot(&home).with_file_name(foreign.file_name().unwrap()),
-    )
-    .unwrap();
+    let head = snapshot(&home);
+    let shared = head.with_file_name(foreign.file_name().unwrap());
+    std::fs::rename(&foreign, &shared).unwrap();
+    let generation =
+        crate::workspace_blobs::kept_generation(shared.file_name().unwrap().to_str().unwrap())
+            .unwrap();
+    let blocked = crate::tools::workspace_aside(&crate::tools::workspace_for(&home), generation);
+    std::fs::write(&blocked, "in the way").unwrap();
+    started(&home)
+        .await
+        .handle_request(UID, request("w-3", "save blocked.md tea"))
+        .await;
+    assert!(head.is_file() && shared.is_file());
+    std::fs::remove_file(blocked).unwrap();
 
-    save(&mut started(&home).await, "w-3", "c.md").await;
+    save(&mut started(&home).await, "w-4", "c.md").await;
+    assert_eq!(
+        paths(&mut started(&home).await).await,
+        Ok(vec![String::from("a.md"), String::from("c.md")])
+    );
+    assert!(!shared.exists());
     assert_eq!(
         paths(&mut started(&other).await).await,
         Ok(vec![String::from("b.md")])

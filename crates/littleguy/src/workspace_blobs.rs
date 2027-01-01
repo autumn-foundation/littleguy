@@ -324,9 +324,9 @@ pub async fn bring(
     Ok(copied)
 }
 
-/// The newest generation under `root` of a snapshot that `ours` does not
-/// find. The state already identifies the head, so a folder holding only
-/// that digest needs no read of the run.
+/// The newest generation to spare. With a head, keep every other key:
+/// even an identical digest at another generation can serve another
+/// database. Without a head, consult the run as before.
 ///
 /// # Errors
 ///
@@ -340,16 +340,19 @@ pub async fn foreign(
     let keys = DirWorkspaceBlobs::new(root.to_path_buf())
         .list(scope)
         .await?;
-    let mut all = digests(&keys, 0);
     if let Some(head) = head {
-        all.remove(&head.digest);
+        return Ok(snapshots(&keys)
+            .filter(|&(generation, digest)| generation != head.generation || digest != head.digest)
+            .map(|(generation, _)| generation)
+            .max());
     }
+    let all = digests(&keys, 0);
     if all.is_empty() {
         return Ok(None);
     }
     let ours = ours(&all)?;
     Ok(snapshots(&keys)
-        .filter(|(_, digest)| all.contains(*digest) && !ours.contains(*digest))
+        .filter(|(_, digest)| !ours.contains(*digest))
         .map(|(generation, _)| generation)
         .max())
 }

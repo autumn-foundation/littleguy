@@ -33,7 +33,7 @@ const BIG_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(ad
 /// when the tests name `add`, and the one of `big` when they name `big`. It
 /// leaves its mutant in the tree, as a kill mid-way does.
 /// Reset SIGINT before Bash starts: background runners can pass down
-/// SIG_IGN, which Bash cannot override with a trap (unlike cargo-mutants).
+/// `SIG_IGN`, which Bash cannot override with a trap (unlike cargo-mutants).
 const CARGO: &str = r#"#!/usr/bin/env -S --default-signal=INT /bin/bash
 case "$*" in
   "mutants --version") echo "cargo-mutants 27.1.0"; exit 0 ;;

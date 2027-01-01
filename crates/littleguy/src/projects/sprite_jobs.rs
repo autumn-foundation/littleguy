@@ -194,6 +194,7 @@ pub(super) async fn run_code_at(
         stdin: None,
         files: Vec::new(),
         env: BTreeMap::new(),
+        workspace: None,
         timeout_secs: asked_secs(input),
     };
     let Background {
@@ -390,7 +391,8 @@ pub(super) async fn start_at(
     projects.sprite_route(&project, ctx, true)?;
     refuse_fields(
         projects,
-        &json!({"args": job.args, "stdin": job.stdin, "files": job.files, "env": job.env}),
+        &json!({"args": job.args, "stdin": job.stdin, "files": job.files, "env": job.env,
+                "workspace": job.workspace}),
     )?;
     check_runtime(&job.runtime)?;
     if job.code.trim().is_empty() {
@@ -559,7 +561,7 @@ impl Remote {
                     work.live.send_replace(tail(&seen.tail).0);
                 }
                 Err(error) if may_pass(&error) && answered.elapsed() < self.pace.give_up => {
-                    tracing::warn!(project = %name, %error, "a poll of a job failed");
+                    tracing::warn!(job = %work.id, project = %name, %error, "a poll of a job failed");
                 }
                 Err(error) => {
                     let mut ended = failed(zerg_failed(&self.project, &error).message());

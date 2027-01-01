@@ -83,6 +83,37 @@ where
     ExpectedPointer::deserialize(deserializer).map(Some)
 }
 
+/// Reject typos on open without making stored models or replies from newer
+/// daemons unreadable. An omitted or null choice still means the main chat.
+fn requested_model<'de, D>(deserializer: D) -> Result<Option<ThreadModel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    fn effort<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<littleguy_core::ModelReasoning>, D::Error> {
+        Option::deserialize(d)
+            .map_err(|e| serde::de::Error::custom(format!("model.reasoning: {e}")))
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Choice {
+        provider: Option<littleguy_core::ModelProvider>,
+        name: Option<String>,
+        #[serde(default, deserialize_with = "effort")]
+        reasoning: Option<littleguy_core::ModelReasoning>,
+    }
+
+    Ok(
+        Option::<Choice>::deserialize(deserializer)?.map(|choice| ThreadModel {
+            provider: choice.provider,
+            name: choice.name,
+            reasoning: choice.reasoning,
+        }),
+    )
+}
+
 /// One request to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -238,7 +269,11 @@ pub enum Request {
         project: Option<String>,
         /// The model of the thread. Without it, the thread runs on the one
         /// of the main chat (ADR `a-thread-picks-its-model`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "requested_model",
+            skip_serializing_if = "Option::is_none"
+        )]
         model: Option<ThreadModel>,
     },
     /// Give a side thread another name. Only the owner may.
@@ -4963,6 +4998,47 @@ mod tests {
         for (answer, text) in answers {
             assert_eq!(serde_json::to_value(&answer).unwrap(), wire(text));
             assert_eq!(serde_json::from_str::<Response>(text).unwrap(), answer);
+        }
+    }
+
+    #[test]
+    fn a_thread_open_accepts_partial_choices_and_names_bad_efforts() {
+        let open = |model: serde_json::Value| {
+            serde_json::from_value::<Request>(serde_json::json!({
+                "kind":"subthread_open", "key":"k", "model":model
+            }))
+        };
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"reasoning":"high"}),
+        ] {
+            let Request::SubthreadOpen { model, .. } = open(value.clone()).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(serde_json::to_value(model).unwrap(), value);
+        }
+        assert!(
+            open(serde_json::json!({"reasoning":"hgh"}))
+                .unwrap_err()
+                .to_string()
+                .contains("model.reasoning")
+        );
+    }
+
+    #[test]
+    fn a_thread_open_rejects_a_misspelled_model_field() {
+        for model in [
+            serde_json::json!({"modle":"x"}),
+            serde_json::json!({"name":"x","reasning":"low"}),
+        ] {
+            let request = serde_json::json!({"kind":"subthread_open","key":"k","model":model});
+            assert!(
+                serde_json::from_value::<Request>(request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown field")
+            );
         }
     }
 

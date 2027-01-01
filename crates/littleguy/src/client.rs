@@ -2246,36 +2246,34 @@ fn render_subthreads(entries: &[SubthreadEntry]) -> String {
         .join("\n")
 }
 
-/// `lg threads show` needs the live phase only when history has no turns.
+/// `lg threads show` adds live status to history. Only refresh an empty history.
 pub async fn render_for(socket: &Path, request: &Request, response: &Response) -> (String, bool) {
     let (Request::InSubthread { thread, .. }, Response::History { turns }) = (request, response)
     else {
         return render(response);
     };
-    if !turns.is_empty() {
-        return render(response);
-    }
     let check = async {
         let status = Request::SubthreadShow { thread: *thread };
         let phase = send_within(socket, &status, Duration::ZERO).await?;
         let Response::Subthread { entry } = phase else {
             return Ok::<_, anyhow::Error>(render(&phase));
         };
+        if !turns.is_empty() {
+            return Ok((render_thread_history(&entry, turns), true));
+        }
         if let Some(note) = first_turn(&entry) {
             return Ok((note, true));
         }
         // The turn may have finished between history and the phase check.
         let refreshed = send_within(socket, request, Duration::ZERO).await?;
-        if entry.last_turn_failed
-            && entry.phase == crate::protocol::SubthreadPhase::Idle
-            && matches!(&refreshed, Response::History { turns } if turns.is_empty())
-        {
-            return Ok((subthread_line(&entry), true));
-        }
-        Ok(render(&refreshed))
+        Ok(match &refreshed {
+            Response::History { turns } => (render_thread_history(&entry, turns), true),
+            _ => render(&refreshed),
+        })
     };
     match tokio::time::timeout(Duration::from_secs(5), check).await {
         Ok(Ok(output)) => output,
+        _ if !turns.is_empty() => render(response),
         Ok(Err(error)) => (format!("error: cannot check thread status: {error}"), false),
         Err(_) => (
             String::from("error: timed out checking thread status"),
@@ -2295,8 +2293,22 @@ fn first_turn(entry: &SubthreadEntry) -> Option<String> {
     }
 }
 
+/// A failed first turn leaves no history. Its status still says what happened.
+fn render_thread_history(entry: &SubthreadEntry, turns: &[Turn]) -> String {
+    let header = subthread_line(entry);
+    if turns.is_empty() && entry.last_turn_failed {
+        return if entry.phase == crate::protocol::SubthreadPhase::Idle {
+            header
+        } else {
+            format!("{header}\n\nlast turn failed")
+        };
+    }
+    format!("{header}\n\n{}", render_history(turns))
+}
+
 /// One side thread as a line: its number, where it stands, and its name.
 fn subthread_line(entry: &SubthreadEntry) -> String {
+    let plain = |text: &str| text.replace(char::is_control, " ");
     let opener = match entry.opener {
         SubthreadOpener::Owner => "",
         SubthreadOpener::Assistant => " (opened by the assistant)",
@@ -2304,13 +2316,13 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
     let doing = entry.step.as_ref().map_or_else(String::new, |step| {
         format!(
             "\n   {}",
-            step.line(jiff::Timestamp::now().as_millisecond())
+            plain(&step.line(jiff::Timestamp::now().as_millisecond()))
         )
     });
     let model = entry
         .model
         .as_ref()
-        .map_or_else(String::new, |model| format!(" [{}]", model.line()));
+        .map_or_else(String::new, |model| format!(" [{}]", plain(&model.line())));
     format!(
         "{} {}: {}{opener}{model}{doing}",
         entry.id,
@@ -2319,7 +2331,7 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
         } else {
             entry.phase.label()
         },
-        entry.name()
+        plain(&entry.name())
     )
 }
 
@@ -2441,7 +2453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn show_needs_the_daemon_only_for_empty_history() {
+    async fn show_keeps_nonempty_history_if_status_is_unavailable() {
         let request = crate::threads_command::beside(Some(working_thread().id), Request::History);
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("missing.sock");
@@ -2460,10 +2472,14 @@ mod tests {
         assert!(text.contains("thread status"), "{text}");
     }
 
-    async fn show_first_turn(entry: SubthreadEntry, completed: Option<Response>) -> (String, bool) {
+    async fn show_history(
+        entry: SubthreadEntry,
+        turns: Vec<Turn>,
+        completed: Option<Response>,
+    ) -> (String, bool) {
         let thread = entry.id;
         let request = crate::threads_command::beside(Some(thread), Request::History);
-        let history = Response::History { turns: vec![] };
+        let history = Response::History { turns };
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
         let listener = local::bind(&socket).unwrap();
@@ -2492,10 +2508,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn show_adds_status_without_refetching_nonempty_history() {
+        let turn = Turn {
+            from: Speaker::Person,
+            text: String::from("hello"),
+        };
+        let (text, ok) = show_history(working_thread(), vec![turn], None).await;
+        assert!(ok);
+        assert_eq!(text, "#3 working: Docs\n\nyou: hello");
+    }
+
+    #[tokio::test]
     async fn show_checks_the_thread_when_its_first_turn_waits_for_approval() {
         let mut entry = working_thread();
         entry.phase = crate::protocol::SubthreadPhase::Waiting;
-        let (text, ok) = show_first_turn(entry, None).await;
+        let (text, ok) = show_history(entry, vec![], None).await;
         assert!(ok);
         assert_eq!(text, "#3 waiting for you: Docs\nSee `lg approvals`.");
     }
@@ -2510,8 +2537,8 @@ mod tests {
                 text: String::from("just finished"),
             }],
         };
-        let expected = render(&history);
-        assert_eq!(show_first_turn(entry, Some(history)).await, expected);
+        let expected = (String::from("#3 idle: Docs\n\nyou: just finished"), true);
+        assert_eq!(show_history(entry, vec![], Some(history)).await, expected);
     }
 
     #[tokio::test]
@@ -2520,7 +2547,7 @@ mod tests {
         entry.phase = crate::protocol::SubthreadPhase::Idle;
         entry.last_turn_failed = true;
         let history = Response::History { turns: vec![] };
-        let (text, ok) = show_first_turn(entry, Some(history)).await;
+        let (text, ok) = show_history(entry, vec![], Some(history)).await;
         assert!(ok);
         assert_eq!(text, "#3 idle (last turn failed): Docs");
     }
@@ -2591,6 +2618,31 @@ mod tests {
         assert_eq!(
             super::subthread_line(&entry),
             "#3 working: Docs [claude claude-opus-5-5]"
+        );
+        entry.phase = crate::protocol::SubthreadPhase::Idle;
+        assert_eq!(
+            render_thread_history(&entry, &[]),
+            "#3 idle (last turn failed): Docs [claude claude-opus-5-5]"
+        );
+        entry.last_turn_failed = false;
+        assert_eq!(
+            render_thread_history(&entry, &[]),
+            "#3 idle: Docs [claude claude-opus-5-5]\n\nno conversation yet"
+        );
+        let turn = Turn {
+            from: Speaker::Person,
+            text: String::from("hello"),
+        };
+        entry.last_turn_failed = true;
+        assert_eq!(
+            render_thread_history(&entry, &[turn]),
+            "#3 idle (last turn failed): Docs [claude claude-opus-5-5]\n\nyou: hello"
+        );
+        entry.phase = crate::protocol::SubthreadPhase::Archived;
+        entry.title = Some(String::from("Doc\ns\x1b!"));
+        assert_eq!(
+            render_thread_history(&entry, &[]),
+            "#3 archived: Doc s ! [claude claude-opus-5-5]\n\nlast turn failed"
         );
     }
 

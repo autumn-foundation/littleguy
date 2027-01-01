@@ -125,11 +125,12 @@ async fn an_older_snapshot_is_kept_beside_the_cleared_workspace() {
     daemon.tick().await.unwrap();
     assert_eq!(paths(&mut daemon).await, Ok(Vec::new()));
     assert!(!first.exists(), "the reset cleared the workspace");
-    let kept = std::fs::read_dir(dir.path())
+    let mut backups = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.to_string_lossy().contains("workspace.before-"))
-        .unwrap();
+        .filter(|path| path.to_string_lossy().contains("workspace.before-"));
+    let kept = backups.next().unwrap();
+    assert!(backups.next().is_none(), "recovery needs just one backup");
     let scope = first.parent().unwrap().file_name().unwrap();
     assert!(kept.join(scope).join(first.file_name().unwrap()).exists());
 }
@@ -388,9 +389,8 @@ async fn a_home_with_a_head_spares_the_other_snapshot() {
     let head = snapshot(&home);
     let shared = head.with_file_name(foreign.file_name().unwrap());
     std::fs::rename(&foreign, &shared).unwrap();
-    let generation =
-        crate::workspace_blobs::kept_generation(shared.file_name().unwrap().to_str().unwrap())
-            .unwrap();
+    let name = head.file_name().unwrap().to_str().unwrap();
+    let generation = u64::from_str_radix(&name[..16], 16).unwrap();
     let blocked = crate::tools::workspace_aside(&crate::tools::workspace_for(&home), generation);
     std::fs::write(&blocked, "in the way").unwrap();
     started(&home)

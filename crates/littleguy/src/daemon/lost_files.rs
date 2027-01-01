@@ -113,7 +113,10 @@ async fn spare_others(
     let folder = crate::tools::workspace_for(db);
     if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, head, ours).await? {
         let store = crate::workspace_blobs::reader(folder.clone(), codecs);
-        keep_aside(&store, scope, &folder, newest).await?;
+        // A lost head triggers another copy before reset. Use the same
+        // folder so that copy skips the snapshots already kept here.
+        let generation = head.map_or(newest, |h| h.generation);
+        keep_aside(&store, scope, &folder, generation).await?;
     }
     Ok(())
 }

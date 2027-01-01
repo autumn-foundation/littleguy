@@ -35,8 +35,9 @@ Nothing failed when such code landed. Every test ran with a fake zerg.
   still lands. That list only shrinks.
 - **`cargo xtask laptop` runs the promise.** It builds all features and starts
   `lg serve` on `docs/config/laptop.toml`. CI runs it on macOS. A test fails
-  when a config section is not in that file. `NOT_YET` names the three that
-  cannot start yet: `projects`, `chat_relay` and `scripts`.
+  when a config section is not in that file. `NOT_YET` names the ones that
+  cannot start yet: `chat_relay` and `scripts`. `projects` left it with ADR
+  `projects-with-your-own-account`.
 
 ## Options
 

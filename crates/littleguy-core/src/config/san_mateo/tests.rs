@@ -123,11 +123,22 @@ fn each_documented_table_parses_as_before() {
                 "https://github.com/apps/my-littleguy"
             ])],
         ),
+        local(
+            Value::Null,
+            &[&json!([
+                "github",
+                "github",
+                "Iv1.0123456789abcdef",
+                "LG_GITHUB_CLIENT_SECRET",
+                ["repo"],
+                null
+            ])],
+        ),
         json!({
             "remote": ["https://zerg.example", "ZERG_GRANT_TOKEN"],
             "bind": "127.0.0.1:3003",
             "catalog": null,
-            "integrations": [["github", "github", null, null, [], null]],
+            "integrations": [],
         }),
     ];
     assert_eq!(readme, expected);

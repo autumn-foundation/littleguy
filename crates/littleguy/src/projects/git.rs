@@ -2,10 +2,10 @@
 //!
 //! Only the daemon runs `git`. Each call reads no system and no global
 //! config, runs no hook, no fsmonitor and no credential helper, and
-//! reaches only the scheme of the git proxy. The git folder of a project
+//! reaches only the scheme of the remote. The git folder of a project
 //! lives outside its checkout, so a file in the checkout cannot add a hook
-//! or a filter. The MCP token reaches only the calls that talk to the
-//! proxy, in the environment of that one call, never in a file.
+//! or a filter. The sign-in ([`Login`]) reaches only the calls that talk to
+//! the remote, in the environment of that one call, never in a file.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ use std::time::Duration;
 use littleguy_core::fault::Fault;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
+
+use super::login::Login;
 
 /// The longest that one git call takes.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -106,17 +108,17 @@ impl Drop for TempIndex {
     }
 }
 
-/// The git of one project: its checkout, its git folder and the proxy.
+/// The git of one project: its checkout, its git folder and the remote.
 #[derive(Clone)]
 pub struct Git {
     /// The checkout.
     pub work_tree: PathBuf,
     /// The git folder, outside the checkout.
     pub meta_dir: PathBuf,
-    /// The URL of the repository at the proxy.
+    /// The URL of the repository at the remote.
     pub url: String,
-    /// The MCP token of the agent.
-    token: String,
+    /// The sign-in of the remote calls.
+    login: Login,
     /// The name and the mail of each commit.
     author: String,
     /// The index file of the calls, or `None` for the index of the git
@@ -153,7 +155,7 @@ impl Git {
         work_tree: PathBuf,
         meta_dir: PathBuf,
         url: String,
-        token: String,
+        login: impl Into<Login>,
         author: &str,
     ) -> Self {
         // git runs inside the checkout, so a relative path would start
@@ -163,7 +165,7 @@ impl Git {
             work_tree: absolute(work_tree),
             meta_dir: absolute(meta_dir),
             url,
-            token,
+            login: login.into(),
             author: author.to_owned(),
             index: None,
             #[cfg(feature = "project-sprite")]
@@ -211,7 +213,7 @@ impl Git {
     #[cfg(any(feature = "project-sprite", feature = "house-rules"))]
     pub async fn bytes_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
         use tokio::io::AsyncWriteExt as _;
-        let mut command = self.command(args, false);
+        let mut command = self.command(args, None);
         command.stdin(Stdio::piped());
         let mut child = command
             .spawn()
@@ -262,8 +264,8 @@ impl Git {
             .is_ok_and(|head| !head.starts_with("ref:"))
     }
 
-    /// Runs `git` with `args`. With `remote`, the call carries the token
-    /// and may reach the proxy. It keeps at most [`MAX_OUTPUT`] bytes of
+    /// Runs `git` with `args`. With `remote`, the call carries the sign-in
+    /// and may reach the remote. It keeps at most [`MAX_OUTPUT`] bytes of
     /// each stream, replaces the token and changes bad UTF-8. Do not use
     /// its output for a check. Use [`Git::bytes`].
     ///
@@ -287,13 +289,9 @@ impl Git {
         })
     }
 
-    /// `text` with no token in it. A git that only reads its own folder has
-    /// none, and an empty pattern matches between all letters.
+    /// `text` with no token in it.
     fn without_token(&self, text: &str) -> String {
-        if self.token.is_empty() {
-            return text.to_owned();
-        }
-        text.replace(&self.token, "<token>")
+        self.login.hide(text)
     }
 
     /// The current remote branch heads, or none if the listing is unavailable
@@ -362,8 +360,13 @@ impl Git {
         remote: bool,
         take: &mut TakePart<'_>,
     ) -> Result<(bool, Vec<u8>), String> {
+        let sign_in = if remote {
+            Some(self.login.header().await?)
+        } else {
+            None
+        };
         let mut child = self
-            .command(args, remote)
+            .command(args, sign_in.as_deref())
             .spawn()
             .map_err(|e| format!("git did not start: {e}"))?;
         let stdout = child
@@ -394,8 +397,9 @@ impl Git {
         Ok((stopped || status.success(), errors))
     }
 
-    /// The `git` command of `args`. With `remote`, it carries the token.
-    fn command(&self, args: &[&str], remote: bool) -> Command {
+    /// The `git` command of `args`. A remote call carries `sign_in`, the
+    /// value of its `Authorization` header.
+    fn command(&self, args: &[&str], sign_in: Option<&str>) -> Command {
         let mut command = Command::new("git");
         let path = std::env::var_os("PATH").unwrap_or_default();
         command
@@ -446,15 +450,12 @@ impl Git {
         command
             .arg("-c")
             .arg(format!("protocol.{}.allow=always", scheme(&self.url)));
-        if remote {
+        if let Some(sign_in) = sign_in {
             // The token goes in the environment of this call only.
             command
                 .env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-                .env(
-                    "GIT_CONFIG_VALUE_0",
-                    format!("Authorization: Bearer {}", self.token),
-                );
+                .env("GIT_CONFIG_VALUE_0", format!("Authorization: {sign_in}"));
             #[cfg(all(feature = "project-sprite", feature = "subthreads"))]
             if let Some(seat) = self.seat {
                 command

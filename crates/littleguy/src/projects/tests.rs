@@ -23,7 +23,8 @@ const TOKEN: &str = "zmcp.mark.0123456789abcdef";
 pub const SECRET: &str = "sk-live-0123456789";
 
 /// A San Mateo remote that records each call. It answers a GET of a path
-/// from its script, and each other call with a draft PR.
+/// from its script, and each other call with a draft PR. A 302 has its body
+/// as the link.
 #[derive(Debug, Default)]
 pub struct Remote {
     pub calls: Mutex<Vec<ApiCall>>,
@@ -75,9 +76,13 @@ impl ProviderApi for Remote {
             )
         });
         Box::pin(async move {
+            let link = (status == 302).then(|| String::from_utf8_lossy(&body).into_owned());
             Ok(ApiAnswer {
                 status,
-                headers: Vec::new(),
+                headers: link
+                    .map(|link| (String::from("Location"), link))
+                    .into_iter()
+                    .collect(),
                 body,
             })
         })
@@ -177,7 +182,8 @@ pub fn rig_with(
         review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
-        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        agent: None,
+        git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -1253,7 +1259,8 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
         review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
-        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        agent: None,
+        git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
         tools: littleguy_core::ProjectTools::Typed,
         projects: Vec::new(),
     };
@@ -1276,7 +1283,8 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
             review: littleguy_core::ReviewConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
-            git_token_env: String::from("ZERG_MCP_TOKEN"),
+            agent: None,
+            git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
             tools: littleguy_core::ProjectTools::Typed,
             projects: Vec::new(),
         },
@@ -1374,7 +1382,8 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
         review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
-        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        agent: None,
+        git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -1527,7 +1536,8 @@ fn the_shell_mode_hides_the_typed_file_tools() {
         review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
-        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        agent: None,
+        git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
         tools,
         projects: Vec::new(),
     };
@@ -1649,6 +1659,14 @@ async fn an_agent_reads_the_red_ci_of_its_branch() {
             .all(|c| c.method == "GET" && c.integration == "github")
     );
     assert_eq!(calls.len(), 3);
+    // With no proxy, GitHub answers with a link, which lg reads itself. It
+    // opens an https link only.
+    let logs = "/repos/acme/app/actions/jobs/5/logs";
+    rig.api.answer(logs, 302, "http://127.0.0.1:1/log");
+    let topic = json!({"project": "app", "topic": "fix-b"});
+    let read = rig.ok("project_checks", topic).await;
+    let why = read["checks"][1]["log_tail"].as_str().unwrap();
+    assert!(why.contains("not an https address"), "{why}");
 }
 
 #[tokio::test]
@@ -1932,4 +1950,48 @@ async fn a_read_may_open_github_in_upper_or_lower_case() {
         )
         .await;
     assert!(edit.contains(".github/"), "{edit}");
+}
+
+/// ADR `projects-with-your-own-account`: with no proxy, the remote is the
+/// repository on the git host, and the account of the owner signs in.
+#[tokio::test]
+async fn a_project_works_with_the_account_of_the_owner() {
+    use super::login::{Logins, tests::One};
+    let on = |account: &'static str| {
+        rig_with(
+            false,
+            &[],
+            |mut config| {
+                config.git_url.push_str("/github");
+                config.git_token_env = None;
+                config.projects[0].integration = account.to_owned();
+                config
+            },
+            |mut projects| {
+                projects.logins = Logins::Accounts(Arc::new(One("gho_secret")));
+                projects.agent = projects.logins.agent(&projects.config).unwrap();
+                projects
+            },
+        )
+    };
+    let rig = on("github");
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [
+            {"path": "src/lib.rs", "old": "fn a() {}", "new": "fn a() { b() }"}
+        ]}),
+    )
+    .await;
+    let topic = json!({"project": "app", "topic": "call-b", "message": "Call b from a"});
+    let pushed = rig.ok("propose_branch", topic).await;
+    assert_eq!(pushed["branch"], "lg/littleguy/call-b");
+    let heads = sh_git(&rig.remote, &["branch", "--list", "lg/*"]);
+    assert_eq!(heads.trim(), "lg/littleguy/call-b");
+    // An account that is not connected says how to connect it.
+    let gone = on("gone");
+    let refusal = gone
+        .refused("project_sync", json!({"project": "app"}))
+        .await;
+    assert!(refusal.contains("lg connect gone"), "{refusal}");
 }

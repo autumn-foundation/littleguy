@@ -54,7 +54,6 @@ const GUARD: [&str; 2] = ["sprite_task", "sprite_hold"];
 /// reason. Only remove an entry.
 const NOT_YET: &[(&str, &str)] = &[
     ("chat_relay", "it needs the relay of a control plane"),
-    ("projects", "it needs the git proxy of a control plane"),
     ("scripts", "no sandbox backend of a Mac runs a saved script"),
 ];
 

@@ -255,7 +255,7 @@ async fn an_archive_keeps_work_that_no_branch_holds() {
         &rig.dir,
         id,
         &holds,
-        Some((&rig.projects.config, &rig.projects.token)),
+        Some((&rig.projects.config, &rig.projects.logins)),
     )
     .await;
     assert!(third.dir.join("third.txt").is_file());
@@ -264,7 +264,7 @@ async fn an_archive_keeps_work_that_no_branch_holds() {
         &rig.dir,
         id,
         &holds,
-        Some((&rig.projects.config, &rig.projects.token)),
+        Some((&rig.projects.config, &rig.projects.logins)),
     )
     .await;
     assert!(!third.dir.exists() && main.dir.is_dir());
@@ -289,7 +289,7 @@ async fn an_archive_keeps_a_thread_after_remote_branch_deletion() {
         &rig.dir,
         id,
         &holds,
-        Some((&rig.projects.config, &rig.projects.token)),
+        Some((&rig.projects.config, &rig.projects.logins)),
     )
     .await;
     assert!(third.dir.join("third.txt").is_file());
@@ -323,7 +323,7 @@ async fn an_unavailable_remote_keeps_side_thread_work() {
         &rig.dir,
         id,
         &holds,
-        Some((&rig.projects.config, &rig.projects.token)),
+        Some((&rig.projects.config, &rig.projects.logins)),
     )
     .await;
     assert!(third.dir.join("third.txt").is_file());
@@ -359,7 +359,7 @@ async fn an_archive_removes_a_thread_when_the_remote_has_its_descendant() {
         &rig.dir,
         id,
         &holds,
-        Some((&rig.projects.config, &rig.projects.token)),
+        Some((&rig.projects.config, &rig.projects.logins)),
     )
     .await;
     assert!(!third.dir.exists());

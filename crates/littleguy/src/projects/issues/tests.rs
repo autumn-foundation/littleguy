@@ -80,7 +80,8 @@ pub fn rig() -> Rig {
         review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.test/git"),
-        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        agent: None,
+        git_token_env: Some(String::from("ZERG_MCP_TOKEN")),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),

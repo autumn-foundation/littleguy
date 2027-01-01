@@ -111,6 +111,14 @@ integrations = ["github"]
 integration = "patches"
 repo = "example/repo"
 
+[projects]
+agent = "laptop"
+
+[[projects.project]]
+name = "app"
+integration = "github"
+repo = "example/repo"
+
 [[camel.route]]
 id = "inbox"
 from = "timer:inbox?period=900000"

@@ -489,13 +489,14 @@ api = ["oauth", "littleguy-tools/api"]
 # Needs `api`.
 patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # `[projects]`: checkouts that littleguy codes in. The daemon clones and
-# pushes through the git proxy of zerg, the model reads and edits the files,
-# pushes `lg/<agent>/` branches and opens draft PRs (ADR
+# pushes with the connected GitHub account of the owner, or through a git
+# proxy (ADR `projects-with-your-own-account`). The model reads and edits the
+# files, pushes `lg/<agent>/` branches and opens draft PRs (ADR
 # `coding-in-a-project`). It reads, opens, comments on and triages the
 # issues of each project (ADR `an-agent-files-issues`). `no_change_needed`
 # ends the work on a subject that needs no change, with evidence that git
 # checks (ADR `no-change-is-a-pass`). Needs `patches` for its edit kernel.
-projects = ["patches", "littleguy-stores/verdicts"]
+projects = ["patches", "littleguy-stores/verdicts", "dep:base64", "dep:reqwest_13", "littleguy-core/pq-tls"]
 # `[projects.mutants]`: a pushed branch that changes tests runs the mutant
 # gate (ADR `a-test-proves-its-kills`). It runs in shards on the project
 # Sprite, in the background (ADR `mutants-run-in-shards`). Needs `projects`,

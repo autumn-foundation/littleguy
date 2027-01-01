@@ -97,6 +97,10 @@ pub(super) struct Kit {
     /// The API of the providers.
     #[cfg(feature = "api")]
     pub(super) api: Option<crate::tools::ApiLink>,
+    /// The connected accounts of the owner, for the git calls of
+    /// `[projects]`.
+    #[cfg(feature = "projects")]
+    pub(super) accounts: Option<Arc<dyn crate::projects::login::Accounts>>,
     /// What the camel routes share with the tools (ADR 0055). The camel
     /// routes fill its calls.
     #[cfg(feature = "camel")]
@@ -326,6 +330,8 @@ impl Kit {
         let google = self.google.clone();
         #[cfg(feature = "api")]
         let api = self.api.clone();
+        #[cfg(feature = "projects")]
+        let accounts = self.accounts.clone();
         #[cfg(feature = "camel")]
         let camel = self.camel.clone();
         let tenant = self.tenant.clone();
@@ -355,6 +361,8 @@ impl Kit {
             google: google.clone(),
             #[cfg(feature = "api")]
             api: api.clone(),
+            #[cfg(feature = "projects")]
+            accounts: accounts.clone(),
             #[cfg(feature = "camel")]
             camel: camel.clone(),
             tenant: tenant.clone(),
@@ -929,7 +937,7 @@ impl Kit {
     }
 
     /// The projects of `config`, when it has a `[projects]` section, San
-    /// Mateo calls its remote, and the token of the remote names an agent.
+    /// Mateo started, and git can sign in.
     #[cfg(feature = "projects")]
     fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
         let projects = self.projects_built(config);
@@ -959,22 +967,31 @@ impl Kit {
             }
             return None;
         };
-        config.san_mateo.as_ref()?.remote.as_ref()?;
-        let Some(token) = self.keys.get(&section.git_token_env) else {
-            tracing::warn!(var = %section.git_token_env, "the project tools are off: the token is unset");
-            return None;
+        let logins = crate::projects::login::Logins::of(
+            section,
+            |var| self.keys.get(var),
+            self.accounts.as_ref(),
+        );
+        let logins = match logins {
+            Ok(logins) => logins,
+            Err(why) => {
+                tracing::warn!(%why, "the project tools are off");
+                return None;
+            }
         };
         self.set_projects_dir(config);
         let secrets = crate::house_keys::scannable(crate::house_keys::values(&self.keys, config));
         let projects = crate::projects::Projects::new(
             section.clone(),
             self.projects_dir.clone(),
-            token,
+            logins,
             Arc::clone(api),
             secrets,
         );
         if projects.is_none() {
-            tracing::warn!("the project tools are off: the token of the remote names no agent");
+            tracing::warn!(
+                "the project tools are off: set [projects] agent, because the token of the git proxy names no agent"
+            );
         }
         // A project write of a run that no person watches needs the switch
         // of its project (the route kernel of each tool).

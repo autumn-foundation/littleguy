@@ -306,3 +306,9 @@ that is reliant on me flipping it".
   may open while the gate measures, and its body says so.
 - zerg checks the same switch in its proxy (zerg ADR
   `repos-through-zerg`), so a project that is off opens drafts only.
+
+## Amendment: a project needs no proxy
+
+2027-01-01. Without `git_url` and `git_token_env`, git reaches GitHub with
+the account that the owner connected (ADR `projects-with-your-own-account`).
+The git proxy of zerg stays one way to plug in.

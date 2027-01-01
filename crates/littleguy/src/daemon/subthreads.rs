@@ -1488,7 +1488,15 @@ impl Threads {
                 && let Some(turn) = stores.turn_of(id)?
             {
                 let failed = report::failure_at(&state, turn.failures_before).is_some();
-                return stores.end_subthread(id, now_ms(), failed);
+                // A crash or rejection between preparation and submission
+                // leaves both counters unchanged. It is not a success.
+                if failed
+                    || turn
+                        .segments_before
+                        .is_none_or(|before| state.segments > before)
+                {
+                    return stores.end_subthread(id, now_ms(), failed);
+                }
             }
             stores.move_subthread(id, event, now_ms())
         });
@@ -1939,11 +1947,11 @@ impl Daemon {
         )? {
             return Ok(());
         }
-        let before = self
+        let (failures, segments) = self
             .op_state(&agent)
             .await?
-            .map_or(0, |state| state.failures);
-        Ok(stores.begin_turn(id, attended, owes, before)?)
+            .map_or((0, 0), |state| (state.failures, state.segments));
+        Ok(stores.begin_turn(id, attended, owes, failures, segments)?)
     }
 
     /// Hosts the side threads of this daemon, and goes on with each turn

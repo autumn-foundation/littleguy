@@ -463,11 +463,12 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "ALTER TABLE subthreads DROP COLUMN last_turn_failed; PRAGMA user_version = 57;",
+                "ALTER TABLE subthreads DROP COLUMN last_turn_failed; ALTER TABLE subthreads DROP COLUMN segments_before; PRAGMA user_version = 57;",
             )
             .unwrap();
         let stores = SqliteStores::open(&path).unwrap();
         assert!(!stores.subthreads().unwrap()[0].last_turn_failed);
+        assert_eq!(stores.turn_of(id).unwrap().unwrap().segments_before, None);
         stores.move_subthread(id, Event::Start, 2_000).unwrap();
         stores.end_subthread(id, 3_000, true).unwrap();
         drop(stores);

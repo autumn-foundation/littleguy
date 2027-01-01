@@ -220,6 +220,7 @@ CREATE TABLE IF NOT EXISTS subthreads (
     project    TEXT,
     model      TEXT,
     failures_before INTEGER,
+    segments_before INTEGER,
     last_turn_failed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS subthread_asks (
@@ -2043,6 +2044,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Older turns have no baseline.
     ("subthreads", "failures_before", "INTEGER"),
     // Version 58: show the last turn outcome without opening the runtime.
+    ("subthreads", "segments_before", "INTEGER"),
     (
         "subthreads",
         "last_turn_failed",

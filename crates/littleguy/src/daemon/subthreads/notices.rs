@@ -201,7 +201,8 @@ impl Threads {
 
     /// Keeps the next try of the notice of the thread `id` while it did not
     /// go out.
-    pub(super) fn mind_notice(&self, daemon: &Daemon, id: SubthreadId) {
+    pub(super) fn mind_notice(&self, daemon: &mut Daemon, id: SubthreadId) {
+        let checked = daemon.checked_notice.take();
         let unsent = daemon.unsent_notice().unwrap_or_else(|error| {
             tracing::warn!(%id, error = %format!("{error:#}"), "the notice of a side thread was not read");
             None
@@ -210,11 +211,7 @@ impl Threads {
         match unsent {
             Some(key) => {
                 // A reload during delivery is not a failure for the new recipient.
-                let tries = if daemon
-                    .checked_notice
-                    .as_ref()
-                    .is_some_and(|old| old != &key)
-                {
+                let tries = if checked.as_ref().is_some_and(|old| old != &key) {
                     Tries {
                         key,
                         failed: 0,

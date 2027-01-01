@@ -525,6 +525,8 @@ async fn a_refused_skill_diagnosis_releases_the_waiting_prompt_run() {
     assert_eq!(run.state, "unmeasured");
     let note = run.note.unwrap();
     assert!(note.contains("diagnosis"));
+    assert!(note.contains("Provider"));
+    assert!(!note.contains("window_full"));
     assert!(!note.contains("private-detail"));
     assert_eq!(home.stores.next_prompt_run().unwrap().unwrap().id, next);
 }

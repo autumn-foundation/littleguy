@@ -92,6 +92,27 @@ async fn the_owner_chats_in_a_thread_beside_the_main_chat() {
     list.assert_text_contains("h2#thread-name[hx-swap-oob]", "sort the docs");
 }
 
+/// ADR `a-side-thread-shows-its-cost`. The offline model has no price, so
+/// its cost is a floor.
+#[cfg(feature = "thread-spend")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_thread_shows_its_cost() {
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    let path = opened(&rig, &token).await;
+    let page = rig.client.get(&path).send().await;
+    page.assert_selector_count(".thread-head #thread-cost[hidden]", 1);
+    say(&rig, &token, &path, "hello").await;
+    let page = rig.client.get(&path).send().await;
+    page.assert_selector_count("#thread-cost[hidden]", 0);
+    page.assert_text_contains(".thread-head #thread-cost", "$0.00+ so far");
+    // A page that stays open takes the cost with the list.
+    let list = rig.client.get("/threads?open=1").send().await;
+    list.assert_text_contains("#thread-cost[hx-swap-oob]", "$0.00+ so far");
+    let home = rig.client.get("/threads").send().await;
+    home.assert_selector_count("#thread-cost", 0);
+}
+
 /// Runs each choice on the offline model, unless it names `gone`.
 #[cfg(feature = "thread-picker")]
 #[derive(Debug)]
@@ -222,6 +243,10 @@ async fn a_page_joins_a_turn_that_runs() {
     gate.notify_one();
     let turns = settled(&rig, &ended).await;
     turns.assert_status(200);
+    turns.assert_selector_count("#joined-end", 1);
+    let html = turns.text();
+    let (replacement, _) = html.split_once("hx-swap-oob").unwrap();
+    assert!(replacement.contains("joined-end"));
     turns.assert_body_contains("beforeend:#thread");
     turns.assert_selector_count(".msg.lg", 1);
 }
@@ -319,6 +344,9 @@ async fn a_page_says_what_a_thread_does_now() {
     assert_eq!(of(&fresh, "hx-get").as_deref(), Some(ended.as_str()));
     gate.add_permits(1);
     let turns = settled_turns(&rig, &ended).await;
+    let html = turns.text();
+    let (replacement, _) = html.split_once("hx-swap-oob").unwrap();
+    assert!(replacement.contains("joined-end"));
     turns.assert_body_contains("beforeend:#thread");
     let list = rig.client.get("/threads").send().await;
     list.assert_selector_count("#thread-1 .step", 0);

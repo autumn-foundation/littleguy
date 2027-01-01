@@ -511,6 +511,81 @@ async fn a_server_that_does_not_answer_keeps_its_known_tools() {
     assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
 }
 
+/// A server that initializes but never answers tools/list must not get
+/// the first call of a remembered tool.
+#[tokio::test(start_paused = true)]
+async fn a_list_timeout_leaves_the_next_call_to_open_a_new_connection() {
+    use rmcp::model::{ListToolsResult, PaginatedRequestParams};
+    use rmcp::service::{RequestContext, RoleServer};
+
+    struct Stuck;
+    impl rmcp::ServerHandler for Stuck {
+        fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            std::future::pending()
+        }
+    }
+
+    let connection = piped(
+        http("http://unused", None),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+    );
+    let listed = connection.list().await.unwrap();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(client), Stuck.serve(server));
+    let _server = server.unwrap();
+    // Spend part of the refresh budget connecting to the stuck server.
+    // Subsequent opens reach the healthy server instead.
+    let first = std::sync::Mutex::new(Some(client.unwrap()));
+    let connector: Connector = Box::new(move || {
+        let next = first.lock().unwrap().take();
+        if let Some(client) = next {
+            return Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                Ok(client)
+            });
+        }
+        (connection.connector)()
+    });
+    let connection = Connection::new(http("http://unused", None), connector);
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        connection.list_patiently(true).await,
+        Err(McpError::Timeout(REFRESH_TIMEOUT))
+    ));
+    assert_eq!(start.elapsed().as_secs(), 2);
+
+    let (tools, _) = connection.named(listed, &mut BTreeSet::new());
+    let echo = tools.iter().find(|t| t.name() == "web__echo").unwrap();
+    assert_eq!(
+        echo.execute(json!({"text": "hi"}), &ctx()).await.unwrap(),
+        json!("hi")
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_server_replaces_its_saved_list() {
+    let server = testing::serve_http(None).await.unwrap();
+    let up = http(&server.url, None);
+    let mut known = Listings::default();
+    known.put(&up, Vec::new());
+    let found = connect_known(
+        std::slice::from_ref(&up),
+        &vars(&[]),
+        &McpMeta::default(),
+        &mut known,
+    )
+    .await;
+    assert!(found.failed.is_empty() && found.remembered.is_empty());
+    assert_eq!(found.tools.len(), testing::TOOLS.len());
+    assert_eq!(known.get(&up).unwrap().len(), testing::TOOLS.len());
+}
+
 /// The call of a remembered tool opens the connection by itself.
 #[tokio::test]
 async fn a_remembered_tool_works_once_its_server_answers() {
@@ -580,7 +655,8 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
     let none = McpMeta::default();
     let (url, _listener) = silent().await;
     let server = http(&url, None);
-    let took = |start: tokio::time::Instant| start.elapsed().as_secs() / CONNECT_TIMEOUT.as_secs();
+    let attempts =
+        |start: tokio::time::Instant| start.elapsed().as_secs() / CONNECT_TIMEOUT.as_secs();
     let mut known = Listings::default();
     let start = tokio::time::Instant::now();
     let found = connect_known(std::slice::from_ref(&server), &vars(&[]), &none, &mut known).await;
@@ -588,13 +664,26 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
         found.failed.as_slice(),
         [(_, McpError::Timeout(_))]
     ));
-    assert_eq!(took(start), u64::from(LIST_TRIES));
+    assert_eq!(attempts(start), u64::from(LIST_TRIES));
 
-    known.put(&server, Vec::new());
-    let start = tokio::time::Instant::now();
-    let found = connect_known(&[server], &vars(&[]), &none, &mut known).await;
-    assert_eq!(found.remembered.len(), 1);
-    assert_eq!(took(start), 1);
+    let tool: ListedTool =
+        serde_json::from_value(json!({"name": "echo", "inputSchema": {"type": "object"}})).unwrap();
+    for saved in [Vec::new(), vec![tool]] {
+        let count = saved.len();
+        known.put(&server, saved);
+        let before = known.clone();
+        let start = tokio::time::Instant::now();
+        let found =
+            connect_known(std::slice::from_ref(&server), &vars(&[]), &none, &mut known).await;
+        assert_eq!(found.remembered.len(), 1);
+        assert_eq!(known, before);
+        assert_eq!(found.tools.len(), count);
+        for tool in &found.tools {
+            assert_eq!(tool.name(), "web__echo");
+        }
+        assert!(start.elapsed() >= REFRESH_TIMEOUT);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 }
 
 /// The servers open at once, so two that sleep cost the time of one.

@@ -65,6 +65,55 @@ pub(super) struct RawProjects {
     /// The mutant gate of a branch that changes tests (ADR
     /// `a-test-proves-its-kills`).
     mutants: Option<RawMutants>,
+    /// The review of a branch before its PR (ADR `fresh-eyes-before-a-pr`).
+    review: Option<RawReview>,
+}
+
+/// The `[projects.review]` section as the file holds it.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawReview {
+    /// Whether a pushed branch needs a review before `open_pr` opens it.
+    /// Four reviewers that did not see the work read the change, each from
+    /// its own angle. Off: no `review_change`, and `open_pr` works as
+    /// before. It is on by default.
+    on: Option<bool>,
+    /// Whether the review also runs `eg risk` on the change, and the PR
+    /// states the result. It needs `eg` beside `lg` or on the PATH, and the
+    /// PR says so when `eg` is missing. It is on by default.
+    risk: Option<bool>,
+}
+
+/// The review of a branch before its PR (ADR `fresh-eyes-before-a-pr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewConfig {
+    /// Whether the file has the section. A build without the feature
+    /// `change-review` refuses it.
+    pub set: bool,
+    /// Whether a branch needs a review before its PR.
+    pub on: bool,
+    /// Whether the review runs `eg risk`.
+    pub risk: bool,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            set: false,
+            on: true,
+            risk: true,
+        }
+    }
+}
+
+/// Reads `[projects.review]`.
+fn review(raw: Option<&RawReview>) -> ReviewConfig {
+    let base = ReviewConfig::default();
+    raw.map_or(base, |raw| ReviewConfig {
+        set: true,
+        on: raw.on.unwrap_or(base.on),
+        risk: raw.risk.unwrap_or(base.risk),
+    })
 }
 
 /// The `[projects.mutants]` section as the file holds it.
@@ -218,6 +267,8 @@ pub struct ProjectsConfig {
     pub projects: Vec<Project>,
     /// `[projects.mutants]`.
     pub mutants: MutantsConfig,
+    /// `[projects.review]`.
+    pub review: ReviewConfig,
 }
 
 impl ProjectsConfig {
@@ -353,6 +404,7 @@ fn projects(
 ) -> Result<ProjectsConfig, ConfigError> {
     let bad = |why: String| ConfigError::Projects(why);
     let mutants = mutants(raw.mutants.as_ref())?;
+    let review = review(raw.review.as_ref());
     let tools = raw.tools.unwrap_or_default();
     let remote = san_mateo
         .and_then(|section| section.remote.as_ref())
@@ -441,6 +493,7 @@ fn projects(
         tools,
         projects,
         mutants,
+        review,
     })
 }
 

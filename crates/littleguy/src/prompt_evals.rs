@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use autumn_harvest_agent::{BoxFuture, ProfileOverlay};
+use autumn_harvest_agent::{AgentError, BoxFuture, ProfileOverlay};
 use littleguy_core::MessageId;
 use littleguy_core::config::{OptimizeConfig, SkillEvalsConfig, SkillImproveConfig};
 use littleguy_core::prompt_gate::{self, CaseScores, Judgement, Side, Verdict};
@@ -633,6 +633,13 @@ pub async fn pass(
             "the skills changed during the run: start it again",
         );
     }
+    #[cfg(feature = "skill-improve")]
+    if run.kind == IMPROVE && improve::shared_check(&report.cases) {
+        return end(
+            unmeasured,
+            "train and held-out cases share a check text: start the run again",
+        );
+    }
     let subject = subject_of(stores, settings, brain, &run, &report)?;
     let mut step = Step {
         stores,
@@ -882,6 +889,16 @@ struct Step<'a> {
     report: Report,
 }
 
+/// A shorter skill cannot win on length alone if neither arm loaded it.
+fn loaded_on_holdout(done: &[PromptTrial], arm: &str) -> bool {
+    done.iter().any(|trial| {
+        (trial.arm == BASE || trial.arm == arm)
+            && trial.side == Side::HeldOut.label()
+            && trial.status == 0
+            && trial.skill_load.as_deref() == Some(LoadObservation::Succeeded.label())
+    })
+}
+
 impl Step<'_> {
     async fn go(&mut self) -> Result<Flow> {
         let Some(base) = self.report.base.clone() else {
@@ -1100,10 +1117,27 @@ impl Step<'_> {
             "best_trials": best,
             "earlier_runs": earlier,
         });
-        let answer = self
-            .subject
-            .diagnose(&serde_json::to_string_pretty(&brief)?)
-            .await?;
+        let brief = serde_json::to_string_pretty(&brief)?;
+        let answer = match self.subject.diagnose(&brief).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                let Some(model) = error
+                    .downcast_ref::<AgentError>()
+                    .filter(|e| !e.kind().is_retryable())
+                else {
+                    return Err(error);
+                };
+                // The next pass would send the same brief and block every later run.
+                // Keep the provider's response body out of the stored note.
+                let code = littleguy_models::windows::WINDOW_FULL;
+                let note = if model.message().starts_with(code) {
+                    format!("{code}: the diagnosis request was too long for the model")
+                } else {
+                    format!("the model refused the diagnosis ({:?})", model.kind())
+                };
+                return Ok(Some(Flow::end(Verdict::Unmeasured.label(), note)));
+            }
+        };
         self.report.hypotheses = routed(hypotheses(&answer), &self.worst());
         self.report.diagnosed = true;
         self.save()?;
@@ -1240,7 +1274,7 @@ impl Step<'_> {
                     no_harm: *no_harm,
                 })
                 .collect();
-            let judgement = if silent(&candidate.arm) {
+            let mut judgement = if silent(&candidate.arm) {
                 prompt_gate::judge(&[], self.run.trials, self.run.margin, 0, 0)
             } else {
                 prompt_gate::judge(
@@ -1251,6 +1285,12 @@ impl Step<'_> {
                     base.chars,
                 )
             };
+            if judgement.verdict == Verdict::Trim
+                && self.run.skill.is_some()
+                && !loaded_on_holdout(&self.done, &candidate.arm)
+            {
+                judgement.verdict = Verdict::NoGain;
+            }
             self.report.held_out.push(HeldOut {
                 arm: candidate.arm.clone(),
                 verdict: judgement.verdict.label().to_owned(),

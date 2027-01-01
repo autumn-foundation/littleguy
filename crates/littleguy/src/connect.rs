@@ -16,6 +16,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
+use littleguy_core::refusal::as_refusal;
 use littleguy_stores::aletheia::{
     AletheiaStores, Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS,
 };
@@ -146,11 +147,11 @@ pub fn tool(
             let scope = scope.clone();
             let refresh = refresh.clone();
             async move {
-                let connect = parse(&input, &scope)?;
+                let connect = parse(&input, &scope).map_err(as_refusal)?;
                 if let Some(refresh) = &refresh {
                     refresh.refresh().await;
                 }
-                let found = stores.connect(&connect).await?;
+                let found = stores.connect(&connect).await.map_err(as_refusal)?;
                 Ok(reply(&found))
             }
         },

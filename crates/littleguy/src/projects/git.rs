@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use littleguy_core::fault::Fault;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
 
@@ -207,7 +208,7 @@ impl Git {
     /// # Errors
     ///
     /// Returns why git did not run, or its stderr when it failed.
-    #[cfg(feature = "project-sprite")]
+    #[cfg(any(feature = "project-sprite", feature = "house-rules"))]
     pub async fn bytes_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
         use tokio::io::AsyncWriteExt as _;
         let mut command = self.command(args, false);
@@ -477,10 +478,17 @@ impl Git {
     ///
     /// Returns why git failed.
     pub async fn ok(&self, args: &[&str], remote: bool) -> Result<String, String> {
-        let output = self.run(args, remote).await?;
+        let output = self
+            .run(args, remote)
+            .await
+            .inspect_err(|_| Fault::Service.mark())?;
         if output.ok {
             Ok(output.stdout)
         } else {
+            // The remote or the way to it failed, not the agent.
+            if remote {
+                Fault::Service.mark();
+            }
             Err(format!(
                 "git {} failed: {}",
                 args.first().copied().unwrap_or_default(),

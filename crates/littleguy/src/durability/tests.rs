@@ -432,6 +432,9 @@ fn the_replica_settings_follow_the_config() {
     assert_eq!(runtime.snapshot_interval, Duration::from_hours(24));
     assert_eq!(runtime.sync_interval, settings.sync_interval);
     assert!(runtime.verify_interval.is_none());
+    // Each checkpoint can cost a copy of the whole file, so they are rarer.
+    assert_eq!(runtime.max_wal_bytes, 64 << 20);
+    assert_eq!(settings.max_wal_bytes, 16 << 20);
     let tenant = fleet_config(Path::new("/data/fleet")).unwrap();
     assert_eq!(tenant.path.as_deref(), Some(TENANT_PATH));
     assert_eq!(tenant.idle_close_secs, 0);
@@ -1416,6 +1419,83 @@ async fn a_slow_renewal_counts_as_awake_time() {
         let_go |= hold.poll(now);
     }
     assert!(let_go, "five slow polls pass the cap of two minutes");
+}
+
+/// A replica whose list fails while it is down, as after a pause that
+/// dropped the connection.
+struct Cut {
+    inner: autumn_web::replication::FileDestination,
+    down: AtomicBool,
+}
+
+impl ReplicaDestination for Cut {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn put(&self, key: &str, body: &[u8]) -> Result<(), DestinationError> {
+        self.inner.put(key, body)
+    }
+    fn put_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
+        self.inner.put_file(key, path)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>, DestinationError> {
+        self.inner.get(key)
+    }
+    fn get_to_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
+        self.inner.get_to_file(key, path)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, DestinationError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DestinationError::Io {
+                op: "list",
+                detail: String::from("the pause dropped the connection"),
+            });
+        }
+        self.inner.list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<(), DestinationError> {
+        self.inner.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn a_runtime_that_did_not_ship_holds_the_sprite_for_its_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("lg.db");
+    write_runtime(&runtime, "kept");
+    let cut = Arc::new(Cut {
+        inner: autumn_web::replication::FileDestination::new(dir.path().join("replica")).unwrap(),
+        down: AtomicBool::new(true),
+    });
+    let destination = Arc::clone(&cut) as Arc<dyn ReplicaDestination>;
+    let volume = dir.path().join("volume");
+    let settings = ReplicationSettings {
+        database_path: runtime.clone(),
+        root: String::from("lg/runtime"),
+        ..runtime_settings(&replication_settings(
+            &config(&volume, dir.path(), true),
+            &volume,
+        ))
+    };
+    let status = Arc::new(ReplicationStatus::new(destination.describe()));
+    let mut replicator =
+        Replicator::new(settings, Arc::clone(&destination), status).with_epoch(Some(1));
+    let mut files = workspace::Shipper::new(workspace::Place::new(destination, "lg", &runtime));
+    let mut shipped = Shipped {
+        replica: RUNTIME,
+        copied: None,
+        hold: ship_hold::ShipHold::default(),
+    };
+    assert!(!ship_pass(
+        &mut replicator,
+        &mut files,
+        &mark(),
+        &mut shipped
+    ));
+    assert!(shipped.hold.holds(), "the retry needs the Sprite awake");
+    cut.down.store(false, Ordering::SeqCst);
+    ship_pass(&mut replicator, &mut files, &mark(), &mut shipped);
+    assert!(!shipped.hold.holds(), "a ship that works lets go");
 }
 
 /// A ship that checkpointed names what it did. A ship that only uploaded

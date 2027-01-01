@@ -53,6 +53,10 @@ way to build an arm and the way to store a winner.
   `train` session cases.
 - The held-out side: the `held_out` session cases, and each do-no-harm
   case.
+- Keep every do-no-harm case. Skip an authored train case if it shares
+  a check text with one. Then skip session cases that share a check text
+  with a remaining authored case on the other side. Use the same text
+  comparison as for session cases. This changes no stored side.
 - A run needs three session cases on each side. With fewer, it does not
   start, and it says how many are missing. It never falls back to the cases
   of the author, because the loop would then grade itself.
@@ -93,7 +97,10 @@ way to build an arm and the way to store a winner.
 5. **Hold out.** The two edits that passed and the kept text run each
    held-out case `trials` times, with the arms in turn.
    `prompt_gate::verdict` decides: `gain`, `trim`, `no_gain` or
-   `unmeasured`. One rule is new: a broken do-no-harm case ends as
+   `unmeasured`. A `trim` needs at least one successful skill load in a
+   held-out answer for the kept text or this edit. Without one, a tie
+   tells us nothing about how the skill works when loaded. A description
+   can still win a `gain` by itself. A broken do-no-harm case ends as
    `no_gain`, whatever the other cases say.
 6. **Draft.** A winner becomes a draft that revises the skill, with the run
    as its evidence. It goes through the vet. It needs no second eval run

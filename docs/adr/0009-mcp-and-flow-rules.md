@@ -52,8 +52,10 @@ arguments for that call.
   that `env` names. So a server never sees the Discord token or a model
   key. `bearer_env` names the variable of the bearer token of a URL. A URL
   that carries a token must use https, or http to this machine.
-- **A failed server costs its tools, not the daemon.** `lg serve` opens
-  each server before the harness is built, and logs a server that fails.
+- **A failed server does not stop the daemon.** `lg serve` asks servers
+  for their tools in parallel before building the harness. It logs failures
+  and [keeps the last list for the same address](a-late-mcp-server-keeps-its-tools.md)
+  unless the bearer token variable is missing.
 - **A call is never sent twice.** A call that fails on a closed connection
   may have run, so it fails, and the next call opens a new connection.
   A call has a bound (`timeout_secs`, 60 by default).

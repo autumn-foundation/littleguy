@@ -1058,6 +1058,14 @@ button.quiet:hover {
   border-radius: 999px;
 }
 
+/* The pages that only show a report, such as Shelf and Reflexes, have an id
+   and no class. */
+main:not([class]) {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
 /* The past conversations (ADR 0039). */
 main.history {
   max-width: 48rem;

@@ -34,7 +34,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::conversation::{Conversation, spine_of};
 use super::reads::View;
-use super::{Daemon, Extras, Handle, Job, Sent, busy, live};
+use super::{Daemon, Extras, Handle, Job, Sent, live};
 use crate::protocol::{
     ApprovalEntry, AskingSubthread, Request, Response, SubthreadEntry, SubthreadOpener,
     SubthreadPhase,
@@ -45,9 +45,12 @@ use crate::subthreads::{Files, Models, Seat, name_from, system_tail};
 #[cfg(feature = "thread-connects")]
 mod connects;
 mod files;
+pub(super) mod handoff;
 #[cfg(feature = "thread-notices")]
 mod notices;
 mod report;
+#[cfg(feature = "self-debug")]
+mod spend;
 pub(super) mod tools;
 #[cfg(any(feature = "jobs", feature = "projects"))]
 mod wakes;
@@ -561,6 +564,7 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
     SubthreadEntry {
         id: thread.id,
         title: thread.title.clone(),
+        last_turn_failed: thread.last_turn_failed,
         phase: match thread.phase {
             Phase::Idle => SubthreadPhase::Idle,
             Phase::Working => SubthreadPhase::Working,
@@ -624,13 +628,17 @@ fn why_not(thread: &Subthread) -> Response {
     })
 }
 
-/// The text of a message in `request`, for the name of an untitled thread.
+/// The id and text of a message in `request`, for the name of an untitled thread.
 /// `None` when the request sends none.
-fn message_in(request: &Request) -> Option<&str> {
+fn message_in(request: &Request) -> Option<(&str, &str)> {
     match request {
-        Request::Chat { text, .. }
-        | Request::ChatStream { text, .. }
-        | Request::EditorChat { text, .. } => Some(text),
+        Request::Chat { message_id, text }
+        | Request::ChatStream {
+            message_id, text, ..
+        }
+        | Request::EditorChat {
+            message_id, text, ..
+        } => Some((message_id, text)),
         _ => None,
     }
 }
@@ -646,6 +654,8 @@ const fn takes(request: &Request) -> bool {
             | Request::EditorDecide { .. }
             | Request::EditorAnswer { .. }
             | Request::EditorStop { .. }
+            | Request::Running
+            | Request::StopRun { .. }
             | Request::Approve { .. }
             | Request::Deny { .. }
             | Request::Undo { .. }
@@ -655,7 +665,7 @@ const fn takes(request: &Request) -> bool {
             | Request::Approvals
             | Request::Workspace
             | Request::WorkspaceFile { .. }
-    )
+    ) || cfg!(feature = "thread-spend") && matches!(request, Request::Spend { .. })
 }
 
 /// Whether only a daemon that hosts the threads answers `request`.
@@ -674,6 +684,14 @@ const fn needs_threads(request: &Request) -> bool {
 
 /// Whether `request` runs a turn of the thread.
 const fn runs(request: &Request) -> bool {
+    if !cfg!(feature = "acp")
+        && matches!(
+            request,
+            Request::EditorChat { .. } | Request::EditorDecide { .. }
+        )
+    {
+        return false;
+    }
     matches!(
         request,
         Request::Chat { .. }
@@ -739,8 +757,29 @@ const fn decided(request: &Request) -> Option<i64> {
 
 impl Threads {
     /// Keeps `seed` for the next turn of each thread.
-    pub(super) fn refresh(&self, seed: Seed) {
-        *self.seed.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(seed));
+    pub(super) fn refresh(self: &Arc<Self>, seed: Seed) {
+        let seed = Arc::new(seed);
+        let previous = self
+            .seed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::clone(&seed));
+        if cfg!(feature = "thread-notices")
+            && previous.is_some_and(|old| {
+                old.view.config.approvals.approver != seed.view.config.approvals.approver
+            })
+        {
+            // A delivered notice has no retry timer. Drive each wait once
+            // so the new approver need not wait for the deadline.
+            match self.waiting() {
+                Ok(threads) => {
+                    for thread in threads {
+                        self.poke(thread.id);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "the waiting threads were not read"),
+            }
+        }
     }
 
     /// The newest seed.
@@ -1277,19 +1316,31 @@ impl Threads {
                 return;
             }
         };
+        // Reject bad ids before replacing the last turn's failure baseline.
+        if let Some((key, _)) = message_in(&request)
+            && super::MessageId::new(key.to_owned()).is_err()
+        {
+            let _ = reply.send(refused("bad message id"));
+            return;
+        }
         let answer = if runs(&request) {
-            // The owner writes, so the owner watches the turn, and it owes
-            // the main chat nothing. A decision goes on with the old turn.
-            if message_in(&request).is_some() && daemon.waiting.is_none() {
-                if let Err(error) = stores.begin_turn(id, true, false) {
-                    let _ = reply.send(refused(error.to_string()));
-                    return;
-                }
-                daemon.kit.presence.turn.watch(true);
-            }
             match stores.move_subthread(id, Event::Start, now_ms()) {
                 Ok(Moved::Done(_)) => {
-                    if let Some(name) = message_in(&request).and_then(name_from)
+                    // The owner writes, so the owner watches the turn, and it owes
+                    // the main chat nothing. A decision goes on with the old turn.
+                    if let Some((key, _)) = message_in(&request)
+                        && daemon.waiting.is_none()
+                    {
+                        if let Err(error) =
+                            daemon.begin_thread_turn(stores, id, key, true, false).await
+                        {
+                            self.settle(daemon, stores, id).await;
+                            let _ = reply.send(refused(error.to_string()));
+                            return;
+                        }
+                        daemon.kit.presence.turn.watch(true);
+                    }
+                    if let Some(name) = message_in(&request).and_then(|(_, text)| name_from(text))
                         && let Err(error) = stores.name_subthread(id, &name, true)
                     {
                         tracing::warn!(%id, %error, "a side thread got no name");
@@ -1359,12 +1410,11 @@ impl Threads {
         ) {
             return Ok(false);
         }
-        // The main chat asks only its own threads. In a thread of the owner,
-        // the message is a wake of that thread, and the owner reads it there.
+        // In a thread of the owner, the message is a wake of that thread or
+        // one that the main chat passes on. The owner reads the answer there.
         let owes = stores
             .subthread(id)?
             .is_some_and(|thread| thread.opener == Opener::Assistant);
-        stores.begin_turn(id, ask.attended, owes)?;
         daemon.kit.presence.turn.watch(ask.attended);
         if let Some(name) = name_from(&ask.text) {
             stores.name_subthread(id, &name, true)?;
@@ -1375,6 +1425,10 @@ impl Threads {
         if turn.marks.outside {
             daemon.label_outside(ask.id).await?;
         }
+        // The peer op that sets the label can itself count as a failure.
+        daemon
+            .begin_thread_turn(stores, id, &ask.key, ask.attended, owes)
+            .await?;
         let request = Request::Chat {
             message_id: ask.key,
             text: ask.text,
@@ -1404,8 +1458,6 @@ impl Threads {
         if let Err(error) = Box::pin(daemon.rest()).await {
             tracing::warn!(%id, error = %format!("{error:#}"), "a side thread did not come to rest");
         }
-        #[cfg(feature = "thread-notices")]
-        self.mind_notice(daemon, id);
         #[cfg(feature = "thread-connects")]
         self.mind_connect(daemon, id);
         daemon.publish();
@@ -1414,17 +1466,47 @@ impl Threads {
         } else {
             Event::End
         };
+        let outcome = if event == Event::End {
+            let agent = daemon.assistant().clone();
+            match daemon.op_state(&agent).await {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "the outcome of a side thread was not read");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // At an open, the phase can be the one of the last stop.
         let moved = stores.subthread(id).and_then(|thread| {
             let working = thread.is_some_and(|thread| thread.phase == Phase::Working);
             if event == Event::End && !working {
                 stores.move_subthread(id, Event::Start, now_ms())?;
             }
+            if let Some(state) = outcome
+                && let Some(turn) = stores.turn_of(id)?
+            {
+                let failed = report::failure_at(&state, turn.failures_before).is_some();
+                // A crash or rejection between preparation and submission
+                // leaves both counters unchanged. It is not a success.
+                if failed
+                    || turn
+                        .segments_before
+                        .is_none_or(|before| state.segments > before)
+                {
+                    return stores.end_subthread(id, now_ms(), failed);
+                }
+            }
             stores.move_subthread(id, event, now_ms())
         });
         if let Err(error) = moved {
             tracing::warn!(%id, %error, "the phase of a side thread did not change");
         }
+        // A reload pokes waiting threads. Recheck the recipient after the
+        // phase is visible, in case the reload came during the send.
+        #[cfg(feature = "thread-notices")]
+        self.mind_notice(daemon, id);
         if event == Event::End
             && let Err(error) = self.report(daemon, stores, id).await
         {
@@ -1486,6 +1568,21 @@ impl Threads {
         Ok(stores.subthread_of_approval(id)?)
     }
 
+    /// What the daemon of the thread `id` does now. `None` while no daemon
+    /// of it runs.
+    fn live_of(&self, id: SubthreadId) -> Option<Arc<live::Live>> {
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get(&id).cloned()?
+        };
+        // The slot is locked only while a daemon opens or closes, and no
+        // tool runs then. So a list never waits for a thread.
+        let running = slot.try_lock().ok()?;
+        running
+            .as_ref()
+            .map(|running| Arc::clone(&running.parts.live))
+    }
+
     /// The tool call that `thread` runs now. `None` while it does not work,
     /// while the model thinks, and while its daemon opens or closes.
     #[cfg(feature = "thread-steps")]
@@ -1493,13 +1590,7 @@ impl Threads {
         if thread.phase != Phase::Working {
             return None;
         }
-        let slot = {
-            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            slots.get(&thread.id).cloned()?
-        };
-        // The slot is locked only while a daemon opens or closes, and no
-        // tool runs then. So a list never waits for a thread.
-        let step = slot.try_lock().ok()?.as_ref()?.parts.live.step_now()?;
+        let step = self.live_of(thread.id)?.step_now()?;
         Some(crate::protocol::SubthreadStep {
             number: step.number,
             about: step.about,
@@ -1613,6 +1704,12 @@ impl Threads {
             Moved::Done(thread) => Response::Subthread {
                 entry: entry_of(&thread),
             },
+            Moved::Refused(thread) if event == Event::Archive && thread.phase == Phase::Idle => {
+                refused(format!(
+                    "{} has a queued message. Try again when its turn ends",
+                    entry_of(&thread).name()
+                ))
+            }
             Moved::Refused(thread) => why_not(&thread),
             Moved::Unknown => unknown(id),
         })
@@ -1632,19 +1729,17 @@ impl Threads {
         Ok((seed, thread, stores))
     }
 
-    /// The turns of the thread `id`, for the main chat.
+    /// The committed conversation of the thread `id`, for the main chat.
     ///
     /// # Errors
     ///
     /// Returns an error when the thread cannot be read.
-    async fn turns(&self, id: SubthreadId) -> Result<Vec<crate::protocol::Turn>> {
+    async fn conversation(&self, id: SubthreadId) -> Result<Option<Arc<Conversation>>> {
         let (seed, thread, stores) = self.known(id)?;
         let db = self.level(&seed, &thread).await?;
-        let state = seed
-            .view_of(&thread, db, &stores)
+        seed.view_of(&thread, db, &stores)
             .state()
-            .context("the thread cannot be read now. Try again later")??;
-        Ok(super::turns_at(state.as_deref().map(Conversation::state)))
+            .context("the thread cannot be read now. Try again later")?
     }
 
     /// The answer of the thread `id` to `request`: a read from its file,
@@ -1673,6 +1768,24 @@ impl Threads {
         let Some((thread, stores)) = found else {
             return Ok(Some(unknown(id)));
         };
+        // A thread with no daemon runs nothing, so neither one opens it.
+        match request {
+            Request::Running => {
+                return Ok(Some(Response::Running {
+                    op: self.live_of(id).and_then(|live| live.running()),
+                }));
+            }
+            Request::StopRun { run } => {
+                return Ok(Some(Response::Stopped {
+                    stopped: self.live_of(id).is_some_and(|live| live.stop_run(run)),
+                }));
+            }
+            _ => {}
+        }
+        #[cfg(feature = "thread-spend")]
+        if let Request::Spend { since_ms } = request {
+            return self.spend_of(&seed, &thread, *since_ms).await.map(Some);
+        }
         if !matches!(
             request,
             Request::History
@@ -1746,97 +1859,6 @@ impl Threads {
         threads.retain(|thread| thread.phase == Phase::Waiting);
         Ok(threads)
     }
-
-    /// What the main chat and the threads spent since `since_ms`. A row of
-    /// the threads says so after its model. `None` when no thread ran
-    /// since.
-    #[cfg(feature = "self-debug")]
-    async fn spend(&self, main: &View, since_ms: i64) -> Option<Response> {
-        let (rows, missed) = match self.thread_spend(since_ms).await {
-            Ok(spent) => spent,
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "the spend of the side threads was not read");
-                (Vec::new(), true)
-            }
-        };
-        if rows.is_empty() && !missed {
-            return None;
-        }
-        match main.answer(&Request::Spend { since_ms }).await? {
-            Ok(Response::Spend {
-                since_ms,
-                mut models,
-                partial,
-            }) => {
-                models.extend(rows);
-                Some(Response::Spend {
-                    since_ms,
-                    models,
-                    partial: partial || missed,
-                })
-            }
-            Ok(other) => Some(other),
-            Err(error) => Some(refused(format!("{error:#}"))),
-        }
-    }
-
-    /// One row a model of what the threads spent since `since_ms`, and
-    /// whether the file of a thread did not come back to a new host.
-    #[cfg(feature = "self-debug")]
-    async fn thread_spend(
-        &self,
-        since_ms: i64,
-    ) -> Result<(Vec<crate::protocol::ModelSpend>, bool)> {
-        let seed = self.seed()?;
-        let Some(stores) = seed.stores(false)? else {
-            return Ok((Vec::new(), false));
-        };
-        let mut threads = stores.subthreads()?;
-        threads.retain(|thread| thread.active_ms >= since_ms);
-        let (mut files, mut missed) = (Vec::new(), false);
-        for thread in &threads {
-            match self.level(&seed, thread).await {
-                // A thread with no message yet has no file.
-                Ok(file) if file.exists() => files.push(file),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(id = %thread.id, error = %format!("{error:#}"), "the spend of a side thread was not read");
-                    missed = true;
-                }
-            }
-        }
-        let rows = tokio::task::spawn_blocking(move || {
-            let mut rows = Vec::new();
-            for file in files {
-                let log =
-                    littleguy_stores::runlog::RunLog::over(Arc::new(RuntimeReads::new(&file)));
-                rows.extend(log.usage(since_ms)?);
-            }
-            Ok::<_, autumn_harvest_agent::AgentError>(rows)
-        })
-        .await??;
-        let count = |n: i64| u64::try_from(n).unwrap_or(0);
-        let mut models: BTreeMap<String, crate::protocol::ModelSpend> = BTreeMap::new();
-        for row in rows {
-            let model = format!("{} (threads)", row.model);
-            let sum = models
-                .entry(model.clone())
-                .or_insert(crate::protocol::ModelSpend {
-                    model,
-                    calls: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cost_usd_micros: 0,
-                    unpriced_calls: 0,
-                });
-            sum.calls += count(row.calls);
-            sum.input_tokens += count(row.input_tokens);
-            sum.output_tokens += count(row.output_tokens);
-            sum.cost_usd_micros += count(row.cost_usd_micros);
-            sum.unpriced_calls += count(row.unpriced);
-        }
-        Ok((models.into_values().collect(), missed))
-    }
 }
 
 impl Handle {
@@ -1904,6 +1926,34 @@ impl super::Reads {
 }
 
 impl Daemon {
+    /// Both the last answer and the last error survive later ops. Remember
+    /// the failure count so a report can tell which belongs to this turn.
+    async fn begin_thread_turn(
+        &mut self,
+        stores: &SqliteStores,
+        id: SubthreadId,
+        key: &str,
+        attended: bool,
+        owes: bool,
+    ) -> Result<()> {
+        let agent = self.assistant().clone();
+        // A retry (including an ask recovered before end_ask) runs no new
+        // op. Leave the original turn intact, including its report obligation.
+        if littleguy_stores::runtime_state::has_signal_key(
+            self.owner_reads.as_ref(),
+            AGENT_WORKFLOW_NAME,
+            agent.as_str(),
+            key,
+        )? {
+            return Ok(());
+        }
+        let (failures, segments) = self
+            .op_state(&agent)
+            .await?
+            .map_or((0, 0), |state| (state.failures, state.segments));
+        Ok(stores.begin_turn(id, attended, owes, failures, segments)?)
+    }
+
     /// Hosts the side threads of this daemon, and goes on with each turn
     /// that a stop cut.
     pub(super) fn start_threads(&self) -> Arc<Threads> {
@@ -1994,7 +2044,7 @@ impl Daemon {
         let id = self.assistant().clone();
         loop {
             self.know_marks().await?;
-            let run = busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            let run = self.drive_unasked(&id).await?;
             if self.settle(run.as_ref(), None).await?.is_some() {
                 return Ok(());
             }

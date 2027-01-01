@@ -93,7 +93,8 @@ it can read files, answer the owner, or wait on purpose.
   The end of the job then books a wake one minute ahead, with the fixed
   prompt of ADR 0023. The wake text names the job and its exit status. A
   `job_status` or `job_wait` call that sees the end first cancels that
-  wake, so a model that waited is not woken again.
+  wake, so a model that waited is not woken again. A list cancels wakes only
+  for ended jobs of the conversation that asked.
 - **A running job holds the Sprite.** Each job holds a Sprite task (ADR
   0051) until it ends, so a pause never cuts a build.
 - **At most `running` jobs run at once.** A `start_job` past the cap is
@@ -215,6 +216,9 @@ and its turn stood still.
 - **A quick end still answers at once.** `run_code` looks at the job for ten
   seconds. A build with nothing to do then answers with its exit code and
   its output. A longer one answers with the job id, and the turn goes on.
+  Stop in the editor stops the turn, not a job already started, even
+  during those ten seconds. List jobs with `job_status` and stop the
+  right one with `job_cancel`.
 - **The answer says what comes next.** While a job runs, the tools tell the
   assistant that it wakes at the end, and not to wait. `job_wait` waits one
   minute at most. That holds where a wake comes. In the main chat, an
@@ -231,6 +235,13 @@ and its turn stood still.
   and holds its project for the same conversation. zerg ends a job that
   nobody polls for ten minutes, so a longer stop ends the job, and the wake
   says so.
+- **A wake can still read the result after a restart.** Before booking a
+  wake for a project Sprite job, the daemon saves the same bounded view
+  that `job_status` returns. It keeps the last 32 such results in SQLite.
+  A lookup by id needs neither a new poll nor permission to run code.
+  Reading the result cancels a pending wake. If the daemon stopped before
+  cleanup, it retries the keyed wake without polling the Sprite again.
+  The full log stays on the Sprite. Sandbox results stay in memory.
 
 A wake is an unattended run. In a project whose `unattended` switch is off,
 the assistant can read the result and tell the owner. It changes files again

@@ -19,6 +19,19 @@ tools and one binary, `lg`.
   `docs/roadmap/<name>.md` and `docs/adr/<name>.md`. Numbers collide
   across parallel branches. Read [the roadmap guide](docs/roadmap.md).
 
+## The boundary with zerg
+
+- Every feature runs on a laptop, Mac included, with all features built and
+  no zerg (ADR `everything-runs-on-a-laptop`). Before you add one, say what it
+  does there.
+- What a fleet needs gets a general extension point here: neutral names, a
+  written contract and a use without a control plane. The zerg part lives in
+  zerg, with its rules, its texts and its limits.
+- `cargo xtask boundary` fails when a change adds lines to `crates/` that name
+  zerg or a Sprite. Reword or move them. Never add to its lists.
+- A new config section goes in `docs/config/laptop.toml`. CI starts `lg` on
+  that file on macOS.
+
 ## Automation
 
 Every gate runs through `cargo xtask`, built on

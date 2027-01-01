@@ -1,8 +1,9 @@
 //! Recall: find facts and episodes by meaning, at every time, now or as
 //! of a time.
 //!
-//! [`AletheiaStores::recall`] embeds the query and asks the vector index
-//! for the closest nodes. The index holds every fact and episode that has
+//! [`AletheiaStores::recall`] embeds the query and searches the stored vectors
+//! for the closest nodes, directly in small memories and through the index
+//! in larger ones. The index holds every fact and episode that has
 //! an embedding, the ended facts too. The search asks for more hits than
 //! it needs, then keeps those of the right scope, kind and time. When the
 //! filter leaves too few, it asks again for twice as many.
@@ -33,13 +34,14 @@ use std::collections::{HashMap, HashSet};
 
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
+use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView};
 use littleguy_core::recall_window::{Window, fits};
 use serde_json::Value;
 
 use super::graph::{
     EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, flag, int, text,
 };
+use super::health::Search;
 use super::{AletheiaStores, agent};
 
 /// The most hits that one recall returns.
@@ -249,15 +251,13 @@ impl AletheiaStores {
         // Other scopes, kinds and times share the index, so ask for more.
         let mut want = limit * 4 + 16;
         loop {
-            let mut search = SemanticQuery::new(embedding.clone()).with_k(want);
-            if let Some(label) = label {
-                search = search.with_label(label);
-            }
-            let hits = self
-                .db
-                .semantic_search(&search)
-                .await
-                .map_err(|e| agent(&e))?;
+            let search = Search {
+                embedding: embedding.clone(),
+                k: want,
+                label,
+                as_of: None,
+            };
+            let hits = self.db.recall_search(search).await.map_err(|e| agent(&e))?;
             let mut exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let mut found: Vec<(u64, Recalled)> = hits
                 .into_iter()
@@ -300,10 +300,13 @@ impl AletheiaStores {
         let at =
             AletheiaTime::from_unix_micros(then.saturating_mul(1_000)).map_err(|e| agent(&e))?;
         // The engine refuses a label filter with as_of, so `keep` filters.
-        let search = SemanticQuery::new(embedding.to_vec())
-            .with_k(want)
-            .as_of(at);
-        let hits = match self.db.semantic_search(&search).await {
+        let search = Search {
+            embedding: embedding.to_vec(),
+            k: want,
+            label: None,
+            as_of: Some(at),
+        };
+        let hits = match self.db.semantic_search(search).await {
             Ok(hits) => hits,
             // A snapshot can hold a node that a write retracted just before
             // `then`. The live search still answers, so skip this one.
@@ -329,20 +332,24 @@ impl AletheiaStores {
             .read(move |tx| {
                 ids.into_iter()
                     .map(|id| match tx.get_node(id) {
-                        Ok(node) => Ok(node.properties.get("ended_ms").is_none_or(Value::is_null)),
-                        Err(error) if error.kind() == DbErrorKind::NotFound => Ok(false),
+                        Ok(node) => Ok(Some(
+                            node.properties.get("ended_ms").and_then(Value::as_i64),
+                        )),
+                        Err(error) if error.kind() == DbErrorKind::NotFound => Ok(None),
                         Err(error) => Err(error),
                     })
-                    .collect::<Result<Vec<bool>, _>>()
+                    .collect::<Result<Vec<_>, _>>()
             })
             .await
             .map_err(|e| agent(&e))?;
         let kept = kept
             .into_iter()
             .zip(current)
-            .map(|((id, mut hit), now)| {
-                hit.current = now;
-                (id, hit)
+            .filter_map(|((id, mut hit), now)| {
+                // Replay may have learned the end after the snapshot.
+                let ended = now.flatten();
+                hit.current = now == Some(None);
+                fits(Window::Then(then), hit.at_ms, hit.undated, ended).then_some((id, hit))
             })
             .collect();
         Ok((kept, exhausted))
@@ -366,15 +373,13 @@ impl AletheiaStores {
         // Other scopes, kinds and times share the index, so ask for more.
         let mut want = limit * 4 + 16;
         loop {
-            let mut search = SemanticQuery::new(embedding.to_vec()).with_k(want);
-            if let Some(label) = label {
-                search = search.with_label(label);
-            }
-            let hits = self
-                .db
-                .semantic_search(&search)
-                .await
-                .map_err(|e| agent(&e))?;
+            let search = Search {
+                embedding: embedding.to_vec(),
+                k: want,
+                label,
+                as_of: None,
+            };
+            let hits = self.db.recall_search(search).await.map_err(|e| agent(&e))?;
             let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()

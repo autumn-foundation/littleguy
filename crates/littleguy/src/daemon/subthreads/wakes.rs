@@ -54,6 +54,10 @@ impl JobBell {
 
 #[cfg(feature = "jobs")]
 impl crate::jobs::Waker for JobBell {
+    fn thread(&self) -> Option<SubthreadId> {
+        Some(self.thread)
+    }
+
     fn book(&self, key: &str, job: &crate::jobs::JobId, _: &str) -> Option<i64> {
         let text = format!(
             "Background job {job} ended. Call job_status with this id to see how it went, then go \
@@ -73,6 +77,13 @@ impl crate::jobs::Waker for JobBell {
             host.poke(self.thread);
         }
         booked
+    }
+
+    #[cfg(feature = "project-sprite")]
+    fn retry_booking(&self) -> bool {
+        self.stores.subthread(self.thread).map_or(true, |thread| {
+            thread.is_some_and(|row| row.phase != littleguy_core::subthread::Phase::Archived)
+        })
     }
 
     fn cancel(&self, wake: i64) {

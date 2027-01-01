@@ -491,6 +491,7 @@ async fn a_keep_that_failed_on_a_full_block_runs_again_once_there_is_room() {
         .await
         .unwrap_err();
     assert!(full.contains("did not apply"), "{full}");
+    assert!(full.contains("keep the removal first"), "{full}");
     let remove = MemoryOp::Remove {
         block: String::from("memory"),
         old: String::from("aaaaaaaaaaaaaaaaaa"),

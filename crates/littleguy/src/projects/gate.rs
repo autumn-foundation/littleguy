@@ -525,6 +525,11 @@ impl Projects {
             counts(&run),
             survivors(&run)
         );
+        #[cfg(feature = "change-review")]
+        let body = match self.stamp_of(&project, &run.branch, &run.head) {
+            Some(says) => format!("{body}\n\n{says}"),
+            None => body,
+        };
         let opened = super::post_pr(
             self,
             &project,
@@ -541,6 +546,8 @@ impl Projects {
         gate.stores
             .mark_mutant_run_opened(id, &url, Opener::Owner)
             .map_err(error)?;
+        #[cfg(feature = "change-review")]
+        self.reviews_opened(&project, &run.branch, &url);
         Ok(url)
     }
 }

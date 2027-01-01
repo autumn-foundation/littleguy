@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use littleguy_core::thread_model::ThreadModel;
-use littleguy_core::{MessageId, SubthreadId};
+use littleguy_core::{MessageId, OpRunId, SubthreadId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +81,37 @@ where
     D: serde::Deserializer<'de>,
 {
     ExpectedPointer::deserialize(deserializer).map(Some)
+}
+
+/// Reject typos on open without making stored models or replies from newer
+/// daemons unreadable. An omitted or null choice still means the main chat.
+fn requested_model<'de, D>(deserializer: D) -> Result<Option<ThreadModel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    fn effort<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<littleguy_core::ModelReasoning>, D::Error> {
+        Option::deserialize(d)
+            .map_err(|e| serde::de::Error::custom(format!("model.reasoning: {e}")))
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Choice {
+        provider: Option<littleguy_core::ModelProvider>,
+        name: Option<String>,
+        #[serde(default, deserialize_with = "effort")]
+        reasoning: Option<littleguy_core::ModelReasoning>,
+    }
+
+    Ok(
+        Option::<Choice>::deserialize(deserializer)?.map(|choice| ThreadModel {
+            provider: choice.provider,
+            name: choice.name,
+            reasoning: choice.reasoning,
+        }),
+    )
 }
 
 /// One request to the daemon.
@@ -154,11 +185,26 @@ pub enum Request {
     /// stops. Each editor call of the op that waits ends at once, and each
     /// later tool call of the op fails without running. A call of the op
     /// that waits for a decision ends with an interrupt. The model may
-    /// still finish its turn. It answers at once, beside the loop. Only
-    /// the owner may.
+    /// still finish its turn. It answers at once, beside the loop. The
+    /// message can also be a `chat_stream`: the Stop button of zerg sends
+    /// this. Only the owner may.
     EditorStop {
         /// The id of the editor message or decision whose op stops.
         message_id: String,
+    },
+    /// The op of the assistant that runs now, whatever started it: a
+    /// message, a heartbeat, a wake, or work that goes on after a decision
+    /// (ADR `the-owner-stops-any-op`). It answers at once, beside the loop.
+    /// Only the owner may.
+    Running,
+    /// The owner stops the op that `running` named, so each later tool call
+    /// of it fails without running, and a call of it that waits for a
+    /// decision ends. The tool call that runs now still ends. It answers
+    /// `stopped` at once, beside the loop. Another op that runs by now goes
+    /// on. Only the owner may.
+    StopRun {
+        /// The `run` of the op.
+        run: OpRunId,
     },
     /// A command that the owner typed in an editor, such as `/ahead 12`.
     /// The daemon runs the owner request that it names, and answers with a
@@ -223,7 +269,11 @@ pub enum Request {
         project: Option<String>,
         /// The model of the thread. Without it, the thread runs on the one
         /// of the main chat (ADR `a-thread-picks-its-model`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "requested_model",
+            skip_serializing_if = "Option::is_none"
+        )]
         model: Option<ThreadModel>,
     },
     /// Give a side thread another name. Only the owner may.
@@ -678,6 +728,16 @@ pub enum Request {
     ReversibilityClear {
         /// The tool.
         tool: String,
+    },
+    /// The reflexes of the assistant, and whether each one changes what the
+    /// assistant does (ADR `a-reflex-answers-a-move`). Only the owner may.
+    Reflexes,
+    /// Turn the switch of one reflex. Only the owner may.
+    SetReflex {
+        /// The name of the reflex.
+        name: String,
+        /// The new position. `measured` starts its numbers again from zero.
+        switch: littleguy_core::reflex_verdict::Switch,
     },
     /// The pages that `web_fetch` read in the last `days` days, host by
     /// host, and whether the thin ones call for a browser (ADR
@@ -1413,6 +1473,9 @@ pub struct SkillImproveEntry {
     /// The corrections of the owner since the last run. They say when a run
     /// is worth its cost.
     pub new_corrections: u32,
+    /// Whether the correction count starts at a previous run of this skill.
+    #[serde(default)]
+    pub has_run: bool,
     /// The most trials of a run.
     pub trials: u64,
     /// The bound of `[skills.improve] max_trials`, if any.
@@ -2538,6 +2601,27 @@ pub enum SubthreadOpener {
     Assistant,
 }
 
+/// The op of the assistant that runs now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningOp {
+    /// Its run id, for [`Request::StopRun`].
+    pub run: OpRunId,
+    /// When it started, or went on after a decision, in epoch milliseconds.
+    pub since_ms: i64,
+    /// The tool call that it runs, as one short line such as `Running cargo
+    /// test`. `None` while the model thinks, and from a build without
+    /// `thread-steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// The id of the message that it answers. A heartbeat has none, and so
+    /// has work that goes on after a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    /// Whether the owner stopped it already.
+    #[serde(default)]
+    pub stopping: bool,
+}
+
 /// One side thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubthreadEntry {
@@ -2548,6 +2632,9 @@ pub struct SubthreadEntry {
     pub title: Option<String>,
     /// Where it stands.
     pub phase: SubthreadPhase,
+    /// Whether the last completed turn failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_turn_failed: bool,
     /// Who opened it.
     pub opener: SubthreadOpener,
     /// The project where it has a project Sprite of its own.
@@ -2648,6 +2735,68 @@ pub struct ApprovalEntry {
     /// and not for an approval (ADR `a-call-waits-for-a-connect`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect: Option<ConnectNeed>,
+}
+
+/// One reflex: what it does, its switch and its numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflexView {
+    /// Its name.
+    pub name: String,
+    /// What the assistant does that it answers.
+    pub when: String,
+    /// What it adds.
+    pub then: String,
+    /// What should happen after it in the same task.
+    pub expect: String,
+    /// The position of its switch.
+    pub switch: littleguy_core::reflex_verdict::Switch,
+    /// What the numbers say.
+    pub verdict: littleguy_core::reflex_verdict::Verdict,
+    /// The tasks where it spoke and where it was held back.
+    pub arms: littleguy_core::reflex_verdict::Arms,
+    /// The tasks that are too young to count.
+    pub young: u64,
+    /// The characters that it added so far.
+    pub chars: u64,
+}
+
+impl ReflexView {
+    /// What the reflex does now, in one line.
+    #[must_use]
+    pub fn state(&self) -> String {
+        use littleguy_core::reflex_verdict::{MIN_ARM, Switch, Verdict};
+
+        match (self.switch, self.verdict) {
+            (Switch::Off, _) => String::from("Off."),
+            (Switch::Kept, _) => {
+                String::from("Always on. No task is held back, so nothing is measured.")
+            }
+            (Switch::On, Verdict::Measuring) => {
+                format!("On. Still measuring: a verdict needs {MIN_ARM} tasks of each kind.")
+            }
+            (Switch::On, Verdict::Works) => String::from("On. It works."),
+            (Switch::On, Verdict::Quiet) => {
+                String::from("Silent. Its text changes too little, so it stopped.")
+            }
+        }
+    }
+
+    /// The numbers in words, one line for the tasks with the text and one
+    /// for those without it.
+    #[must_use]
+    pub fn lines(&self) -> [String; 2] {
+        let line = |what: &str, ops: u64, did: u64| {
+            // A share for a person. The verdict compares whole counts.
+            did.saturating_mul(100).checked_div(ops).map_or_else(
+                || format!("{what}: no task yet"),
+                |share| format!("{what}: {did} of {ops} tasks ({share}%)"),
+            )
+        };
+        [
+            line("With the text", self.arms.shown, self.arms.shown_did),
+            line("Held back", self.arms.held, self.arms.held_did),
+        ]
+    }
 }
 
 /// A tool that did more than its class says, so each of its calls reads as
@@ -2961,6 +3110,18 @@ pub struct ModelSpend {
     pub cost_usd_micros: u64,
     /// The calls with no price. When it is not zero, the cost is a floor.
     pub unpriced_calls: u64,
+}
+
+/// What one side thread spent in a window (ADR
+/// `a-side-thread-shows-its-cost`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSpend {
+    /// The number of the thread.
+    pub thread: SubthreadId,
+    /// Its name, as a list shows it.
+    pub name: String,
+    /// One row for each model that it called, the most expensive first.
+    pub models: Vec<ModelSpend>,
 }
 
 /// The profile sections that an op in a wait does not see yet. The op
@@ -3296,6 +3457,11 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         demoted: Vec<DemotedTool>,
     },
+    /// The reflexes of the build, with their switches and their numbers.
+    Reflexes {
+        /// The reflexes, by name.
+        reflexes: Vec<ReflexView>,
+    },
     /// The pages that `web_fetch` read in a window, host by host.
     Sources {
         /// The time of the read, in epoch milliseconds.
@@ -3374,7 +3540,14 @@ pub enum Response {
         /// How many turns come before them.
         older: usize,
     },
-    /// The answer to an [`Request::EditorStop`].
+    /// The answer to [`Request::Running`].
+    Running {
+        /// The op that runs, or `None` while the assistant rests or waits
+        /// for a decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op: Option<RunningOp>,
+    },
+    /// The answer to an [`Request::EditorStop`] and a [`Request::StopRun`].
     Stopped {
         /// Whether the op of the message ran and now stops.
         stopped: bool,
@@ -3430,6 +3603,11 @@ pub enum Response {
         /// keeps, so older calls may be gone.
         #[serde(default)]
         partial: bool,
+        /// What each side thread spent, the most expensive first. The rows
+        /// of `models` hold it already. An older lg, and a build without
+        /// `thread-spend`, give none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        threads: Vec<ThreadSpend>,
     },
     /// What wakes the assistant in a window, the soonest first.
     Ahead {
@@ -4233,6 +4411,7 @@ mod tests {
                 train: 4,
                 held_out: 3,
                 new_corrections: 2,
+                has_run: true,
                 trials: 195,
                 max_trials: None,
                 mean_trial_usd_micros: Some(900),
@@ -4249,7 +4428,7 @@ mod tests {
             wire,
             serde_json::json!({"kind": "skill_improvements", "runs": [], "skills": [{
                 "name": "note", "train": 4, "held_out": 3, "new_corrections": 2,
-                "trials": 195, "mean_trial_usd_micros": 900,
+                "has_run": true, "trials": 195, "mean_trial_usd_micros": 900,
                 "uses": [{"case": 3, "runs": 1}],
             }]})
         );
@@ -4765,10 +4944,15 @@ mod tests {
                 unpriced_calls: 0,
             }],
             partial: true,
+            threads: vec![ThreadSpend {
+                thread: SubthreadId::new(3).unwrap(),
+                name: String::from("Docs"),
+                models: Vec::new(),
+            }],
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
-        // An answer of an older daemon names no `partial`.
+        // An answer of an older daemon names no `partial` and no thread.
         assert_eq!(
             serde_json::from_str::<Response>(r#"{"kind":"spend","since_ms":1,"models":[]}"#)
                 .unwrap(),
@@ -4776,8 +4960,86 @@ mod tests {
                 since_ms: 1,
                 models: Vec::new(),
                 partial: false,
+                threads: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn the_running_op_has_a_stable_wire_form() {
+        let wire = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let asks = [
+            (Request::Running, r#"{"kind":"running"}"#),
+            (
+                Request::StopRun {
+                    run: OpRunId::new("a:s1").unwrap(),
+                },
+                r#"{"kind":"stop_run","run":"a:s1"}"#,
+            ),
+        ];
+        for (request, text) in asks {
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire(text));
+            assert_eq!(serde_json::from_str::<Request>(text).unwrap(), request);
+        }
+        let op = RunningOp {
+            run: OpRunId::new("a:s1").unwrap(),
+            since_ms: 30,
+            about: None,
+            message_id: None,
+            stopping: false,
+        };
+        let answers = [
+            (Response::Running { op: None }, r#"{"kind":"running"}"#),
+            (
+                Response::Running { op: Some(op) },
+                r#"{"kind":"running","op":{"run":"a:s1","since_ms":30,"stopping":false}}"#,
+            ),
+        ];
+        for (answer, text) in answers {
+            assert_eq!(serde_json::to_value(&answer).unwrap(), wire(text));
+            assert_eq!(serde_json::from_str::<Response>(text).unwrap(), answer);
+        }
+    }
+
+    #[test]
+    fn a_thread_open_accepts_partial_choices_and_names_bad_efforts() {
+        let open = |model: serde_json::Value| {
+            serde_json::from_value::<Request>(serde_json::json!({
+                "kind":"subthread_open", "key":"k", "model":model
+            }))
+        };
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"reasoning":"high"}),
+        ] {
+            let Request::SubthreadOpen { model, .. } = open(value.clone()).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(serde_json::to_value(model).unwrap(), value);
+        }
+        assert!(
+            open(serde_json::json!({"reasoning":"hgh"}))
+                .unwrap_err()
+                .to_string()
+                .contains("model.reasoning")
+        );
+    }
+
+    #[test]
+    fn a_thread_open_rejects_a_misspelled_model_field() {
+        for model in [
+            serde_json::json!({"modle":"x"}),
+            serde_json::json!({"name":"x","reasning":"low"}),
+        ] {
+            let request = serde_json::json!({"kind":"subthread_open","key":"k","model":model});
+            assert!(
+                serde_json::from_value::<Request>(request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown field")
+            );
+        }
     }
 
     #[test]
@@ -4831,6 +5093,7 @@ mod tests {
     #[test]
     fn the_answers_of_the_side_threads_round_trip() {
         let entry = SubthreadEntry {
+            last_turn_failed: false,
             id: SubthreadId::new(3).unwrap(),
             title: None,
             phase: SubthreadPhase::Waiting,
@@ -4842,6 +5105,17 @@ mod tests {
             step: None,
         };
         assert_eq!(entry.name(), "Thread #3");
+        let failed = SubthreadEntry {
+            phase: SubthreadPhase::Idle,
+            last_turn_failed: true,
+            ..entry.clone()
+        };
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["last_turn_failed"], true);
+        assert_eq!(
+            serde_json::from_value::<SubthreadEntry>(value).unwrap(),
+            failed
+        );
         let shape = r#"{"id":3,"phase":"waiting","opener":"owner","created_ms":10,"active_ms":20}"#;
         for (answer, wire) in [
             (
@@ -5025,6 +5299,42 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(line.contains(r#""standing":"idle""#));
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_reflex_requests_and_answer_round_trip() {
+        use littleguy_core::reflex_verdict::{Arms, Switch, Verdict};
+
+        for (request, wire) in [
+            (Request::Reflexes, r#"{"kind":"reflexes"}"#),
+            (
+                Request::SetReflex {
+                    name: String::from("index"),
+                    switch: Switch::Kept,
+                },
+                r#"{"kind":"set_reflex","name":"index","switch":"always"}"#,
+            ),
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(line, wire);
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+        let answer = Response::Reflexes {
+            reflexes: vec![ReflexView {
+                name: String::from("index"),
+                when: String::from("w"),
+                then: String::from("t"),
+                expect: String::from("e"),
+                switch: Switch::On,
+                verdict: Verdict::Measuring,
+                arms: Arms::default(),
+                young: 1,
+                chars: 40,
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(line.contains(r#""switch":"measured","verdict":"measuring""#));
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

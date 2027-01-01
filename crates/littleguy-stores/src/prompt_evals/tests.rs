@@ -373,6 +373,7 @@ fn a_run_on_a_skill_stays_out_of_the_prompt() {
     assert_eq!(stores.open_prompt_run().unwrap().unwrap().id, prompt);
     let ids = |runs: Vec<PromptRun>| runs.iter().map(|run| run.id).collect::<Vec<_>>();
     assert_eq!(ids(stores.prompt_runs(9).unwrap()), [prompt]);
+    assert_eq!(ids(stores.refine_runs(2).unwrap()), [prompt, mail]);
     assert_eq!(ids(stores.improve_runs(None, 9).unwrap()), [mail, note]);
     let of_note = stores.improve_runs(Some("note"), 9).unwrap();
     assert_eq!(of_note[0].skill.as_deref(), Some("note"));

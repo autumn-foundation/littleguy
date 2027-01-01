@@ -27,9 +27,20 @@ pub struct Maker {
 
 impl Models for Maker {
     fn build(&self, choice: &ThreadModel) -> Result<Arc<dyn AgentModel>> {
-        build_model(&args_for(&self.args, choice)?, &self.db, |var| {
-            self.keys.get(var)
-        })
+        let args = args_for(&self.args, choice)?;
+        if let Some(why) = crate::refused_reasoning(args.model, args.reasoning) {
+            bail!("model.reasoning {why}");
+        }
+        let needs_name = (cfg!(feature = "openai")
+            && matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter))
+            || (cfg!(feature = "chatgpt-plan") && matches!(args.model, ModelChoice::ChatgptPlan));
+        if needs_name && args.model_name.is_none() {
+            bail!(
+                "provider {} needs a model name: set model.name in the thread request",
+                provider_word(args.model)
+            );
+        }
+        build_model(&args, &self.db, |var| self.keys.get(var))
     }
 
     fn filled(&self, choice: &ThreadModel) -> Result<ThreadModel> {
@@ -252,6 +263,30 @@ mod tests {
         assert_eq!((own.base_url, own.claude_endpoint), (None, None));
     }
 
+    #[test]
+    fn a_thread_needs_the_provider_before_its_model_name() {
+        let maker = Maker {
+            args: serve_args(&["lg", "serve", "--model", "offline"]),
+            db: PathBuf::from("/d/lg.db"),
+            keys: Arc::new(house_keys::HouseKeys::env_only(Arc::new(|_: &str| None))),
+        };
+        for (provider, enabled) in [
+            (ModelProvider::OpenAi, cfg!(feature = "openai")),
+            (ModelProvider::OpenRouter, cfg!(feature = "openai")),
+            (ModelProvider::ChatgptPlan, cfg!(feature = "chatgpt-plan")),
+        ] {
+            let error = maker
+                .build(&choice(Some(provider), None))
+                .map(|_| ())
+                .unwrap_err();
+            let expected = if enabled { "model.name" } else { "feature" };
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{provider:?}: {error:#}"
+            );
+        }
+    }
+
     #[cfg(all(feature = "claude", feature = "openai"))]
     #[test]
     fn a_choice_that_cannot_run_says_why() {
@@ -274,10 +309,16 @@ mod tests {
         let high = Some(ModelReasoning::High);
         assert_eq!(
             built(ModelProvider::Claude, Some("claude-sonnet-5-5"), high),
-            Ok(Some(String::from("claude-sonnet-5-5+effort=high")))
+            Ok(Some(String::from("claude-sonnet-5-5+effort:high")))
         );
         let off = built(ModelProvider::Claude, None, Some(ModelReasoning::None));
-        assert!(off.unwrap_err().contains("no off switch"));
+        let why = off.unwrap_err();
+        assert!(
+            why.contains("no off switch") && why.contains("model.reasoning"),
+            "{why}"
+        );
+        let missing = built(ModelProvider::OpenAi, None, None).unwrap_err();
+        assert!(missing.contains("model.name"), "{missing}");
         let key = built(ModelProvider::OpenAi, Some("gpt-x"), None);
         assert!(key.unwrap_err().contains("OPENAI_API_KEY"));
         let name = built(ModelProvider::OpenRouter, None, None);

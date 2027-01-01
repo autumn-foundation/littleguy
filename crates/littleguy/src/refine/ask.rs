@@ -24,11 +24,8 @@ impl Refine {
             temperature: None,
             draw: None,
         };
-        let response = self
-            .model
-            .chat(&request)
-            .await
-            .map_err(|error| anyhow::anyhow!("the model call failed: {error}"))?;
+        // Keep the model error typed so the optimizer can decide whether to retry.
+        let response = self.model.chat(&request).await?;
         Ok(response
             .content
             .iter()

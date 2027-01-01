@@ -21,6 +21,8 @@
 //! an op that was in flight at a restart, gets the rules of a tick. It never
 //! gets more.
 
+pub mod refusals;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -156,6 +158,9 @@ pub const MAX_WATCHED_RUNS: usize = 1_024;
 #[derive(Debug, Default)]
 pub struct Watched {
     runs: Mutex<VecDeque<(String, bool)>>,
+    /// The newest runs that the engine started on its own timer.
+    #[cfg(feature = "gate")]
+    ticks: Mutex<VecDeque<String>>,
 }
 
 impl Watched {
@@ -170,6 +175,35 @@ impl Watched {
             runs.pop_front();
         }
         drop(runs);
+    }
+
+    /// Notes `run_id` as a run that the engine started on its own timer.
+    ///
+    /// [`Self::note`] cannot tell a tick from an op of a camel route or of a
+    /// side thread: no person watches those either. Each of those has a
+    /// message, and the gate of messages asked about it.
+    #[cfg(feature = "gate")]
+    pub fn note_tick(&self, run_id: &str) {
+        let mut ticks = self.ticks.lock().unwrap_or_else(PoisonError::into_inner);
+        if ticks.iter().any(|id| id == run_id) {
+            return;
+        }
+        ticks.push_back(run_id.to_owned());
+        while ticks.len() > MAX_ATTENDED_RUNS {
+            ticks.pop_front();
+        }
+        drop(ticks);
+    }
+
+    /// Whether the engine started `run_id` on its own timer.
+    #[cfg(feature = "gate")]
+    #[must_use]
+    pub fn is_tick(&self, run_id: &str) -> bool {
+        self.ticks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|id| id == run_id)
     }
 
     /// Whether a person watches `run_id`. A run with no note of its own
@@ -347,6 +381,32 @@ impl ProjectTicks {
         let project = arguments.get("project").and_then(serde_json::Value::as_str);
         project.is_some_and(|name| self.on.iter().any(|on| on == name))
     }
+}
+
+/// Whether a tick could call `tool` with some arguments, so the gate may
+/// name it (ADR `a-tick-asks-the-gate-too`). With no `acts`, the engine
+/// runs a tick read-only. The answer grants nothing: [`TickRuns`] decides
+/// each call.
+#[cfg(all(feature = "gate", feature = "catalog"))]
+#[must_use]
+pub fn may_call(
+    tool: &dyn Tool,
+    grants: &PermissionsConfig,
+    projects: &ProjectTicks,
+    acts: bool,
+) -> bool {
+    let effect = tool.effect();
+    let quiet = matches!(effect, ToolEffect::ReadOnly | ToolEffect::Internal);
+    if !acts {
+        return quiet;
+    }
+    let mut cell = grants.grants(tool.name());
+    cell.contained = quiet;
+    // The arguments name the project, so any project that is on counts.
+    cell.project = projects.any();
+    cell.code_ask = CodeAsk::Never;
+    let capability = classify(tool.name(), effect, tool.uses_workspace());
+    decide(capability, false, cell).0 != Answer::Deny
 }
 
 /// The unattended column of the permission table (ADR
@@ -598,6 +658,48 @@ mod tests {
         matches!(decision, ToolDecision::Deny { reason } if reason == TICK_REFUSAL)
     }
 
+    #[cfg(all(feature = "gate", feature = "catalog"))]
+    #[test]
+    fn the_gate_names_only_the_tools_that_a_tick_may_call() {
+        let mut grants = PermissionsConfig {
+            workspace: false,
+            code: false,
+            tools: std::collections::BTreeSet::new(),
+            caps: BTreeMap::new(),
+        };
+        let off = ProjectTicks::default();
+        let on = ProjectTicks {
+            on: vec![String::from("web")],
+        };
+        let read = tool("web_fetch", ToolEffect::ReadOnly, false);
+        let send = tool("send", ToolEffect::External, false);
+        let code = tool("run_code", ToolEffect::External, false);
+        for acts in [false, true] {
+            assert!(may_call(read.as_ref(), &grants, &off, acts));
+            assert!(!may_call(send.as_ref(), &grants, &off, acts));
+        }
+        assert!(!may_call(code.as_ref(), &grants, &off, true));
+        assert!(may_call(code.as_ref(), &grants, &on, true));
+        grants.tools.insert(String::from("send"));
+        assert!(may_call(send.as_ref(), &grants, &off, true));
+        assert!(
+            !may_call(send.as_ref(), &grants, &off, false),
+            "the engine runs that tick read-only"
+        );
+    }
+
+    #[cfg(feature = "gate")]
+    #[test]
+    fn only_a_run_of_the_timer_is_a_tick() {
+        let watched = Watched::default();
+        watched.note("1:s0", false);
+        assert!(!watched.is_tick("1:s0"), "a camel op has a message");
+        for n in 0..=MAX_ATTENDED_RUNS {
+            watched.note_tick(&format!("2:s{n}"));
+        }
+        assert!(watched.is_tick("2:s1") && !watched.is_tick("2:s0"));
+    }
+
     #[tokio::test]
     async fn a_tick_may_read_keep_notes_and_write_its_workspace() {
         let policy = tick_runs(Arc::new(AllowAll), Arc::new(Attended::default()), None);
@@ -773,6 +875,7 @@ mod tests {
         };
         ProjectTicks::of(&littleguy_core::ProjectsConfig {
             mutants: littleguy_core::MutantsConfig::default(),
+            review: littleguy_core::ReviewConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example/git"),
             git_token_env: String::from("ZERG_MCP_TOKEN"),

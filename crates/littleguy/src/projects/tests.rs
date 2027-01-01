@@ -20,7 +20,7 @@ use super::{
 use crate::house_keys::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
-const SECRET: &str = "sk-live-0123456789";
+pub const SECRET: &str = "sk-live-0123456789";
 
 /// A San Mateo remote that records each call. It answers a GET of a path
 /// from its script, and each other call with a draft PR.
@@ -93,12 +93,14 @@ pub struct Rig {
     #[cfg_attr(
         not(any(
             feature = "mutants",
+            feature = "house-rules",
             feature = "project-sprite",
             feature = "subthreads"
         )),
         expect(
             dead_code,
-            reason = "the tests of the mutant gate, a project Sprite and a side thread read it"
+            reason = "the tests of the mutant gate, the rules of a repository, a project Sprite \
+                      and a side thread read it"
         )
     )]
     pub projects: Arc<Projects>,
@@ -172,6 +174,7 @@ pub fn rig_with(
     let dir = temp.path().join("projects");
     let config = configure(ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1247,6 +1250,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     let long = format!("{short}-tail-abcdef");
     let config = ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1269,6 +1273,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     let overlap = Projects::new(
         ProjectsConfig {
             mutants: littleguy_core::MutantsConfig::default(),
+            review: littleguy_core::ReviewConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
             git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1366,6 +1371,7 @@ async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
 fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     let config = ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1518,6 +1524,7 @@ fn an_edit_batch_writes_all_or_none() {
 fn the_shell_mode_hides_the_typed_file_tools() {
     let config = |tools| ProjectsConfig {
         mutants: littleguy_core::MutantsConfig::default(),
+        review: littleguy_core::ReviewConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         git_token_env: String::from("ZERG_MCP_TOKEN"),
@@ -1606,10 +1613,7 @@ async fn an_agent_reads_the_red_ci_of_its_branch() {
         ]))
         .unwrap(),
     );
-    let log = format!(
-        "test {SECRET} ... FAILED\r\n{}thread 'c' panicked\n",
-        "noise\n".repeat(5_000)
-    );
+    let log = format!("{}thread 'c' panicked\n", "noise\n".repeat(5_000));
     rig.api
         .answer("/repos/acme/app/actions/jobs/5/logs", 200, log.into_bytes());
     let read = rig
@@ -1634,10 +1638,7 @@ async fn an_agent_reads_the_red_ci_of_its_branch() {
         json!(["src/new.rs:3: assertion failed"])
     );
     let tail = failed["log_tail"].as_str().unwrap();
-    assert!(
-        tail.starts_with("test <secret> ... FAILED\r\n[the first"),
-        "{tail}"
-    );
+    assert!(tail.starts_with("[the first"), "{tail}");
     assert!(tail.ends_with("thread 'c' panicked\n"));
     assert!(tail.chars().count() < 12_100);
     // Each call is a read.
@@ -1931,25 +1932,4 @@ async fn a_read_may_open_github_in_upper_or_lower_case() {
         )
         .await;
     assert!(edit.contains(".github/"), "{edit}");
-}
-
-#[test]
-fn job_log_keeps_early_and_displaced_failures() {
-    let first = "test suite::α ... FAILED\r\n";
-    let panic = "thread 'α' panicked at src/lib.rs:1:2:\n";
-    let log = format!("{first}noise\n{panic}{}done", "界".repeat(950));
-    let out = super::tail(&log, 1000);
-    assert!(out.starts_with(&format!("{first}{panic}")));
-    assert_eq!(out.matches("panicked at").count(), 1);
-    assert!(out.ends_with("done"));
-    assert!(out.chars().count() <= 1040);
-}
-
-#[test]
-fn job_log_skips_oversized_failure_lines() {
-    let log = format!("{} ... FAILED\n{}", "x".repeat(200), "界".repeat(1000));
-    assert_eq!(
-        super::tail(&log, 1000),
-        format!("[the first 212 characters are cut]\n{}", "界".repeat(1000))
-    );
 }

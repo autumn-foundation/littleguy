@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 84] = [
+pub const ALL: [Feature; 89] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -115,6 +115,10 @@ pub const ALL: [Feature; 84] = [
     Feature {
         name: "reversibility",
         on: cfg!(feature = "reversibility"),
+    },
+    Feature {
+        name: "reflexes",
+        on: cfg!(feature = "reflexes"),
     },
     Feature {
         name: "sources",
@@ -333,8 +337,20 @@ pub const ALL: [Feature; 84] = [
         on: cfg!(feature = "mutants"),
     },
     Feature {
+        name: "change-review",
+        on: cfg!(feature = "change-review"),
+    },
+    Feature {
+        name: "house-rules",
+        on: cfg!(feature = "house-rules"),
+    },
+    Feature {
         name: "project-sprite",
         on: cfg!(feature = "project-sprite"),
+    },
+    Feature {
+        name: "index-reflex",
+        on: cfg!(feature = "index-reflex"),
     },
     Feature {
         name: "durability",
@@ -360,11 +376,15 @@ pub const ALL: [Feature; 84] = [
         name: "thread-picker",
         on: cfg!(feature = "thread-picker"),
     },
+    Feature {
+        name: "thread-spend",
+        on: cfg!(feature = "thread-spend"),
+    },
 ];
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
 /// default feature can still turn one on, as `acp` does with `patches`.
-const OPT_IN: [&str; 9] = [
+const OPT_IN: [&str; 12] = [
     "camel",
     "camel-san-mateo",
     "google",
@@ -372,7 +392,10 @@ const OPT_IN: [&str; 9] = [
     "patches",
     "projects",
     "mutants",
+    "change-review",
+    "house-rules",
     "project-sprite",
+    "index-reflex",
     "durability",
 ];
 
@@ -472,6 +495,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
                 .is_some_and(|section| section.mutants.set),
             "[projects.mutants]",
             "mutants",
+        ),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(|section| section.review.set),
+            "[projects.review]",
+            "change-review",
         ),
         (
             config
@@ -603,6 +634,7 @@ fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "skill-catalog",
         ),
         (config.gate.is_some(), "[gate]", "gate"),
+        (!config.reflex.is_empty(), "[[reflex]]", "reflexes"),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -882,6 +914,11 @@ mod tests {
             "gate",
         ),
         (
+            "owner = \"mark\"\n[[reflex]]\nname = \"a\"\nwhen = { move = \"fails\" }\nthen = { skill = \"b\" }",
+            "[[reflex]]",
+            "reflexes",
+        ),
+        (
             "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",
             "[reversibility]",
             "reversibility",
@@ -939,6 +976,28 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("[projects.mutants]"), "{error}");
             assert!(error.contains("`mutants`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_review_section_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n";
+        // `[projects]` alone needs no review.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!(
+            "{projects}[projects.review]\non = false\n"
+        )));
+        if has("change-review") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("[projects.review]"), "{error}");
+            assert!(error.contains("`change-review`"), "{error}");
         }
     }
 

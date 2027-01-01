@@ -209,6 +209,8 @@ pub struct AletheiaStores {
     /// The lock of each write. It also holds the episode log that the
     /// store wrote last, for the next change of that log.
     writer: tokio::sync::Mutex<Option<Written>>,
+    /// Shared by recall, connect and skill discovery, including after reload.
+    refresh: tokio::sync::Mutex<()>,
     /// The background fill of the vectors that wait.
     filler: fill::Filler,
     template: Mutex<Vec<MemoryBlock>>,
@@ -397,6 +399,16 @@ pub fn fleet_template(dimensions: u32, history: usize) -> AletheiaDbConfig {
     db_config(String::new(), dimensions, history)
 }
 
+/// Finishes the fleet open after the engine restores the directory. As
+/// on a plain open, avoid reinserting every vector into a full index.
+///
+/// # Errors
+///
+/// Returns an error if the live or temporal index cannot be opened.
+pub async fn ready_on_fleet(db: &AletheiaDb) -> Result<(), AletheiaDbError> {
+    index::ready(db).await.map(drop)
+}
+
 /// Removes the record of the temporal vector index from the directory at
 /// `path`, so the next open does not turn it on with old settings.
 fn forget_history(path: &str) -> std::io::Result<()> {
@@ -412,7 +424,7 @@ fn now() -> Result<AletheiaTime, AletheiaDbError> {
 }
 
 /// The time now, in epoch milliseconds.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -687,6 +699,7 @@ impl AletheiaStores {
             open_millis,
             embedder,
             writer: tokio::sync::Mutex::new(None),
+            refresh: tokio::sync::Mutex::new(()),
             filler: fill::Filler::default(),
             template: Mutex::new(MemoryBlock::defaults()),
             history_from_ms: AtomicI64::new(NO_HISTORY),

@@ -233,6 +233,47 @@ async fn an_op_just_before_a_tick_keeps_every_tool() {
     assert_eq!(reply_text(&later), "got: done");
 }
 
+#[cfg(all(feature = "self-debug", feature = "subthreads"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_workspace_denials_name_the_workspace_grant() {
+    for (prompt, workspace) in [
+        (r#"use delete_file {"path":"probe.md"}"#, true),
+        (r#"use take_thread_files {"thread":1}"#, true),
+        ("use send {}", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tick_config(TickWrites::None, prompt);
+        let clock = HandClock::at("2026-11-14T12:00:00Z");
+        let hand = clock.clone();
+        let extras = Extras {
+            mcp: Outside::default().tools(),
+            hosts_threads: true,
+            ..Extras::default()
+        };
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+            extras,
+        )
+        .unwrap()
+        .with_clock(move || hand.now());
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        stores.add_idea("k", "Docs", "Links rot.", 1).unwrap();
+        daemon.tick().await.unwrap();
+        run_the_tick(&mut daemon, &clock).await;
+        let outcome = &stores.recent_ticks(1).unwrap()[0].outcome;
+        assert!(outcome.contains("denied by policy"), "{prompt}: {outcome}");
+        assert_eq!(
+            outcome.contains("[permissions] unattended"),
+            workspace,
+            "{prompt}: {outcome}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ticks_stay_read_only_by_default() {
     let dir = tempfile::tempdir().unwrap();
@@ -482,14 +523,26 @@ async fn a_tick_that_calls_memory_writes_nothing() {
 #[cfg(feature = "catalog")]
 const EXECUTE_SEND: &str = r#"use execute_tool {"name": "send", "arguments": {}}"#;
 
+/// [`EXECUTE_SEND`] with the extra wrapper that the lens takes off.
+#[cfg(feature = "catalog")]
+const EXECUTE_SEND_TWICE: &str =
+    r#"use execute_tool {"name": "execute_tool", "arguments": {"name": "send", "arguments": {}}}"#;
+
 /// A tick cannot act outside. A call through `execute_tool` meets the same
 /// rule as a call by name.
 #[cfg(feature = "catalog")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tick_cannot_act_outside_through_execute_tool() {
+    for prompt in [EXECUTE_SEND, EXECUTE_SEND_TWICE] {
+        Box::pin(a_tick_cannot_act_outside_with(prompt)).await;
+    }
+}
+
+#[cfg(feature = "catalog")]
+async fn a_tick_cannot_act_outside_with(prompt: &str) {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
-    let config = tick_config(TickWrites::Workspace, EXECUTE_SEND);
+    let config = tick_config(TickWrites::Workspace, prompt);
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(outside.calls(), 0, "the tick sent");
@@ -503,9 +556,7 @@ async fn a_tick_cannot_act_outside_through_execute_tool() {
     }
     // A person still sends through the catalog.
     clock.set("2026-11-14T13:30:00Z");
-    let answer = daemon
-        .handle_request(UID, request("p-2", EXECUTE_SEND))
-        .await;
+    let answer = daemon.handle_request(UID, request("p-2", prompt)).await;
     assert_eq!(reply_text(&answer), "got: done");
 }
 
@@ -726,4 +777,88 @@ async fn an_op_keeps_its_stop_when_a_tick_runs_before_it() {
         daemon.stop_beside_ticks(&id, Some(&before), &after),
         Some(AgentStop::StepsExhausted)
     );
+}
+
+/// A server tool that reads and one that sends. Both wait in the catalog,
+/// and the name of each is a word of the idea that [`noon`] files.
+#[cfg(all(feature = "gate", feature = "catalog"))]
+fn catalog_tools() -> Vec<Arc<dyn Tool>> {
+    [
+        ("docs_read", ToolEffect::ReadOnly),
+        ("docs_send", ToolEffect::External),
+    ]
+    .map(|(name, effect)| {
+        let tool = FnTool::new(name, "A test tool.", serde_json::json!({}), |_| async {
+            Ok(serde_json::Value::String(String::from("done")))
+        })
+        .effect(effect);
+        Arc::new(tool) as Arc<dyn Tool>
+    })
+    .to_vec()
+}
+
+/// Runs the heartbeat of 13:00 with `prompt` and a word gate. Returns the
+/// transcript and the rows of the load log.
+#[cfg(all(feature = "gate", feature = "catalog"))]
+async fn a_gated_tick(prompt: &str) -> (String, Vec<littleguy_stores::gate_log::LoadStats>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = tick_config(TickWrites::Workspace, prompt);
+    let gated = "owner = \"mark\"\n[gate]\nbackend = \"words\"";
+    config.gate = Config::parse(gated).unwrap().gate;
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let extras = Extras {
+        mcp: catalog_tools(),
+        ..Extras::default()
+    };
+    let hand = clock.clone();
+    let model = Arc::new(MemoryModel::default());
+    let db = dir.path().join("lg.db");
+    let mut daemon = Daemon::open_with(&db, &config, model, UID, false, extras)
+        .unwrap()
+        .with_clock(move || hand.now());
+    daemon.tick().await.unwrap();
+    let idea = r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#;
+    daemon.handle_request(UID, request("p-1", idea)).await;
+    run_the_tick(&mut daemon, &clock).await;
+    // The next arms read the state again, and count no tick twice.
+    daemon.tick().await.unwrap();
+    let state = sqlite::state(&daemon.rt, daemon.routing.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let rows = stores.load_stats(0, 20).unwrap();
+    let ticks = rows
+        .into_iter()
+        .filter(|row| row.fingerprint.starts_with("tick/"));
+    (
+        serde_json::to_string(&state.transcript).unwrap(),
+        ticks.collect(),
+    )
+}
+
+/// ADR `a-tick-asks-the-gate-too`: the heartbeat reads an idea, and the
+/// gate names the tool that fits it. It never names a tool that the tick
+/// may not call.
+#[cfg(all(feature = "gate", feature = "catalog"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_reads_what_fits_its_work() {
+    let (transcript, rows) = Box::pin(a_gated_tick(r#"use list_plans {"idea": 1}"#)).await;
+    assert!(
+        transcript.contains("Tools that fit this work: `docs_read`."),
+        "{transcript}"
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].fingerprint.starts_with("tick/words/"));
+    assert_eq!(rows[0].name, "docs_read");
+    assert_eq!((rows[0].routed, rows[0].loaded), (1, 0));
+}
+
+/// A heartbeat that never opens its plans asks no gate.
+#[cfg(all(feature = "gate", feature = "catalog"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_that_reads_no_plan_asks_no_gate() {
+    let (transcript, rows) = Box::pin(a_gated_tick("check in")).await;
+    assert!(!transcript.contains("fit this work"), "{transcript}");
+    assert_eq!(rows, Vec::new());
 }

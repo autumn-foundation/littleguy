@@ -114,6 +114,11 @@ impl Watched {
             let call = littleguy_core::call_key(ctx);
             #[cfg(feature = "thread-steps")]
             let _step = asked.as_ref().map(|asked| self.live.step(&asked.about));
+            // An approved call runs before the next model call, so the call
+            // itself says that the op works. An undo is not work of the op.
+            if stoppable {
+                self.live.works(run_id);
+            }
             let mut start = piece(&call, name, effect, ToolPhase::Start);
             if let Some(asked) = asked {
                 start.about = Some(asked.about);

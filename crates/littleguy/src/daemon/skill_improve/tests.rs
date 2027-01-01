@@ -88,6 +88,8 @@ async fn the_owner_reads_the_cost_and_starts_one_run_at_a_time() {
     let skill = &skills[0];
     assert_eq!((skill.train, skill.held_out), (3, 3));
     assert_eq!(skill.new_corrections, 6);
+    let text = crate::client_prompts::render_improvements(&skills, &[]);
+    assert!(!text.contains("since the last run"), "{text}");
     // 5 trials of 3 train cases for the base and 4 edits, and of 3 held-out
     // cases for the base and 2 edits.
     assert_eq!(skill.trials, 5 * (3 * 5 + 3 * 3));
@@ -98,6 +100,13 @@ async fn the_owner_reads_the_cost_and_starts_one_run_at_a_time() {
     assert_eq!(refused(&mut daemon), RUN_OPEN);
     let (skills, runs) = listed(&mut daemon, Some("note")).unwrap();
     assert_eq!(runs, 1);
+    let Response::PromptCases { runs, .. } =
+        daemon.prompt_request(Request::PromptCases).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(runs[0].skill.as_deref(), Some("note"));
+    assert!(skills[0].has_run);
     assert_eq!(skills[0].blocked.as_deref(), Some(RUN_OPEN));
     assert_eq!(skills[0].new_corrections, 0, "they came before the run");
     let unknown = listed(&mut daemon, Some("other")).unwrap_err();

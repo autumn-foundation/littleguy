@@ -69,3 +69,11 @@ build without it asks only on the pages and the command line, as before.
   `a-side-thread-goes-on-after-a-connect`).
 - A decision on the command line or a page leaves the buttons of the notice
   in the chat, as in the main chat. A late press says that it is decided.
+
+## Follow-up: changing approvers (#762)
+
+A notice counts once per request and recipient. When the approver changes,
+the new approver gets buttons for requests that still wait, including those
+of the main chat. Returning to a previous approver does not send a second
+copy. The press still checks the current approver. Older sent records have
+no recipient, so a pending request can give one extra notice on upgrade.

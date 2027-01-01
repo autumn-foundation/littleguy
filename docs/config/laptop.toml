@@ -124,3 +124,4 @@ endpoint = "http://127.0.0.1:9/otlp"
 name = "build-fails"
 when = { move = "fails", command = "cargo *" }
 then = { say = "Read the first error before you change code." }
+expect = { move = "reads" }

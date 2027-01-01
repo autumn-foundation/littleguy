@@ -456,10 +456,16 @@ fn an_entry_goes_after_the_one_of_another_reflex() {
 /// A reflex that names a skill, over a folder that holds it.
 #[cfg(feature = "skills")]
 fn skill_rig(dir: &std::path::Path) -> Rig {
-    let folder = dir.join("fix-linking");
-    std::fs::create_dir_all(&folder).unwrap();
-    let text = crate::skills::render("fix-linking", "A link step that fails.", "Steps.", None);
-    std::fs::write(folder.join(crate::skills::SKILL_FILE), text).unwrap();
+    // No skill has the name of its folder. The folder `gone` holds another.
+    for (folder, name, when) in [
+        ("links", "fix-linking", "A link step that fails."),
+        ("gone", "other", "Another thing."),
+    ] {
+        let folder = dir.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = crate::skills::render(name, when, "Steps.", None);
+        std::fs::write(folder.join(crate::skills::SKILL_FILE), text).unwrap();
+    }
     let rules = "[[reflex]]\nname = 'linker'\nwhen = { move = 'fails' }\n\
                  then = { skill = 'fix-linking' }\n\
                  [[reflex]]\nname = 'gone'\nwhen = { move = 'fails' }\nthen = { skill = 'gone' }";
@@ -482,7 +488,7 @@ async fn a_failure_names_the_skill_for_it_until_the_run_loads_it() {
         .book
         .wrap(inner("run_code", Ok(ran(1, "linking failed"))));
     let found = call(&code, "r", script("make a")).await.unwrap();
-    // The folder does not hold the other skill, so nothing names it.
+    // No skill is named `gone`, so nothing names it.
     assert_eq!(
         texts(&found, NOTE_KEY),
         ["The skill fix-linking is for this: A link step that fails. Read it with load_skill."]

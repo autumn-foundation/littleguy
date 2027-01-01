@@ -404,12 +404,11 @@ impl Book {
             .loaded
             .iter()
             .any(|(of, name)| of == run && name == skill);
-        // The name is one of a-z, 0-9, `_` and `-`, so it is no other path.
-        let found = self.skills.get().filter(|_| !loaded).and_then(|dir| {
-            let path = dir.join(skill).join(crate::skills::SKILL_FILE);
-            let text = std::fs::read_to_string(&path).ok()?;
-            crate::skills::parse(&text, &path).ok()
-        });
+        // The shelf holds each skill by its declared name, as `load_skill`
+        // does. The name of its folder can differ.
+        let dir = self.skills.get().filter(|_| !loaded);
+        let held = dir.and_then(|dir| crate::skills::load(&dir).ok());
+        let found = held.and_then(|held| held.skills.into_iter().find(|has| has.name == skill));
         found.map_or(Reply::Nothing, |found| {
             Reply::Text(format!(
                 "The skill {skill} is for this: {} Read it with load_skill.",

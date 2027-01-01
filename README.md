@@ -480,6 +480,10 @@ A hit with a score of zero or less shares no meaning with the query, so
 `recall` and `connect` leave it out. With the hashing embedder, a query
 that shares no word with the memory usually finds nothing.
 
+The search is approximate. After a restart, close matches can change
+places. With a small `--limit`, that can change which hits you see.
+Try a larger limit (up to 50) or a more specific query.
+
 The owner reads the same search with `lg recall`. It calls no model and
 writes nothing, and it answers beside the loop, so a run in progress does
 not hold it. A page of another program, such as a game that shows what a

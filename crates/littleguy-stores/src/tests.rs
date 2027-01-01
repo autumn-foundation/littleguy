@@ -904,6 +904,37 @@ mod shared {
     }
 
     #[test]
+    fn pending_mirror_versions_move_with_their_write_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("memory.db");
+        drop(SqliteStores::open(&old).unwrap());
+        rusqlite::Connection::open(&old)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO mirror_changes (id, scope, kind, name, text, at_ms) VALUES
+                 (7, 'owner', 'idea', 'one', 'first', 123),
+                 (8, 'owner', 'idea', 'one', NULL, 456);",
+            )
+            .unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        assert!(stores.import(&old).unwrap());
+        assert!(stores.holds(&old).unwrap());
+        assert!(!stores.import(&old).unwrap());
+        let count: i64 = keeper
+            .query_row(
+                "SELECT count(*) FROM mirror_changes WHERE scope = 'owner' AND kind = 'idea'
+                 AND name = 'one' AND ((id = 7 AND text = 'first' AND at_ms = 123)
+                 OR (id = 8 AND text IS NULL AND at_ms = 456))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
     fn the_rows_of_an_old_file_move_into_an_empty_store_once() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("memory.db");

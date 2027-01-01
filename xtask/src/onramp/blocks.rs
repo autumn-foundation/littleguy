@@ -302,6 +302,25 @@ fn follow(
     }
 }
 
+/// Starts `lg serve` on `config` in a fresh home, with a stand-in for each
+/// variable that it asks for.
+///
+/// # Errors
+///
+/// Returns an error with the message of `lg` when it does not start.
+pub fn starts(root: &Path, lg: &Path, config: &str) -> Result<()> {
+    let block = Block {
+        line: 1,
+        heading: String::new(),
+        text: config.to_owned(),
+    };
+    let (verdict, text, _) = follow(root, lg, BUILD_SLOT + 1, &block)?;
+    if verdict != Verdict::Starts {
+        bail!("it did not start: {text}");
+    }
+    Ok(())
+}
+
 /// Serves each block of `readme` and writes the outcomes to `log`. Returns
 /// the table of the blocks that stop, with a count of each verdict, and the
 /// number of blocks that leave the reader stuck.

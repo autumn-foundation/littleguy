@@ -543,7 +543,7 @@ impl View {
             Request::Shelf { days } => Some(self.shelf(*days)),
             Request::Reversibility => self.reversibility(),
             Request::Sources { days } => Some(self.sources(*days)),
-            Request::Reflexes => Some(super::reflex_list(self.stores.as_deref())),
+            Request::Reflexes => Some(super::reflex_list(&self.config, self.stores.as_deref())),
             _ => None,
         }
     }

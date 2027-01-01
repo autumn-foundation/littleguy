@@ -83,7 +83,9 @@ fn reflexes_body(answer: &Answer, done: Option<&Markup>) -> Markup {
             @if let Some(done) = done { (done) }
             @match answer {
                 Answer::Reflexes { reflexes } if reflexes.is_empty() => {
-                    p.empty { "This build has no reflex." }
+                    p.empty {
+                        "No reflex yet. Each one is a " code { "[[reflex]]" } " table in the config."
+                    }
                 }
                 Answer::Reflexes { reflexes } => {
                     @for reflex in reflexes { (one(reflex)) }
@@ -167,14 +169,14 @@ mod tests {
     }
 
     #[test]
-    fn a_build_with_no_reflex_says_so() {
+    fn a_config_with_no_reflex_says_so() {
         let none = Answer::Reflexes {
             reflexes: Vec::new(),
         };
         assert!(
             reflexes_body(&none, None)
                 .into_string()
-                .contains("This build has no reflex.")
+                .contains("No reflex yet.")
         );
     }
 }

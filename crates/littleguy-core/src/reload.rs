@@ -124,7 +124,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     // `patches` and `api` name San Mateo integrations and shape the tools,
     // so they apply at once with `tools`. The others shape a turn or a
     // sweep and apply at once too.
-    live!(research, patches, api, editor, gate, plan, disk);
+    live!(research, patches, api, editor, gate, reflex, plan, disk);
     keep!(mcp);
     live!(refine, council, runs);
     keep!(ui, hooks, chat_relay, durability, telemetry, reversibility);
@@ -266,6 +266,7 @@ const _: () = {
             heartbeat: _,
             skills: _,
             gate: _,
+            reflex: _,
             plan: _,
             tools: _,
             permissions: _,

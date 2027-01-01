@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use smop::prelude::*;
 
 mod ablation;
+mod boundary;
 mod chains;
 mod ci_times;
 mod clones;
@@ -73,6 +74,12 @@ enum Command {
     /// Check that `docs/config/lg-config.schema.json` matches the config
     /// types. The test suite checks it too.
     ConfigSchema(FeatureDocsArgs),
+    /// Check that a change adds no line to `crates/` that names zerg or a
+    /// Sprite. Every part of littleguy runs with no control plane.
+    Boundary(boundary::BoundaryArgs),
+    /// Build `lg` with all features, and start it on
+    /// `docs/config/laptop.toml` with no control plane. CI runs it on macOS.
+    Laptop,
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
@@ -550,6 +557,8 @@ fn run(command: &Command) -> Result<()> {
         Command::Features(args) => features::check(&repo_root(), args.shard),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
+        Command::Boundary(args) => boundary::check(&repo_root(), args),
+        Command::Laptop => boundary::laptop(&repo_root()),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
         Command::DistWindows => dist_windows(),
@@ -580,6 +589,12 @@ fn run(command: &Command) -> Result<()> {
             mirror::check(&repo_root())?;
             proof_table::check(&repo_root())?;
             store_seam::check(&repo_root())?;
+            boundary::check(
+                &repo_root(),
+                &boundary::BoundaryArgs {
+                    base: String::from("origin/main"),
+                },
+            )?;
             chains::check(&repo_root())?;
             clippy()?;
             unused::check(&repo_root(), unused::Scope::Without(BRAIN))?;

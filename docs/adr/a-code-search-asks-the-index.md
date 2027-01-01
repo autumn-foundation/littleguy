@@ -7,6 +7,11 @@ Accepted, 2026-12-31, and built. Mark, on agents that do not use the index:
 ADR `the-shared-index`: its skill is still an idea. This is step 1 of the
 build order of ADR `a-reflex-answers-a-move`.
 
+**On its way out, 2027-01-01.** Mark: "the index reflex should be in zerg".
+A `[[reflex]]` of the config with the name `index` takes the place of this
+one, with its switch. Once zerg writes that rule, the code of this ADR goes
+away.
+
 ## Context
 
 zerg gives each coding agent the read tools of the shared index of its

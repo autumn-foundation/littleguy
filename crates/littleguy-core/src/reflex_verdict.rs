@@ -35,6 +35,19 @@ pub struct Arms {
     pub held_did: u64,
 }
 
+impl Arms {
+    /// The arms with the other ops in `did`. A log that counts the ops where
+    /// a thing never came gives the ops where it came.
+    #[must_use]
+    pub const fn turned(self) -> Self {
+        Self {
+            shown_did: self.shown.saturating_sub(self.shown_did),
+            held_did: self.held.saturating_sub(self.held_did),
+            ..self
+        }
+    }
+}
+
 /// What the two arms say about a reflex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +106,18 @@ pub enum Act {
     Hold,
     /// It stays silent, and the op does not count.
     Rest,
+}
+
+impl Act {
+    /// The word of the act in the log.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Speak => "speak",
+            Self::Hold => "hold",
+            Self::Rest => "rest",
+        }
+    }
 }
 
 /// Whether a share of `shown_did` in `shown` is 10 points or more above a
@@ -188,6 +213,12 @@ mod tests {
         assert_eq!(verdict(arms(20, 6, 20, 6)), Verdict::Quiet);
         // A text that makes the thing rarer is no gain.
         assert_eq!(verdict(arms(20, 0, 20, 20)), Verdict::Quiet);
+    }
+
+    #[test]
+    fn turned_arms_count_the_other_ops() {
+        assert_eq!(arms(20, 8, 10, 0).turned(), arms(20, 12, 10, 10));
+        assert_eq!(arms(20, 8, 10, 0).turned().turned(), arms(20, 8, 10, 0));
     }
 
     #[test]

@@ -880,7 +880,9 @@ deliver = "web"                 # the default; or "discord:<id>" or "slack:<id>"
 A tick runs with no one present. Its own bookkeeping persists: it can
 file ideas, add notes to them, conclude them, propose goals and book wakes. By
 default the workspace is read-only on a tick: `write_file` and `delete_file` are
-refused there, and the refusal says which grant would allow them. One
+refused there. The refusal the model sees names the grant that would allow
+them. The same rule applies to `take_thread_files` when a side thread reports
+back: by default the files wait in the thread until you write again. One
 table decides what a run with no one present may do
 ([ADR](docs/adr/one-permission-model.md)). With
 `[permissions] unattended = ["workspace"]`, a tick may change the files of its

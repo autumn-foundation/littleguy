@@ -86,7 +86,9 @@ fn note(
         String::new()
     } else {
         format!(
-            " It changed files: {}. take_thread_files brings them into your workspace.",
+            " It changed files: {}. The files stay in the thread. Use take_thread_files on \
+             this wake only if [permissions] unattended includes \"workspace\". Otherwise, wait \
+             until the owner writes again.",
             listed(changed)
         )
     };
@@ -190,6 +192,8 @@ mod tests {
         let text = note(id, "Docs", &done, None, &paths, false);
         assert!(text.contains("side thread #3 (Docs)"), "{text}");
         assert!(text.contains("f19 and 5 more"), "{text}");
+        assert!(text.contains("only if [permissions] unattended"), "{text}");
+        assert!(text.contains("until the owner writes again"), "{text}");
         assert!(text.ends_with("é…"), "{text}");
         let plain = note(
             id,

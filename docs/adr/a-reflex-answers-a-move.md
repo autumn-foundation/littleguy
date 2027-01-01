@@ -2,12 +2,13 @@
 
 ## Status
 
-Proposed, 2026-12-31. Mark asked whether littleguy has tool hooks, and
+Accepted, 2026-12-31. Steps 1 and 2 of the build order are built. Mark
+asked whether littleguy has tool hooks, and
 said "I don't just want to copy stuff". Then: "I love reflexes, we should
 put customizable reflexes into littleguy. That actually gets pretty cool
-with how skills work too?" Nothing here is built, except that the index
-thread builds the first built-in reflex now: a `grep` for a symbol also
-gets the answer of the shared index.
+with how skills work too?" The first built-in reflex is the index reflex
+(ADR `a-code-search-asks-the-index`): a `grep` for a symbol also gets the
+answer of the shared index.
 
 ## Context
 
@@ -135,13 +136,18 @@ symbol.
 - **One op in four is held back.** The reflex matches, stays silent and
   writes its row. The hash of the op and the reflex picks the arm, so a
   retry gets the same one.
+- **A held op does the same work.** The index reflex asks the index in a
+  held op too, and then drops the answer. So both groups wait as long,
+  and both count only the ops that had a text to give.
 - **`reflex_log`** in `memory.db` has one row per reflex and op: the arm,
-  the characters added, and whether the expected thing came within the
-  next ten calls. The daemon reads that from the transcript when the op
-  ends, with the same `moves` code. A row holds no text of the call.
+  the characters added, and how often the needless thing came later. For
+  the index reflex that is any later code search for a name in the op. The
+  wrapper counts it as it happens, so no code reads the transcript again.
+  An op counts one hour after its first match, when it is most likely
+  over. A row holds no text of the call.
 - **`reflex_verdict`** is a kernel with a Verus proof. It compares the two
-  shares. Under 20 held ops it says `measuring`. After that, a difference
-  of 10 points or more is `works`, and less is `quiet`.
+  shares. Under 20 ops in either group it says `measuring`. After that, a
+  difference of 10 points or more is `works`, and less is `quiet`.
 - **A quiet reflex stops speaking** when it is built in or comes from a
   skill. The page shows why, and the owner can turn it on again. A reflex
   of the owner never stops by itself. The page only shows its numbers.
@@ -198,8 +204,18 @@ first version. The engine stores the result, so a replay reads the same
 text and asks nothing again. The prompt prefix never changes, so the cache
 holds. The mask hides an old reflex with its result.
 
-The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
-`hold_out` (4, and 0 holds nothing back) and `off`, a list of names.
+The feature is `reflexes`, on by default. There is no config section. Each
+reflex has a switch in `memory.db`, on the Reflexes page and in
+`lg reflexes set`:
+
+| Switch | Effect |
+|---|---|
+| `measured` | The default. One op in four is held back, and a useless text goes quiet. Turning the switch here starts the numbers again from zero |
+| `always` | It speaks in each op, whatever its numbers. Nothing is held back |
+| `off` | It stays silent and asks nothing |
+
+A switch in the config would need an edit of a file and a reload, and a
+press on a page would have to write that file.
 
 ## Options
 
@@ -216,7 +232,7 @@ The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
 - A skill works in the middle of a task, and on a heartbeat. The gate does
   neither.
 - One time in four, a good reflex stays silent. That is the price of
-  knowing. An owner can set `hold_out = 0`.
+  knowing. An owner can turn the switch to `always`.
 - A rare reflex may stay at `measuring` for months. It keeps speaking.
 - With `[sandbox] approve = "untrusted"`, an index answer makes the next
   attended `run_code` wait for the owner. That follows from the label, as
@@ -226,13 +242,14 @@ The feature is `reflexes`, on by default. `[reflexes]` has `on` (true),
 
 ## Build order
 
-1. The index reflex, in its own PR (in work). Its reader of shell scripts
-   becomes the first part of `moves`.
-2. `moves`, the wrapper, `reflex_log`, the hold-out and `reflex_verdict`
-   with its proof. The index reflex moves onto them.
+1. The index reflex, in its own PR (built). Its reader of shell scripts is
+   the first part of `moves`.
+2. `reflex_log`, the hold-out, `reflex_verdict` with its proof, the switch
+   and the Reflexes page (built). The index reflex is measured with them.
 3. `reflexes.toml` in a skill, with the vet, the digests and
-   `propose_skill`. The try on the past.
-4. The owner form and the Reflexes page here, then in zerg.
+   `propose_skill`. The other moves, the wrapper around each tool, and the
+   try on the past.
+4. The owner form on the Reflexes page here, then the page in zerg.
 5. **Learned reflexes.** After the nightly reflection, code looks for a
    skill that runs loaded after the same kind of move, in three ops or
    more. It drafts the reflex for that skill. The draft goes through the

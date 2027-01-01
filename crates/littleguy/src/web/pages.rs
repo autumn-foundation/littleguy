@@ -36,6 +36,8 @@ mod find;
 #[cfg(feature = "lately")]
 mod lately;
 mod metaskill;
+#[cfg(feature = "reflexes")]
+mod reflexes;
 #[cfg(feature = "reversibility")]
 mod reversibility;
 #[cfg(feature = "rhythm")]
@@ -157,6 +159,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(brief_wait_routes())
     .chain(shelf_routes())
     .chain(reversibility_routes())
+    .chain(reflex_routes())
     .chain(sources_routes())
     .chain(thread_routes())
     .collect()
@@ -276,6 +279,18 @@ fn reversibility_routes() -> Vec<autumn_web::Route> {
 /// No Reversibility page in a build without reversibility.
 #[cfg(not(feature = "reversibility"))]
 const fn reversibility_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The routes of the Reflexes page (ADR `a-reflex-answers-a-move`).
+#[cfg(feature = "reflexes")]
+fn reflex_routes() -> Vec<autumn_web::Route> {
+    routes![reflexes::reflexes_page, reflexes::set_reflex]
+}
+
+/// No Reflexes page in a build without reflexes.
+#[cfg(not(feature = "reflexes"))]
+const fn reflex_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -724,7 +739,7 @@ struct ManageLink {
 }
 
 /// The read-only pages that Manage links to, in the order it shows them.
-const MANAGE_LINKS: [ManageLink; 9] = [
+const MANAGE_LINKS: [ManageLink; 10] = [
     ManageLink {
         on: cfg!(feature = "ahead"),
         heading: "Ahead",
@@ -766,6 +781,13 @@ const MANAGE_LINKS: [ManageLink; 9] = [
         href: "/sources",
         link: "What the assistant reads on the web",
         rest: ": each host that web_fetch read, the pages that came back thin, and whether a browser would help.",
+    },
+    ManageLink {
+        on: cfg!(feature = "reflexes"),
+        heading: "Reflexes",
+        href: "/reflexes",
+        link: "What the assistant gets unasked",
+        rest: ": each short text that joins the result of a tool call, whether it changes anything, and its switch.",
     },
     ManageLink {
         on: cfg!(feature = "reversibility"),

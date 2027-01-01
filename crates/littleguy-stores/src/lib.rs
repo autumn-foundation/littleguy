@@ -99,6 +99,8 @@ pub mod patches;
 pub mod plans;
 #[cfg(feature = "prompts")]
 pub mod prompt_evals;
+#[cfg(feature = "reflexes")]
+pub mod reflex_log;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
 pub mod runtime_reads;
@@ -147,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 56;
+pub const SCHEMA_VERSION: i64 = 57;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -629,6 +631,26 @@ CREATE TABLE IF NOT EXISTS change_reviews (
     at_ms   INTEGER NOT NULL,
     pr_url  TEXT
 );
+-- Version 57 (ADR `a-reflex-answers-a-move`): the ops that a reflex met,
+-- and the switches of the owner. `texts` counts what it said in the op, or
+-- would have said when it was held back. `later` counts the times that the
+-- thing came which the text should make needless.
+CREATE TABLE IF NOT EXISTS reflex_log (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms   INTEGER NOT NULL,
+    reflex  TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    run     TEXT NOT NULL,
+    held    INTEGER NOT NULL,
+    chars   INTEGER NOT NULL,
+    texts   INTEGER NOT NULL,
+    later   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (run, reflex, version)
+);
+CREATE TABLE IF NOT EXISTS reflex_switches (
+    reflex   TEXT PRIMARY KEY,
+    position TEXT NOT NULL
+);
 -- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
 CREATE TABLE IF NOT EXISTS verdicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -853,6 +875,7 @@ CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
 CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
 CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
 CREATE INDEX IF NOT EXISTS change_reviews_branch ON change_reviews (project, branch, id);
+CREATE INDEX IF NOT EXISTS reflex_log_reflex ON reflex_log (reflex, version, at_ms);
 CREATE INDEX IF NOT EXISTS verdicts_run ON verdicts (run_id, project);
 CREATE INDEX IF NOT EXISTS verdicts_project ON verdicts (project, id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
@@ -906,6 +929,8 @@ impl From<rusqlite::Error> for StoreError {
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
 /// `kept_jobs` is not copied for that reason too. A move then loses the
 /// alert of a job that runs at that moment.
+/// `reflex_log` and `reflex_switches` are not copied. Each search changes a
+/// row after the copy. A reflex is then measured again from zero.
 /// `note_marks` and `note_priors` are not copied. A prior only serves the
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The

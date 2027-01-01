@@ -3,6 +3,10 @@ use std::sync::Mutex;
 use autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;
 use autumn_harvest_agent::{ErrorKind, FnTool, RunId, ToolEffect};
 
+use littleguy_core::reflex_verdict::Switch;
+use littleguy_stores::SqliteStores;
+use littleguy_stores::reflex_log::SETTLE_MS;
+
 use super::index::{MOST_BYTES, TOOL};
 use super::*;
 use crate::guard::Untrusted;
@@ -121,11 +125,15 @@ struct Rig {
 }
 
 fn rig_with(fake: &Fake, inner: Arc<dyn Tool>) -> Rig {
+    measured_rig(fake, inner, Measure::new(None))
+}
+
+fn measured_rig(fake: &Fake, inner: Arc<dyn Tool>, measure: Measure) -> Rig {
     let mark = Arc::new(Untrusted::default());
     let index = Index::of(&[fake.tool(ToolEffect::ReadOnly)], &mark).unwrap();
     let projects = Arc::clone(&crate::projects::tests::rig(false).projects);
     Rig {
-        tool: Reflexed::wrap(inner, projects, Arc::new(index)),
+        tool: Reflexed::wrap(inner, projects, Arc::new(index), measure),
         mark,
     }
 }
@@ -203,6 +211,58 @@ async fn a_run_gets_one_answer_about_a_name() {
     assert!(rig.added("r1", "rg route_gate src").await.is_none());
     assert_eq!(fake.handles().len(), 2, "the second search asks nothing");
     assert!(rig.added("r2", "rg route_gate").await.is_some());
+}
+
+/// A held op asks the index, so it waits as the others do. But it gets no
+/// text and no mark, and the log counts it in its own arm.
+#[tokio::test]
+async fn a_held_op_gets_nothing_and_counts_apart() {
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    let fake = knows_pick();
+    let rig = measured_rig(
+        &fake,
+        code(Duration::ZERO, false),
+        Measure::new(Some(Arc::clone(&stores))),
+    );
+    let (shown, back) = measure::tests::runs(1, 1);
+    let texts = |run: &str| {
+        stores
+            .reflex_in_run(measure::NAME, measure::VERSION, run, 0)
+            .unwrap()
+            .1
+    };
+
+    assert!(rig.added(&back[0], "rg route_gate").await.is_none());
+    assert_eq!(fake.handles().len(), 2, "it asked");
+    assert!(!rig.mark.seen(), "no outside text reached the assistant");
+    assert_eq!(texts(&back[0]), 1);
+
+    // A name that the index does not know holds nothing back.
+    assert!(rig.added("r-other", "rg unknown_name").await.is_none());
+    assert_eq!(texts("r-other"), 0);
+
+    let text = rig.added(&shown[0], "rg route_gate").await.unwrap();
+    assert!(rig.mark.seen());
+    // The second search for a name comes after the text of the first one.
+    rig.added(&shown[0], "rg route_gate src").await;
+    let settled = jiff::Timestamp::now().as_millisecond() + SETTLE_MS;
+    let standing = stores
+        .reflex_standing(measure::NAME, measure::VERSION, settled)
+        .unwrap();
+    assert_eq!(standing.chars, text.chars().count() as u64);
+    assert_eq!((standing.arms.shown, standing.arms.shown_did), (1, 0));
+    assert_eq!((standing.arms.held, standing.arms.held_did), (1, 1));
+}
+
+#[tokio::test]
+async fn a_reflex_that_is_off_asks_nothing() {
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    stores.set_reflex(measure::NAME, Switch::Off).unwrap();
+    let fake = knows_pick();
+    let measure = Measure::new(Some(stores));
+    let rig = measured_rig(&fake, code(Duration::ZERO, false), measure);
+    assert!(rig.added("r1", "rg route_gate").await.is_none());
+    assert_eq!(fake.handles(), [""; 0]);
 }
 
 #[tokio::test]

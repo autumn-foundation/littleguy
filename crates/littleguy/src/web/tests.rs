@@ -1735,6 +1735,41 @@ async fn the_rhythm_page_shows_a_week_of_hours() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
 }
 
+/// Only the owner reads the reflexes and turns a switch (ADR
+/// `a-reflex-answers-a-move`).
+#[cfg(feature = "reflexes")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reflexes_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/reflexes").send().await.assert_status(401);
+    let token = sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/reflexes\"]", 1);
+    let page = rig.client.get("/reflexes").send().await;
+    page.assert_status(200);
+    let built = usize::from(cfg!(feature = "index-reflex"));
+    page.assert_selector_count("main#reflexes section[data-reflex]", built);
+    page.assert_selector_count("main#reflexes p.empty", 1 - built);
+
+    let form = "name=index&switch=always";
+    let forged = rig.client.post("/reflexes").form(form).send().await;
+    forged.assert_status(403);
+    let set = |form: &'static str| {
+        rig.client
+            .post("/reflexes")
+            .header("X-CSRF-Token", &token)
+            .form(form)
+            .send()
+    };
+    let unknown = set("name=gone&switch=always").await;
+    unknown.assert_status(200);
+    unknown.assert_selector_count("p.error", 1);
+    let pressed = set(form).await;
+    pressed.assert_status(200);
+    pressed.assert_selector_count("section[data-switch=\"always\"]", built);
+    pressed.assert_selector_count("p.error", 1 - built);
+}
+
 #[cfg(feature = "reversibility")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reversibility_page_answers_the_owner() {
@@ -3843,8 +3878,7 @@ const QUERY: &str = "open=1&page=1&asks=1&before=1&key=x&turns=1&tail=1&kept=1&h
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str =
-    "text=x&title=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
+const FORM: &str = "text=x&title=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x&switch=off";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

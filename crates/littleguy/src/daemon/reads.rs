@@ -533,7 +533,7 @@ impl View {
     }
 
     /// The look-ahead list, the look-back list, the shelf, the
-    /// reversibility counters or the sources, for a request of one of
+    /// reversibility counters, the reflexes or the sources, for a request of one of
     /// them. `None` for any other request, and for a state that the
     /// snapshot cannot give.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
@@ -543,6 +543,7 @@ impl View {
             Request::Shelf { days } => Some(self.shelf(*days)),
             Request::Reversibility => self.reversibility(),
             Request::Sources { days } => Some(self.sources(*days)),
+            Request::Reflexes => Some(super::reflex_list(self.stores.as_deref())),
             _ => None,
         }
     }
@@ -655,6 +656,7 @@ impl View {
             | Request::Lately { .. }
             | Request::Shelf { .. }
             | Request::Reversibility
+            | Request::Reflexes
             | Request::Sources { .. } => {
                 return self.looks(request);
             }

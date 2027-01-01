@@ -995,6 +995,26 @@ async fn held_probe(dir: &std::path::Path) -> (Daemon, Arc<Scripted>) {
     (daemon, model)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_the_held_call_after_clear_still_leaves_one_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _model) = held_probe(dir.path()).await;
+    let answer = Request::Reconcile {
+        id: 1,
+        happened: Happened::Clear,
+    };
+    daemon.handle_request(UID, answer).await;
+    let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(reply_text(&end), "Done.");
+    daemon
+        .handle_request(UID, request("u-3", "read again"))
+        .await;
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.id, 2);
+    assert!(entry.happened.is_empty());
+    assert!(entry.text.contains("until you approve"), "{}", entry.text);
+}
+
 /// A denial does not consume the approval after a clear (#839).
 #[tokio::test(flavor = "multi_thread")]
 async fn clearing_an_outcome_still_needs_one_approval() {

@@ -764,12 +764,14 @@ async fn a_diagnosis_retries_an_outage_but_ends_on_a_window_refusal() {
     assert_eq!(stores.next_prompt_run().unwrap().unwrap().id, id);
     *script.failure.lock().unwrap() = Some(littleguy_models::windows::refusal(
         400,
-        "context_length_exceeded",
+        "context_length_exceeded private-detail",
         ErrorKind::Provider,
     ));
     let run = drive(&stores, &settings(), Some(&mind), &trials).await;
     assert_eq!(run.state, "unmeasured");
-    assert!(run.note.unwrap().contains("window_full"));
+    let note = run.note.unwrap();
+    assert!(note.contains("window_full"));
+    assert!(!note.contains("private-detail"));
     assert_eq!(script.requests().len(), 2);
     assert!(stores.next_prompt_run().unwrap().is_none());
 }

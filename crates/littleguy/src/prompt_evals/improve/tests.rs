@@ -508,7 +508,7 @@ async fn a_refused_skill_diagnosis_releases_the_waiting_prompt_run() {
     let (mind, script) = crate::refine::tests::refine(&[]);
     *script.failure.lock().unwrap() = Some(AgentError::new(
         ErrorKind::Provider,
-        "HTTP 400: bad request",
+        "HTTP 400: bad request private-detail",
     ));
     let result = pass(
         &home.stores,
@@ -523,6 +523,8 @@ async fn a_refused_skill_diagnosis_releases_the_waiting_prompt_run() {
     assert_eq!(result, Pass::Ended);
     let run = home.stores.prompt_run(first).unwrap().unwrap();
     assert_eq!(run.state, "unmeasured");
-    assert!(run.note.unwrap().contains("diagnosis"));
+    let note = run.note.unwrap();
+    assert!(note.contains("diagnosis"));
+    assert!(!note.contains("private-detail"));
     assert_eq!(home.stores.next_prompt_run().unwrap().unwrap().id, next);
 }

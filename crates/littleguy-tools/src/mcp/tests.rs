@@ -582,8 +582,8 @@ async fn a_prompt_server_replaces_its_saved_list() {
     )
     .await;
     assert!(found.failed.is_empty() && found.remembered.is_empty());
-    assert!(!found.tools.is_empty());
-    assert!(!known.get(&up).unwrap().is_empty());
+    assert_eq!(found.tools.len(), testing::TOOLS.len());
+    assert_eq!(known.get(&up).unwrap().len(), testing::TOOLS.len());
 }
 
 /// The call of a remembered tool opens the connection by itself.
@@ -655,7 +655,8 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
     let none = McpMeta::default();
     let (url, _listener) = silent().await;
     let server = http(&url, None);
-    let took = |start: tokio::time::Instant| start.elapsed().as_secs() / CONNECT_TIMEOUT.as_secs();
+    let attempts =
+        |start: tokio::time::Instant| start.elapsed().as_secs() / CONNECT_TIMEOUT.as_secs();
     let mut known = Listings::default();
     let start = tokio::time::Instant::now();
     let found = connect_known(std::slice::from_ref(&server), &vars(&[]), &none, &mut known).await;
@@ -663,7 +664,7 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
         found.failed.as_slice(),
         [(_, McpError::Timeout(_))]
     ));
-    assert_eq!(took(start), u64::from(LIST_TRIES));
+    assert_eq!(attempts(start), u64::from(LIST_TRIES));
 
     let tool: ListedTool =
         serde_json::from_value(json!({"name": "echo", "inputSchema": {"type": "object"}})).unwrap();

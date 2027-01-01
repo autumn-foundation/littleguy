@@ -50,15 +50,13 @@ pub fn followed(root: PathBuf, codecs: PayloadCodecs, newest: Arc<Newest>) -> Wo
     WorkspaceStore::new(Arc::new(Followed { inner, newest }), codecs)
 }
 
-/// Whether the harness may save a snapshot now.
-///
-/// The engine deletes the older snapshots of a scope only after a save. So
-/// a held save also keeps each older snapshot.
+/// Hold both saves and retention: a resumed op may already have saved
+/// its snapshot before the hold took effect.
 #[derive(Debug, Default)]
 pub struct Hold(AtomicBool);
 
 impl Hold {
-    /// Stops each save, or lets it run.
+    /// Stops writes and deletions, or lets them run.
     pub fn set(&self, held: bool) {
         self.0.store(held, Ordering::Release);
     }
@@ -112,6 +110,9 @@ impl WorkspaceBlobs for Holdable {
         scope: &'a str,
         digest: &'a str,
     ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        if self.hold.0.load(Ordering::Acquire) {
+            return Box::pin(async { Err(AgentError::new(ErrorKind::Tool, HELD)) });
+        }
         self.inner.delete(scope, digest)
     }
 }
@@ -324,9 +325,9 @@ pub async fn bring(
     Ok(copied)
 }
 
-/// The newest generation under `root` of a snapshot that `ours` does not
-/// find, for an assistant whose state names no head. `None` means that no
-/// snapshot is of another database.
+/// The newest generation to spare. With a head, keep every other key:
+/// even an identical digest at another generation can serve another
+/// database. Without a head, consult the run as before.
 ///
 /// # Errors
 ///
@@ -334,11 +335,18 @@ pub async fn bring(
 pub async fn foreign(
     root: &Path,
     scope: &str,
+    head: Option<&WorkspaceRef>,
     ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
 ) -> Result<Option<u64>, AgentError> {
     let keys = DirWorkspaceBlobs::new(root.to_path_buf())
         .list(scope)
         .await?;
+    if let Some(head) = head {
+        return Ok(snapshots(&keys)
+            .filter(|&(generation, digest)| generation != head.generation || digest != head.digest)
+            .map(|(generation, _)| generation)
+            .max());
+    }
     let all = digests(&keys, 0);
     if all.is_empty() {
         return Ok(None);
@@ -352,7 +360,7 @@ pub async fn foreign(
 
 /// Copies each snapshot of `scope` in `store` to a store under `aside`,
 /// with the same layout. Returns how many it copied. A snapshot that
-/// `aside` holds already stays as it is.
+/// `aside` holds already must load with the expected digest.
 ///
 /// # Errors
 ///
@@ -361,12 +369,24 @@ pub async fn copy_aside(
     store: &WorkspaceStore,
     scope: &str,
     aside: PathBuf,
+    codecs: PayloadCodecs,
 ) -> Result<usize, AgentError> {
+    let backup = reader(aside.clone(), codecs);
     let target = DirWorkspaceBlobs::new(aside);
     let held = target.list(scope).await?;
     let mut copied = 0;
     for key in store.blobs().list(scope).await? {
-        if snapshot_key(&key).is_none() || held.contains(&key) {
+        let Some((generation, digest)) = snapshot_key(&key) else {
+            continue;
+        };
+        if held.contains(&key) {
+            backup
+                .load(&WorkspaceMount {
+                    scope: scope.to_owned(),
+                    head: Some(at(generation, digest)),
+                    generation: 0,
+                })
+                .await?;
             continue;
         }
         if let Some(bytes) = store.blobs().get(scope, &key).await? {

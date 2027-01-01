@@ -388,6 +388,36 @@ async fn a_copy_that_a_stop_cut_goes_on_at_the_next_start() {
 }
 
 #[tokio::test]
+async fn the_head_alone_needs_no_read_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = saved(dir.path(), 1, "a.md").await;
+    let found = foreign(dir.path(), SCOPE, Some(&head), &|_| panic!("read the run")).await;
+    assert_eq!(found.unwrap(), None);
+}
+
+#[tokio::test]
+async fn only_the_exact_head_key_is_exempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = saved(dir.path(), 3, "a.md").await;
+    saved(dir.path(), 1, "b.md").await;
+    let no_read = |_: &BTreeSet<String>| panic!("read the run");
+    assert_eq!(
+        foreign(dir.path(), SCOPE, Some(&head), &no_read)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let equal = saved(dir.path(), 2, "a.md").await;
+    assert_eq!(equal.digest, head.digest);
+    assert_eq!(
+        foreign(dir.path(), SCOPE, Some(&head), &no_read)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+}
+
+#[tokio::test]
 async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
     let dir = tempfile::tempdir().unwrap();
     let head = saved(dir.path(), 1, "a.md").await;
@@ -397,8 +427,11 @@ async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
     let none = |_: &BTreeSet<String>| Ok(BTreeSet::new());
     let fails =
         |_: &BTreeSet<String>| Err(AgentError::new(autumn_harvest_agent::ErrorKind::Tool, "no"));
-    assert_eq!(foreign(dir.path(), SCOPE, &all).await.unwrap(), None);
-    assert_eq!(foreign(dir.path(), SCOPE, &none).await.unwrap(), Some(2));
+    assert_eq!(foreign(dir.path(), SCOPE, None, &all).await.unwrap(), None);
+    assert_eq!(
+        foreign(dir.path(), SCOPE, None, &none).await.unwrap(),
+        Some(2)
+    );
 
     assert!(!find(&store, SCOPE, &head, &none).await.unwrap().lost);
     store.blobs().delete(SCOPE, &head.key()).await.unwrap();
@@ -407,4 +440,38 @@ async fn a_newer_snapshot_of_another_database_does_not_hide_a_loss() {
     assert!(found.lost && found.others, "{found:?}");
     assert!(find(&store, SCOPE, &head, &fails).await.is_err());
     assert!(!find(&store, SCOPE, &newer, &none).await.unwrap().lost);
+}
+
+#[tokio::test]
+async fn a_hold_stops_retention_after_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = saved(dir.path(), 1, "tea.md").await;
+    let hold = Arc::new(Hold::default());
+    let source = store(dir.path().to_owned(), PayloadCodecs::default());
+    let guarded = holdable(&source, PayloadCodecs::default(), Arc::clone(&hold));
+    hold.set(true);
+    assert!(guarded.blobs().delete(SCOPE, &head.key()).await.is_err());
+    source.load(&mount(&head)).await.unwrap();
+    hold.set(false);
+    assert!(guarded.blobs().delete(SCOPE, &head.key()).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_truncated_backup_does_not_count_as_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let aside = tempfile::tempdir().unwrap();
+    saved(dir.path(), 1, "tea.md").await;
+    let source = reader(dir.path().to_owned(), PayloadCodecs::default());
+    let copy = || {
+        copy_aside(
+            &source,
+            SCOPE,
+            aside.path().to_owned(),
+            PayloadCodecs::default(),
+        )
+    };
+    assert_eq!(copy().await.unwrap(), 1);
+    assert_eq!(copy().await.unwrap(), 0);
+    std::fs::write(snapshot(aside.path()), "cut").unwrap();
+    assert!(copy().await.is_err());
 }

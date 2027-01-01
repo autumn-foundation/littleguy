@@ -61,10 +61,11 @@ async fn keep_aside(
     scope: &str,
     folder: &Path,
     generation: u64,
+    codecs: PayloadCodecs,
 ) -> Result<()> {
     let aside = crate::tools::workspace_aside(folder, generation);
     crate::paths::private_folder(&aside)?;
-    let copied = crate::workspace_blobs::copy_aside(store, scope, aside.clone())
+    let copied = crate::workspace_blobs::copy_aside(store, scope, aside.clone(), codecs)
         .await
         .context("keeping the other snapshots of the workspace")?;
     if copied > 0 {
@@ -101,18 +102,22 @@ async fn bring_workspace(
 }
 
 /// Copies the files of another database in the folder of `db` aside. The
-/// first write of an assistant with no head deletes each older snapshot. One
+/// next write deletes older snapshots, even when we have a head. One
 /// that its run did not record can be the only copy of those files.
 async fn spare_others(
     db: &Path,
     scope: &str,
+    head: Option<&WorkspaceRef>,
     codecs: PayloadCodecs,
     ours: &(impl Fn(&BTreeSet<String>) -> Result<BTreeSet<String>, AgentError> + Sync),
 ) -> Result<()> {
     let folder = crate::tools::workspace_for(db);
-    if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, ours).await? {
-        let store = crate::workspace_blobs::reader(folder.clone(), codecs);
-        keep_aside(&store, scope, &folder, newest).await?;
+    if let Some(newest) = crate::workspace_blobs::foreign(&folder, scope, head, ours).await? {
+        let store = crate::workspace_blobs::reader(folder.clone(), codecs.clone());
+        // A lost head triggers another copy before reset. Use the same
+        // folder so that copy skips the snapshots already kept here.
+        let generation = head.map_or(newest, |h| h.generation);
+        keep_aside(&store, scope, &folder, generation, codecs).await?;
     }
     Ok(())
 }
@@ -149,16 +154,14 @@ impl Daemon {
             if alone {
                 return true;
             }
-            if known.head.is_none() {
-                let spared = spare_others(&db, &scope, codecs, &ours).await;
-                hold.set(spared.is_err());
-                if let Err(error) = spared {
-                    tracing::error!(
-                        error = %format!("{error:#}"),
-                        "the workspace files of another database have no copy, so the \
-                         workspace takes no write"
-                    );
-                }
+            let spared = spare_others(&db, &scope, known.head, codecs, &ours).await;
+            hold.set(spared.is_err());
+            if let Err(error) = spared {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "the workspace files of another database have no copy, so the \
+                     workspace takes no write"
+                );
             }
             let looked = bring_workspace(&db, &scope, known, &ours).await;
             if let Err(error) = &looked {
@@ -259,7 +262,14 @@ impl Daemon {
             return Ok(false);
         }
         if found.others {
-            keep_aside(&store, &scope, &folder, head.generation).await?;
+            keep_aside(
+                &store,
+                &scope,
+                &folder,
+                head.generation,
+                self.kit.keys.workspace_codecs(),
+            )
+            .await?;
         }
         // One loss of one head clears once, also when a start dies here.
         let key = format!("workspace-lost:{}", head.key());

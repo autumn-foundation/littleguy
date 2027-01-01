@@ -1494,8 +1494,9 @@ the op, as the first tick of
   that `--timeout` or a signal cut in a model call is not lost on a kept
   `--db`: the next task there finishes it first. That takes time, which
   counts toward the `--timeout` of the next task, and tokens. Two databases
-  in one folder keep their own conversation and workspace files. They share
-  the memory, the pairings and the house keys of that folder.
+  in one folder keep separate main chats and workspace files. They share
+  memory, pairings, house keys and side threads, including the full text of
+  those threads. Use separate folders to keep them apart.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -1508,8 +1509,9 @@ the op, as the first tick of
   task waits, writes no file. A trajectory that is not written says why
   on stderr and does not change the exit status.
 - **Output.** The answer goes to stdout. The log goes to stderr, and its
-  last line sums the op up: how it stopped, the tool rounds, the tokens
-  and the time.
+  last line shows how the task stopped and how long it took. Tool rounds
+  and tokens are totals for the assistant. On a kept `--db`, they include
+  earlier tasks.
 - **Exit status.** `0` when the op completed with an answer. `1` when it
   did not: no answer, an error of the model, an early stop such as
   `--max-steps` (the part of the answer still goes to stdout: the last

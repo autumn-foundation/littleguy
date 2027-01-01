@@ -125,11 +125,12 @@ async fn an_older_snapshot_is_kept_beside_the_cleared_workspace() {
     daemon.tick().await.unwrap();
     assert_eq!(paths(&mut daemon).await, Ok(Vec::new()));
     assert!(!first.exists(), "the reset cleared the workspace");
-    let kept = std::fs::read_dir(dir.path())
+    let mut backups = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.to_string_lossy().contains("workspace.before-"))
-        .unwrap();
+        .filter(|path| path.to_string_lossy().contains("workspace.before-"));
+    let kept = backups.next().unwrap();
+    assert!(backups.next().is_none(), "recovery needs just one backup");
     let scope = first.parent().unwrap().file_name().unwrap();
     assert!(kept.join(scope).join(first.file_name().unwrap()).exists());
 }
@@ -370,6 +371,41 @@ async fn no_write_runs_before_the_files_of_another_database_have_a_copy() {
 
     std::fs::remove_file(&in_the_way).unwrap();
     save(&mut started(&home).await, "w-4", "c.md").await;
+    assert_eq!(
+        paths(&mut started(&other).await).await,
+        Ok(vec![String::from("b.md")])
+    );
+}
+
+/// Overlapping first writes before the upgrade left both snapshots in
+/// `workspace/`. Start `lg.db` first, before the other can claim its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_with_a_head_spares_the_other_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let [home, other] = ["lg.db", "one.db"].map(|name| dir.path().join(name));
+    save(&mut open(&home), "w-1", "a.md").await;
+    save(&mut open(&other), "w-2", "b.md").await;
+    let foreign = snapshot(&other);
+    let head = snapshot(&home);
+    let shared = head.with_file_name(foreign.file_name().unwrap());
+    std::fs::rename(&foreign, &shared).unwrap();
+    let name = head.file_name().unwrap().to_str().unwrap();
+    let generation = u64::from_str_radix(&name[..16], 16).unwrap();
+    let blocked = crate::tools::workspace_aside(&crate::tools::workspace_for(&home), generation);
+    std::fs::write(&blocked, "in the way").unwrap();
+    started(&home)
+        .await
+        .handle_request(UID, request("w-3", "save blocked.md tea"))
+        .await;
+    assert!(head.is_file() && shared.is_file());
+    std::fs::remove_file(blocked).unwrap();
+
+    save(&mut started(&home).await, "w-4", "c.md").await;
+    assert_eq!(
+        paths(&mut started(&home).await).await,
+        Ok(vec![String::from("a.md"), String::from("c.md")])
+    );
+    assert!(!shared.exists());
     assert_eq!(
         paths(&mut started(&other).await).await,
         Ok(vec![String::from("b.md")])

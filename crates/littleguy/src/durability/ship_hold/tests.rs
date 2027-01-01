@@ -87,3 +87,24 @@ fn the_details_of_a_fleet_tell_a_failed_ship() {
         json!({"failing": 0, "generations": {"failing": 1}})
     )));
 }
+
+/// The agent `harvest` on 2027-01-01: a ship hung through six short wakes,
+/// so 12 KB waited for 110 minutes and no ship counted as failed.
+#[test]
+fn a_write_that_waits_with_no_failed_ship_is_behind() {
+    let details = |pending: u64, lag: u64| -> HashMap<String, Value> {
+        serde_json::from_value(json!({
+            "databases": 1, "failing": 0, "pending_bytes": pending, "worst_lag_seconds": lag,
+        }))
+        .expect("an object")
+    };
+    assert!(!failing(&details(12_360, 3_726)));
+    assert!(behind(&details(12_360, 3_726)));
+    assert!(!behind(&details(12_360, 5)), "the next ship is on its way");
+    assert!(
+        !behind(&details(0, 3_726)),
+        "an idle file waits for nothing"
+    );
+    assert!(!behind(&details(32, 3_726)), "a WAL header is no write");
+    assert!(!behind(&HashMap::new()));
+}

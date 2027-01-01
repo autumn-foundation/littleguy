@@ -475,6 +475,11 @@ async fn the_owner_lists_and_declines_a_patch() {
         .unwrap();
     assert_eq!(read["status"], "declined");
     assert_eq!(read["reason"], "not yet");
+    for input in [json!({"id": id + 1}), json!({"id": "x"})] {
+        let error = rig.call("read_patch", input, "c3").await.unwrap_err();
+        let kind = error.kind();
+        assert_eq!(kind, autumn_harvest_agent::ErrorKind::Refused, "{error}");
+    }
 }
 
 // Issue 141: the tool refuses a field of the wrong type. It does not drop

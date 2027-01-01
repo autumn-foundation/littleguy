@@ -39,7 +39,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::sandbox::{model_view, tool_error};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
-use littleguy_core::refusal::as_refusal;
+use littleguy_core::refusal::{as_refusal, refused};
 use littleguy_core::script_name::{MAX_SCRIPT_NAME, is_script_name};
 use littleguy_core::script_usage::{self, Usage};
 use littleguy_core::{Config, call_key};
@@ -1242,7 +1242,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         move |input| {
             let scripts = Arc::clone(&read);
             async move {
-                let name = text(&input, "name")?.trim();
+                let name = text(&input, "name").map_err(as_refusal)?.trim();
                 let accepted = scripts.stores.script(name)?;
                 let draft = scripts
                     .stores
@@ -1250,7 +1250,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     .into_iter()
                     .find(|draft| draft.name == name);
                 if accepted.is_none() && draft.is_none() {
-                    return Err(refuse(format!("no script or draft is named `{name}`")));
+                    return Err(refused(format!("no script or draft is named `{name}`")));
                 }
                 let accepted = accepted.map(|script| {
                     json!({

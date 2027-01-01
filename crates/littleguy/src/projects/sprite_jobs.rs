@@ -561,7 +561,7 @@ impl Remote {
                     work.live.send_replace(tail(&seen.tail).0);
                 }
                 Err(error) if may_pass(&error) && answered.elapsed() < self.pace.give_up => {
-                    tracing::warn!(project = %name, %error, "a poll of a job failed");
+                    tracing::warn!(job = %work.id, project = %name, %error, "a poll of a job failed");
                 }
                 Err(error) => {
                     let mut ended = failed(zerg_failed(&self.project, &error).message());

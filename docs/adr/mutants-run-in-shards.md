@@ -229,6 +229,26 @@ shard also takes all of those in its files. A shard of 8 on
   of one line.
 - **A name with no line gives no diff.** The step then runs as before.
 
+## Amendment: a later run remembers the build that fits
+
+2027-01-01. Three runs in a row on one branch of `autumn-harvest` each
+started with two compilers and the whole build. Each one took the memory of
+the project Sprite twice before it built without default features. That cost
+about 20 minutes a run, and two of the three lost the Sprite once. A lost
+Sprite also ends the jobs of the agent.
+
+- **`lg` keeps the build that fits for each project.** The next run starts
+  with it.
+- **It forgets after a day.** A build of the agent can be what took the
+  memory, and a small build measures less. So the whole build gets another
+  try.
+- **A new commit still starts the measure again.** The old outcomes belong to
+  other code and other tests. The log now says that a new commit superseded
+  the run, and how far it was. Before, the run only went silent.
+- **A build that fitted before does not "need more memory".** Both such
+  failures happened while a job of the agent ran on the same Sprite. The
+  reason now says that another build probably ran beside it.
+
 ## Amendment: only a run with no gain wakes the agent
 
 2026-12-29. Mark: the littleguy does not need to read the verdict, because

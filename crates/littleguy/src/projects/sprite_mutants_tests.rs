@@ -515,12 +515,19 @@ async fn a_build_without_the_tests_of_the_branch_is_refused() {
     };
     assert!(why.contains("in this build"), "{why}");
     // A test with cases runs each one.
-    steps.arm(&run, "k:2", step(&many), &|| true).await.unwrap();
+    let whole = steps.arm(&run, "k:2", step(&many), &|| true).await;
+    let whole = whole.unwrap();
+    assert!(!whole.absent, "{whole:?}");
     let found = std::fs::read_to_string(folder(&fake).join("out-new/found")).unwrap();
     assert_eq!(
         found,
         "calc::tests::many::case_1\ncalc::tests::many::case_2\n"
     );
+    // One of two tests is there. The report says that the other one is not.
+    let both = [&many[..], &hidden[..]].concat();
+    let part = steps.arm(&run, "k:3", step(&both), &|| true).await;
+    let part = part.unwrap();
+    assert!(part.absent, "{part:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

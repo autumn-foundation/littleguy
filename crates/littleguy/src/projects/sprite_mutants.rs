@@ -85,6 +85,9 @@ const NO_BUILD: i32 = 95;
 /// The end of a script whose build has none of the tests.
 const NO_TEST: i32 = 96;
 
+/// The last line of a script whose build has only a part of the tests.
+const ABSENT: &str = "lg-mutants: some tests of the branch are not in this build";
+
 /// Where the kernel says how much memory is free.
 const MEMINFO: &str = "/proc/meminfo";
 
@@ -169,9 +172,11 @@ pick=()
 while IFS= read -r word; do pick+=("$word"); done <"$out/target"
 [ "$small" -eq 0 ] || pick+=(--no-default-features)
 cargo test "${pick[@]}" -- --list >"$out/all" || exit 95
-awk '
+: >"$out/absent"
+awk -v absent="$out/absent" '
   NR == FNR { if (sub(/: test$/, "")) path[++n] = $0; next }
   {
+    hit = 0
     for (i = 1; i <= n; i++) {
       count = split(path[i], part, "::")
       # A test with cases, such as one of rstest, is a module of them.
@@ -179,8 +184,9 @@ awk '
       if (!at) continue
       good = $2 && (at == 1 || (at == 2 && part[1] == "tests"))
       for (j = 1; j < at; j++) if (part[j] == $1 || part[j] == $1 "_tests") good = 1
-      if (good) print path[i]
+      if (good) { print path[i]; hit = 1 }
     }
+    if (!hit) print $3 >>absent
   }
 ' "$out/all" "$out/tests" | grep -E '^[A-Za-z0-9_:]+$' | sort -u >"$out/found"
 [ -s "$out/found" ] || { echo "no test of the branch is in this build" >&2; exit 96; }
@@ -319,6 +325,7 @@ if [ -n "$full" ]; then
   echo "the build took the memory of the project Sprite: $full"
   exit 94
 fi
+[ ! -s "$out/absent" ] || echo "$absent"
 [ -z "$late" ] || exit 91
 exit "$code"
 "#;
@@ -614,7 +621,7 @@ impl SpriteShards {
             .fold(String::new(), |text, word| format!("{text}{word}\n"));
         let code = format!(
             "lock_secs={LOCK_SECS} arm={} tree={} limit={} jobs={} threads={} small={} \
-             until_kill={} tests={} target={} find={} \
+             until_kill={} absent='{ABSENT}' tests={} target={} find={} \
              lines={} meminfo={} config={config}\n{HEAD}{ARM}",
             step.arm.name(),
             commit(step.tree)?,
@@ -639,6 +646,7 @@ impl SpriteShards {
             )
             .await?;
         let tail = last_lines(&seen.tail);
+        let absent = seen.tail.trim_end().ends_with(ABSENT);
         let cut = match seen.exit {
             Some(LATE) => true,
             Some(UNPREPARED) => return Err(StepError::Unprepared),
@@ -675,13 +683,14 @@ impl SpriteShards {
             };
             return Ok(ArmReport {
                 cut: true,
+                absent,
                 ..mutant_plan::parse_outcomes(&text).unwrap_or_default()
             });
         }
         let report = mutant_plan::parse_gate_outcomes(&read?)
             .map_err(|error| StepError::Failed(error.to_string()))?;
         if report.baseline_ok {
-            Ok(report)
+            Ok(ArmReport { absent, ..report })
         } else {
             Err(StepError::Baseline(tail))
         }

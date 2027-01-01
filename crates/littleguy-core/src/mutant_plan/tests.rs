@@ -266,6 +266,7 @@ fn report(baseline_ok: bool, rows: &[(&str, Outcome)]) -> ArmReport {
     ArmReport {
         baseline_ok,
         cut: false,
+        absent: false,
         mutants: rows.iter().map(|(n, o)| ((*n).to_owned(), *o)).collect(),
     }
 }

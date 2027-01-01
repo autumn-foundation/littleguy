@@ -187,6 +187,7 @@ fn all(names: &[String], of: impl Fn(&str) -> Outcome) -> ArmReport {
         baseline_ok: true,
         mutants: names.iter().map(|n| (n.clone(), of(n))).collect(),
         cut: false,
+        absent: false,
     }
 }
 
@@ -437,6 +438,33 @@ async fn a_branch_that_only_edits_a_test_must_lose_no_kill() {
     });
     let run = end_of(&steps).await;
     assert_eq!((run.verdict.as_deref(), run.lost), (Some("no_gain"), 3));
+}
+
+/// The test that the build leaves out could catch what the other ones miss.
+#[tokio::test]
+async fn a_build_without_one_of_the_tests_says_no_no_gain() {
+    let partial = |good: fn(Arm, &[String]) -> ArmReport| {
+        Fake::new(names(3), move |arm, names| {
+            let absent = arm == Arm::New;
+            Ok(ArmReport {
+                absent,
+                ..good(arm, names)
+            })
+        })
+    };
+    let run = end_of(&partial(misses)).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+    assert!(run.reason.contains("not in this build"), "{run:?}");
+    let run = end_of(&partial(gains)).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    let loses = |arm, names: &[String]| {
+        all(names, |_| match arm {
+            Arm::Old => Outcome::Caught,
+            Arm::New => Outcome::Missed,
+        })
+    };
+    let run = end_of(&partial(loses)).await;
+    assert_eq!(run.verdict.as_deref(), Some("no_gain"), "{run:?}");
 }
 
 /// An upgrade can come in the middle of a run that measured all the tests.

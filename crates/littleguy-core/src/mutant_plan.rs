@@ -353,6 +353,9 @@ pub struct ArmReport {
     pub mutants: BTreeMap<String, Outcome>,
     /// Whether the clock stopped the arm before its last mutant.
     pub cut: bool,
+    /// Whether the build had only a part of the tests to run.
+    #[serde(default)]
+    pub absent: bool,
 }
 
 /// The outcome of a summary of `cargo mutants`, or `None` for another one.

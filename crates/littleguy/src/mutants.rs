@@ -616,6 +616,7 @@ impl Progress {
             }
         });
         self.new.baseline_ok = true;
+        self.new.absent |= report.absent;
         if none_ran {
             return;
         }
@@ -680,6 +681,13 @@ fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
         (Verdict::Unmeasured, reason)
     } else if progress.small && judged.verdict == Verdict::Unmeasured {
         let reason = format!("{ran} mutants ran, and none of them shows a gain that counts");
+        (Verdict::Unmeasured, reason)
+    } else if progress.new.absent && judged.lost == 0 && judged.gained == 0 {
+        // The test that did not run could show the gain.
+        let reason = format!(
+            "{ran} mutants ran, and none of them shows a gain. Some tests that the branch adds \
+             or edits are not in this build, probably behind a feature that it leaves out"
+        );
         (Verdict::Unmeasured, reason)
     } else if !progress.adds() && judged.lost == 0 && judged.gained == 0 {
         // An edit of a test, such as a new fixture field, must lose no kill.

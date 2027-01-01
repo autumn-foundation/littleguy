@@ -44,6 +44,8 @@ fault?
 - **A branch that writes no test has no run to do.** It ends as unmeasured.
 - **A test that the build does not have is no failure.** A test behind a
   feature that the small build leaves out ends the run as unmeasured.
+  When the build has only a part of the tests, a gain or a lost kill still
+  counts, and no gain becomes unmeasured.
 
 ## Measured
 

@@ -1,5 +1,5 @@
 //! Fills `memory.db` with the reflex log of a long-lived agent, for
-//! `cargo xtask profile sql --reflexes` (ADR `sql-profiling`).
+//! `cargo xtask profile reflexes` (ADR `sql-profiling`).
 //!
 //! `cargo run -p littleguy-stores --features reflexes --example
 //! reflexes_fixture -- <memory.db> <days>`

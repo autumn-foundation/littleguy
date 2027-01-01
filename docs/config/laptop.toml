@@ -57,6 +57,12 @@ unattended = ["workspace"]
 
 [skills]
 
+[[reflex]]
+name = "build-fails"
+when = { move = "fails", command = "make *" }
+then = { say = "Read the first error, not the last one." }
+expect = { move = "edits" }
+
 [reversibility]
 mode = "shadow"
 
@@ -65,12 +71,6 @@ backend = "host"
 network = true
 
 [jobs]
-
-[[reflex]]
-name = "notes-first"
-when = { move = "searches", symbol = false }
-then = { say = "An earlier task may have a note on this. Look with search_notes." }
-expect = { move = "calls", tool = "search_notes" }
 
 [disk]
 

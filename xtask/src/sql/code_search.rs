@@ -1,4 +1,4 @@
-//! `cargo xtask profile sql --reflexes`: the SQL work of the ops of an
+//! `cargo xtask profile reflexes`: the SQL work of the ops of an
 //! assistant that searches the code.
 //!
 //! The config holds two `[[reflex]]` rules. A model server on a loopback
@@ -11,13 +11,14 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use smop::prelude::*;
 
-use super::{SqlArgs, ask, phase, serve_with, snapshot};
+use super::{ask, fresh, phase, serve_with, snapshot};
 use crate::profile::pushes::{self, reply};
+use crate::profile::{Tool, build_lg, out_dir};
 
 /// The rules of the run. The first one is the index reflex of a control
 /// plane, with a fixed text in the place of its `ask`.
@@ -124,24 +125,34 @@ fn fixture(root: &Path, home: &Path, days: u32) -> Result<String> {
     Ok(printed)
 }
 
-/// Profiles [`OPS`] ops beside the reflex log of `days` days.
-pub(super) fn run(
-    root: &Path,
-    lg_bin: &Path,
-    home: &Path,
-    log: &Path,
+/// Arguments of `cargo xtask profile reflexes`.
+#[derive(Debug, Args)]
+pub struct ReflexesArgs {
+    /// How many days of ops the reflex log holds.
+    #[arg(long, default_value_t = 365)]
     days: u32,
-    args: &SqlArgs,
-) -> Result<()> {
+    /// Write the report to this file too, such as a baseline in `docs/`.
+    #[arg(long)]
+    write: Option<PathBuf>,
+}
+
+/// Profiles [`OPS`] ops beside the reflex log of the days of `args`.
+pub fn run(root: &Path, args: &ReflexesArgs) -> Result<()> {
+    let days = args.days;
+    let lg_bin = build_lg(root, Tool::Callgrind)?;
+    let out = out_dir(root);
+    let home = out.join("sql-home");
+    let log = out.join("sql.stderr");
+    fresh(&home)?;
     let at = model()?;
     let wire = crate::profile::answers::Wire::Openai;
     let config = format!("max_steps = 50\n{}{RULES}", crate::profile::DAEMON_CONFIG);
-    let start = || serve_with(lg_bin, home, log, &config, &wire.args(), &wire.env(at));
+    let start = || serve_with(&lg_bin, &home, &log, &config, &wire.args(), &wire.env(at));
     let socket = home.join("lg.sock");
     let daemon = start()?;
     send(&socket, 0)?;
     daemon.stop()?;
-    let rows = fixture(root, home, days)?;
+    let rows = fixture(root, &home, days)?;
     if !["index, newest", "notes-first, newest"]
         .iter()
         .all(|rule| rows.contains(rule))
@@ -157,14 +168,13 @@ pub(super) fn run(
         send(&socket, 2 + n)?;
     }
     let after = snapshot(&socket)?;
-    let listed = ask(&socket, &json!({"kind": "reflexes"}))?;
     daemon.stop()?;
 
     let mut report = String::new();
     writeln!(
         report,
         "# SQL profile: an assistant that searches the code, after {days} days\n\n\
-         `cargo xtask profile sql --reflexes {days}`. Each op makes {CALLS} calls. Two reflexes \
+         `cargo xtask profile reflexes --days {days}`. Each op makes {CALLS} calls. Two reflexes \
          meet them. The reflex log holds:\n"
     )?;
     for line in rows.lines() {
@@ -172,9 +182,6 @@ pub(super) fn run(
     }
     writeln!(report)?;
     phase(&mut report, &format!("Run {OPS} ops"), &before, &after)?;
-    if let Some(path) = &args.answers {
-        fs::write_string(root.join(path), &serde_json::to_string_pretty(&listed)?)?;
-    }
     if let Some(write) = &args.write {
         fs::write_string(root.join(write), &report)?;
     }

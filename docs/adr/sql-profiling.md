@@ -181,6 +181,15 @@ schema version. Four reads change:
   takes both prefixes, newest first, and stops at the cap. `cargo xtask
   profile sql --turns 3200` measures it in its last messages phase, and
   `docs/sql-profiles/last-messages/` keeps the counters.
+- **The verdict of a reflex.** Each call that a `[[reflex]]` rule looks for
+  counted every op that the reflex ever met, up to 20,000 rows, to get its
+  verdict. The note that an expected call came counted them too, and used no
+  verdict. An op takes three texts at most, so most of its later calls
+  counted for nothing. Now the switch and the texts of the run come first,
+  and `needs_verdict` says whether the count can change the act. The proof in
+  `reflex_verdict` shows that each verdict gives the same act when it says
+  no. `cargo xtask profile reflexes --days 365` measures ops that search the
+  code, and `docs/sql-profiles/reflex-ops/` keeps the counters.
 - **The marks of the council.** A daemon with a council marks the new
   proposals at each tick, which is once a second, and at each message. Then
   the tick looks for a proposal to decide. The store keeps the mark of each
@@ -190,15 +199,6 @@ schema version. Four reads change:
   wait, and look up each mark by its key. `cargo xtask profile sql
   --council 365` measures the quiet ticks and the messages, and
   `docs/sql-profiles/council-marks/` keeps the counters.
-- **The verdict of a reflex.** Each call that a `[[reflex]]` rule looks for
-  counted every op that the reflex ever met, up to 20,000 rows, to get its
-  verdict. The note that an expected call came counted them too, and used no
-  verdict. An op takes three texts at most, so most of its later calls
-  counted for nothing. Now the switch and the texts of the run come first,
-  and `needs_verdict` says whether the count can change the act. The proof in
-  `reflex_verdict` shows that each verdict gives the same act when it says
-  no. `cargo xtask profile sql --reflexes 365` measures ops that search the
-  code, and `docs/sql-profiles/reflex-ops/` keeps the counters.
 
 ## Consequences
 

@@ -1,6 +1,6 @@
 # SQL profile: an assistant that searches the code, after 1095 days
 
-`cargo xtask profile sql --reflexes 1095`. Each op makes 16 calls. Two reflexes meet them. The reflex log holds:
+`cargo xtask profile reflexes --days 1095`. Each op makes 16 calls. Two reflexes meet them. The reflex log holds:
 
 - index, newest version: 16667 rows
 - notes-first, newest version: 3333 rows

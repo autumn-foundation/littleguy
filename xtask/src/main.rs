@@ -161,6 +161,9 @@ enum Profile {
     Bench(profile::BenchArgs),
     /// Run `lg serve` under one valgrind tool, send it messages, and stop it.
     Daemon(profile::DaemonArgs),
+    /// Run ops that search the code beside a long reflex log, with no
+    /// valgrind, and report their SQL counters.
+    Reflexes(sql::code_search::ReflexesArgs),
     /// Run `lg serve` with no valgrind, fill a long history, and report
     /// the SQL counters of the owner reads of it.
     Sql(sql::SqlArgs),
@@ -569,6 +572,7 @@ fn run(command: &Command) -> Result<()> {
         Command::ReleaseAdd => release::add(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
+        Command::Profile(Profile::Reflexes(args)) => sql::code_search::run(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Deps => deps::print(&repo_root()),

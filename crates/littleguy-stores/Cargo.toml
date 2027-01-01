@@ -145,6 +145,10 @@ name = "council_fixture"
 required-features = ["council", "scripts"]
 
 [[example]]
+name = "reflexes_fixture"
+required-features = ["reflexes"]
+
+[[example]]
 name = "news_fixture"
 
 [[example]]
@@ -154,10 +158,6 @@ required-features = ["self-debug"]
 [[example]]
 name = "logs_fixture"
 required-features = ["self-debug"]
-
-[[example]]
-name = "reflexes_fixture"
-required-features = ["reflexes"]
 
 [[example]]
 name = "subthreads_fixture"

@@ -131,7 +131,9 @@ call goes on as it is.
    writes the config of its agents brings its reflexes there, beside the
    `[[mcp.server]]` whose tool they ask. So littleguy knows nothing about the
    index, and the same rule works for any server on a laptop. An `ask` whose
-   tool is not there stays silent, with a warning at start.
+   tool is not there stays silent, with a warning at start. The
+   question has the workspace of the call, so a tool such as `read_file`
+   answers only beside a call that has one.
 2. **A skill**: `reflexes.toml` beside its `SKILL.md`. `SKILL.md` stays
    the plain format that other tools read. `propose_skill` and `add_skill`
    take the reflexes, and a retire takes them away with the folder.

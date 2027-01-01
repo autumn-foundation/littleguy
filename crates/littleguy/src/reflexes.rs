@@ -29,8 +29,11 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use autumn_harvest_agent::reversibility::{
+    Classified, CompensationStatus, Executed, Reconciled, UndoToken,
+};
 use autumn_harvest_agent::{
-    AgentError, BoxFuture, RunId, RunInfo, Tool, ToolCall, ToolContext, ToolDecision, ToolEffect,
+    AgentError, BoxFuture, RunInfo, Tool, ToolCall, ToolContext, ToolDecision, ToolEffect,
     ToolPolicy,
 };
 use littleguy_core::moves::{self, Move, Outcome};
@@ -131,7 +134,6 @@ impl std::fmt::Debug for Book {
 /// A rule that met a call, and what it does about it.
 struct Pick {
     rule: usize,
-    act: Act,
     /// The subjects that the run met for the first time.
     subjects: Vec<String>,
     values: Values,
@@ -313,7 +315,6 @@ impl Book {
             }
             picks.push(Pick {
                 rule: at,
-                act,
                 values: Values {
                     subjects: subjects.join(" "),
                     repo: seen.repo.unwrap_or_default().to_owned(),
@@ -381,14 +382,14 @@ impl Book {
         }
     }
 
-    /// What the rule of `pick` has to say in `run`.
-    async fn reply(&self, run: &str, pick: &Pick) -> Reply {
+    /// What the rule of `pick` has to say about the call of `ctx`.
+    async fn reply(&self, ctx: &ToolContext, pick: &Pick) -> Reply {
         let rule = &self.rules[pick.rule];
         match &rule.reflex.then {
             Then::Say(text) => Reply::Text(pick.values.say(text)),
-            Then::Skill(skill) => self.skill(run, skill),
+            Then::Skill(skill) => self.skill(ctx.run_id.as_str(), skill),
             Then::Ask(ask) => match &rule.asked {
-                Some(tool) => answer(tool.as_ref(), run, pick.values.ask(ask)).await,
+                Some(tool) => answer(tool.as_ref(), ctx, pick.values.ask(ask)).await,
                 None => Reply::Nothing,
             },
         }
@@ -442,7 +443,11 @@ impl Book {
             if reply == Reply::Late {
                 self.forget(run, &pick);
             }
+            // Another reflex can speak while this one waits for its answer, so
+            // the room in the op counts again here.
+            let act = self.measure.act(&rule.measured(), run, 0);
             let text = match &reply {
+                _ if act == Act::Rest => None,
                 // A result of another shape has no place for a text.
                 Reply::Text(text) if value.is_object() => Some(text),
                 _ => None,
@@ -453,9 +458,9 @@ impl Book {
             let end = end(true, asked, asked, answered, known);
             if let Some(text) = text {
                 self.measure
-                    .said(&rule.measured(), run, pick.act, text.chars().count());
+                    .said(&rule.measured(), run, act, text.chars().count());
             }
-            let spoke = text.filter(|_| pick.act == Act::Speak);
+            let spoke = text.filter(|_| act == Act::Speak);
             if let Some(text) = spoke {
                 let key = if rule.asked.is_some() {
                     // The mark comes first, so no later call can read the
@@ -467,7 +472,7 @@ impl Book {
                 };
                 append(value, key, json!({"from": rule.reflex.name, "text": text}));
             }
-            log(&rule.reflex.name, run, tool, pick.act, end, spoke, waited);
+            log(&rule.reflex.name, run, tool, act, end, spoke, waited);
         }
     }
 }
@@ -513,9 +518,28 @@ fn asked(name: &str, ask: &Ask, tools: &[Arc<dyn Tool>]) -> Option<Arc<dyn Tool>
     found.cloned()
 }
 
-/// The answer of `tool` to `input`, cut to [`MAX_ANSWER_CHARS`].
-async fn answer(tool: &dyn Tool, run: &str, input: serde_json::Map<String, Value>) -> Reply {
-    let ctx = ToolContext::new(RunId::new(run), "reflex");
+/// The context of a question beside the call of `ctx`. It keeps the run, the
+/// workspace and the end of that call. Its approval, precondition and effect
+/// key are not for the question.
+fn beside(ctx: &ToolContext) -> ToolContext {
+    let mut own = ToolContext::new(ctx.run_id.clone(), "reflex");
+    own.session_id.clone_from(&ctx.session_id);
+    own.step = ctx.step;
+    own.workspace.clone_from(&ctx.workspace);
+    own.cancel = ctx.cancel.clone();
+    own.deadline = ctx.deadline;
+    own.principal.clone_from(&ctx.principal);
+    own
+}
+
+/// The answer of `tool` to `input` beside the call of `ctx`, cut to
+/// [`MAX_ANSWER_CHARS`].
+async fn answer(
+    tool: &dyn Tool,
+    ctx: &ToolContext,
+    input: serde_json::Map<String, Value>,
+) -> Reply {
+    let ctx = beside(ctx);
     let call = tool.execute(Value::Object(input), &ctx);
     let text = match tokio::time::timeout(PATIENCE, call).await {
         // An MCP tool gives its answer as a text.
@@ -565,7 +589,15 @@ impl std::fmt::Debug for Reflexed {
 }
 
 impl Reflexed {
-    async fn run(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
+    /// Awaits `call`, the call of the inner tool with `input`, and adds the
+    /// texts to its output. `output` finds the output in what the call gives.
+    async fn around<T>(
+        &self,
+        input: Value,
+        ctx: &ToolContext,
+        call: BoxFuture<'_, Result<T, AgentError>>,
+        output: fn(&mut T) -> &mut Value,
+    ) -> Result<T, AgentError> {
         let tool = self.inner.name();
         let run = ctx.run_id.as_str();
         let made = moves::of_call(tool, &input);
@@ -582,12 +614,11 @@ impl Reflexed {
         self.book.aims(&seen);
         let early = self.book.picks(&seen, 0);
         let (result, replies, waited) = {
-            let call = std::pin::pin!(self.inner.execute(input, ctx));
-            let ask = std::pin::pin!(self.replies(run, &early));
+            let ask = std::pin::pin!(self.replies(ctx, &early));
             together(call, ask).await
         };
-        let mut value = match result {
-            Ok(value) => value,
+        let mut done = match result {
+            Ok(done) => done,
             Err(error) => {
                 // No text reached the run, so its next try can get one.
                 for pick in &early {
@@ -597,26 +628,27 @@ impl Reflexed {
             }
         };
         let count = early.len();
+        let value = output(&mut done);
         let mut picks: Vec<(Pick, Reply)> = early.into_iter().zip(replies).collect();
-        let outcome = moves::outcome(&value);
+        let outcome = moves::outcome(value);
         let mut waited = waited;
         if outcome.is_some() {
             seen.outcome = outcome.as_ref();
             self.book.aims(&seen);
             let late = self.book.picks(&seen, count);
             let started = Instant::now();
-            let replies = self.replies(run, &late).await;
+            let replies = self.replies(ctx, &late).await;
             waited += started.elapsed();
             picks.extend(late.into_iter().zip(replies));
         }
-        self.book.add(run, tool, &mut value, picks, waited);
-        Ok(value)
+        self.book.add(run, tool, value, picks, waited);
+        Ok(done)
     }
 
     /// The reply of each pick, all asked at once. The questions stay in this
     /// task, so a server gets the trace and the session of the call.
-    async fn replies(&self, run: &str, picks: &[Pick]) -> Vec<Reply> {
-        futures_util::future::join_all(picks.iter().map(|pick| self.book.reply(run, pick))).await
+    async fn replies(&self, ctx: &ToolContext, picks: &[Pick]) -> Vec<Reply> {
+        futures_util::future::join_all(picks.iter().map(|pick| self.book.reply(ctx, pick))).await
     }
 }
 
@@ -653,7 +685,36 @@ impl Tool for Reflexed {
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(self.run(input, ctx))
+        let call = self.inner.execute(input.clone(), ctx);
+        Box::pin(self.around(input, ctx, call, |value| value))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        // The undo of the inner tool goes on as it is.
+        let call = self.inner.execute_effect(input.clone(), ctx);
+        Box::pin(self.around(input, ctx, call, |done| &mut done.output))
+    }
+
+    /// A question about an earlier call is no new move, so it gets no text.
+    fn reconcile<'a>(
+        &'a self,
+        input: Value,
+        capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        self.inner.reconcile(input, capture, ctx)
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.inner.compensate(token, ctx)
     }
 }
 

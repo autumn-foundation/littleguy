@@ -1,5 +1,7 @@
 use autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;
-use autumn_harvest_agent::{AllowAll, ErrorKind, FnTool, ToolRules};
+use autumn_harvest_agent::reversibility::{Inverse, TargetRef};
+use autumn_harvest_agent::workspace::{Workspace, WorkspaceHandle};
+use autumn_harvest_agent::{ErrorKind, FnTool, RunId};
 use littleguy_core::Config;
 use littleguy_core::reflex_verdict::Switch;
 use littleguy_stores::SqliteStores;
@@ -326,6 +328,123 @@ async fn one_op_gets_three_texts_at_most() {
     assert!(found.get(NOTE_KEY).is_none());
 }
 
+/// An inner reflex, such as the built-in one, speaks while the call runs.
+#[tokio::test]
+async fn a_text_that_came_during_the_call_takes_its_place_in_the_op() {
+    let rule = |name: &str| {
+        format!(
+            "[[reflex]]\nname = '{name}'\nwhen = {{ move = 'runs' }}\n\
+             then = {{ say = '{name}' }}\nexpect_none = {{ move = 'reads' }}\n"
+        )
+    };
+    let rig = rig(&["a", "b", "c"].map(rule).concat(), &[]);
+    let measure = Measure::new(Some(Arc::clone(&rig.stores)));
+    let speaks = FnTool::new("run_code", "Runs.", json!({}), move |_| {
+        let other = Measured {
+            name: "other",
+            version: 1,
+            wants_it: true,
+        };
+        measure.said(&other, "r", Act::Speak, 4);
+        async { Ok(ran(0, "")) }
+    })
+    .shared();
+    let code = rig.book.wrap(speaks);
+    let found = call(&code, "r", script("ls")).await.unwrap();
+    assert_eq!(texts(&found, NOTE_KEY), ["a", "b"]);
+}
+
+/// A file change that can be undone.
+#[derive(Debug)]
+struct Undoable;
+
+impl Tool for Undoable {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+
+    fn description(&self) -> &'static str {
+        "Writes."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({})
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(async { Ok(json!({})) })
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let target = TargetRef::new("file:a.rs").unwrap();
+        let token = UndoToken::new(ctx.effect_key(), target, Inverse::Discard);
+        Box::pin(async move { Ok(Executed::new(json!({"path": "a.rs"})).with_undo(token)) })
+    }
+}
+
+#[tokio::test]
+async fn a_change_with_an_undo_keeps_it_and_gets_the_text() {
+    let rules = "[[reflex]]\nname = 'a'\nwhen = { move = 'edits' }\n\
+                 then = { say = 'Run the tests.' }\nexpect = { move = 'runs' }";
+    let edit = rig(rules, &[]).book.wrap(Arc::new(Undoable));
+    let ctx = ToolContext::new(RunId::new("r"), "c");
+    let input = json!({"path": "a.rs"});
+    let done = edit.execute_effect(input, &ctx).await.unwrap();
+    assert_eq!(texts(&done.output, NOTE_KEY), ["Run the tests."]);
+    assert_eq!(done.undo.unwrap().key(), ctx.effect_key());
+}
+
+/// A tool that reads the workspace, such as `grep_files`.
+#[derive(Debug)]
+struct Files;
+
+impl Tool for Files {
+    fn name(&self) -> &str {
+        LOOK
+    }
+
+    fn description(&self) -> &'static str {
+        "Reads."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        let has = ctx.workspace.is_some() && ctx.call_id == "reflex" && ctx.approval.is_none();
+        Box::pin(async move { Ok(json!(if has { "the files" } else { "" })) })
+    }
+}
+
+#[tokio::test]
+async fn an_asked_tool_reads_the_workspace_of_the_call() {
+    let code = rig(SEARCH, &[Arc::new(Files)])
+        .book
+        .wrap(inner("run_code", Ok(ran(0, ""))));
+    let mut ctx = ToolContext::new(RunId::new("r"), "c");
+    ctx.workspace = Some(WorkspaceHandle::new(Workspace::default()));
+    ctx.approval = Some(String::from("yes"));
+    let found = code.execute(script("rg route_gate"), &ctx).await.unwrap();
+    assert_eq!(texts(&found, REFLEX_KEY), ["the files"]);
+}
+
 #[test]
 fn an_entry_goes_after_the_one_of_another_reflex() {
     let mut value = json!({"reflexes": [1], "odd": 3});
@@ -355,6 +474,8 @@ fn skill_rig(dir: &std::path::Path) -> Rig {
 #[cfg(feature = "skills")]
 #[tokio::test]
 async fn a_failure_names_the_skill_for_it_until_the_run_loads_it() {
+    use autumn_harvest_agent::{AllowAll, ToolRules};
+
     let dir = tempfile::tempdir().unwrap();
     let rig = skill_rig(dir.path());
     let code = rig

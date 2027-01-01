@@ -40,6 +40,14 @@ for arg do
 done
 exec "$@""#;
 
+/// The runtimes that look for a module next to the code file, with the command
+/// that reads the code from stdin. From stdin, they look in the work folder,
+/// which is the checkout. The code file stays out of it.
+const FROM_STDIN: [(&str, &str); 2] = [
+    ("python3", r#"exec python3 -B -u - < "$1""#),
+    ("node", r#"exec node - < "$1""#),
+];
+
 /// The `[sandbox]` of the owner for code in a checkout.
 #[derive(Debug, Clone)]
 pub struct Checkouts {
@@ -100,7 +108,12 @@ impl Checkouts {
     /// The policy of a run. A build in a checkout needs more than a small
     /// script does, so each limit that the call leaves out is its maximum.
     fn policy(&self) -> SandboxPolicy {
-        let policy = policy_of(&self.config);
+        let mut policy = policy_of(&self.config);
+        for (name, command) in FROM_STDIN {
+            if let Some(runtime) = policy.runtimes.get_mut(name) {
+                runtime.argv = ["/bin/sh", "-c", command, "sh"].map(String::from).into();
+            }
+        }
         let (_, max) = limits_of(&policy, &self.config.limits);
         policy.with_limits(max, max)
     }

@@ -37,8 +37,41 @@ fn code(rig: &Rig, checkouts: Checkouts) -> ProjectCode {
 }
 
 async fn run(tool: &ProjectCode, script: &str) -> Value {
-    let input = json!({"project": "app", "runtime": "bash", "code": script});
+    run_as(tool, "bash", script).await
+}
+
+async fn run_as(tool: &ProjectCode, runtime: &str, script: &str) -> Value {
+    let input = json!({"project": "app", "runtime": runtime, "code": script});
     tool.execute(input, &ctx()).await.unwrap()
+}
+
+/// Python and Node find the modules of the checkout. A system without one of
+/// them skips it.
+async fn imports_from_the_checkout(tool: &ProjectCode) {
+    let files = "echo 'N = 7' > near.py; echo 'module.exports = 8' > near.js; \
+                 echo 'export default 9' > near.mjs; mkdir -p node_modules/dep; \
+                 echo 'module.exports = 10' > node_modules/dep/index.js";
+    run(tool, files).await;
+    for (runtime, code, says) in [
+        (
+            "python3",
+            "import near, sys\nprint(near.N, sys.stdin.read())",
+            "7 \n",
+        ),
+        (
+            "node",
+            "console.log(require('./near.js'), require('dep'))",
+            "8 10\n",
+        ),
+        ("node", "import n from './near.mjs'\nconsole.log(n)", "9\n"),
+    ] {
+        if run(tool, &format!("command -v {runtime}")).await["exit_code"] != 0 {
+            continue;
+        }
+        let ran = run_as(tool, runtime, code).await;
+        assert_eq!(ran["stdout"], says, "{code}: {ran}");
+    }
+    run(tool, "rm -r near.* node_modules").await;
 }
 
 fn ctx() -> ToolContext {
@@ -84,6 +117,7 @@ async fn works_in_the_checkout(rig: &Rig, tool: &ProjectCode) {
     );
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     assert!(status.to_string().contains("made.txt"), "{status}");
+    imports_from_the_checkout(tool).await;
     // The branch takes what the code wrote.
     let pushed = rig
         .ok(

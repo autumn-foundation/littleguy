@@ -39,6 +39,9 @@ The tool itself also named its one place. So nothing else could plug in.
 - **The call is the same everywhere**: `project`, `runtime`, `code` and
   `timeout_secs`. The fields for scratch files are refused, because the files
   are already in the checkout.
+- **Python and Node read the code from stdin.** Both look for a module next
+  to the code file, which stays out of the checkout. From stdin, they look in
+  the checkout.
 - **A place is a trait.** `projects::code::Place` says which projects it
   takes, what the model reads about it, its longest run, and how it runs one
   call. The local checkout is one place. A project Sprite is another.

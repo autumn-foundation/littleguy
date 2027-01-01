@@ -931,7 +931,7 @@ async fn reconciliation_survives_the_checkpoint() {
     };
     assert!(matches!(
         daemon.handle_request(UID, answer).await,
-        Response::Noted { .. }
+        Response::Noted { text } if !text.contains("until you approve")
     ));
     let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(reply_text(&end), "Done.");
@@ -989,7 +989,9 @@ async fn held_probe(dir: &std::path::Path) -> (Daemon, Arc<Scripted>) {
     daemon.handle_request(UID, request("u-1", "go")).await;
     assert!(model.answered("outcome_unknown"));
     daemon.handle_request(UID, request("u-2", "read")).await;
-    assert!(waiting(&mut daemon).await.happened.contains(&Happened::Ran));
+    let initial = waiting(&mut daemon).await;
+    assert!(initial.happened.contains(&Happened::Ran));
+    assert!(!initial.text.contains("until you approve"));
     (daemon, model)
 }
 
@@ -1058,7 +1060,9 @@ async fn the_owner_answers_an_unknown_outcome() {
     );
     let answer = |happened| Request::Reconcile { id: 2, happened };
     let noted = daemon.handle_request(UID, answer(Happened::NotRun)).await;
-    assert!(matches!(&noted, Response::Noted { text } if text.contains("request #2")));
+    assert!(
+        matches!(&noted, Response::Noted { text } if text.contains("request #2") && text.contains("until you approve"))
+    );
     assert_eq!(waiting(&mut daemon).await.happened, []);
     let twice = daemon.handle_request(UID, answer(Happened::Ran)).await;
     assert!(matches!(twice, Response::Error { .. }));

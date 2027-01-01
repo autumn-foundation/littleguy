@@ -541,8 +541,8 @@ async fn a_list_timeout_leaves_the_next_call_to_open_a_new_connection() {
     let _server = server.unwrap();
     *connection.client.lock().await = Some(Arc::new(client.unwrap()));
     assert!(matches!(
-        connection.list_patiently(1).await,
-        Err(McpError::Timeout(_))
+        connection.list_patiently(true).await,
+        Err(McpError::Timeout(REFRESH_TIMEOUT))
     ));
 
     let (tools, _) = connection.named(listed, &mut BTreeSet::new());
@@ -551,6 +551,24 @@ async fn a_list_timeout_leaves_the_next_call_to_open_a_new_connection() {
         echo.execute(json!({"text": "hi"}), &ctx()).await.unwrap(),
         json!("hi")
     );
+}
+
+#[tokio::test]
+async fn a_prompt_server_replaces_its_saved_list() {
+    let server = testing::serve_http(None).await.unwrap();
+    let up = http(&server.url, None);
+    let mut known = Listings::default();
+    known.put(&up, Vec::new());
+    let found = connect_known(
+        std::slice::from_ref(&up),
+        &vars(&[]),
+        &McpMeta::default(),
+        &mut known,
+    )
+    .await;
+    assert!(found.failed.is_empty() && found.remembered.is_empty());
+    assert!(!found.tools.is_empty());
+    assert!(!known.get(&up).unwrap().is_empty());
 }
 
 /// The call of a remembered tool opens the connection by itself.
@@ -636,7 +654,8 @@ async fn only_a_server_with_no_known_list_gets_more_tries() {
     let start = tokio::time::Instant::now();
     let found = connect_known(&[server], &vars(&[]), &none, &mut known).await;
     assert_eq!(found.remembered.len(), 1);
-    assert_eq!(took(start), 1);
+    assert!(start.elapsed() >= REFRESH_TIMEOUT);
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 /// The servers open at once, so two that sleep cost the time of one.

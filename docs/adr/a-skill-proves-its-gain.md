@@ -80,6 +80,12 @@ alternating the arms. A trial is a child process, `lg run --trial`:
 - It runs on a fresh database in its own temp folder, so it has no
   conversation and no memory of the agent. The sealed house keys are
   copied beside it, so it reaches the same model.
+- Its workspace is empty too, and it has no project tools. The `evals`
+  field of each tool that takes cases says so, because a case that names a
+  file of the agent fails in both arms and measures nothing.
+- Its telemetry carries the resource attribute `lg.trial` = `true` (ADR
+  `opentelemetry`). It runs under the name of its agent, so without the
+  mark its lines read as faults of the daemon.
 - It reads a copy of the config that the daemon runs, with the same
   model flags. A reload writes the copy again: the reloaded file, with
   each section that waits for a restart (`[model]` among them) kept as

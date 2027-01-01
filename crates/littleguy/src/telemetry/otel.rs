@@ -241,7 +241,9 @@ pub struct Plan {
 }
 
 /// The plan of `config` for the agent of `owner`. `var` reads one
-/// environment variable.
+/// environment variable. A `trial` marks its resource, because it runs
+/// under the token and the name of its agent: with no mark, its lines read
+/// as faults of the daemon.
 ///
 /// # Errors
 ///
@@ -249,6 +251,7 @@ pub struct Plan {
 pub fn plan(
     config: &TelemetryConfig,
     owner: &str,
+    trial: bool,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Plan> {
     let mut headers = HashMap::new();
@@ -265,6 +268,9 @@ pub fn plan(
     ];
     if let Some(commit) = revision(REVISION) {
         resource.push(("vcs.ref.head.revision", commit));
+    }
+    if trial {
+        resource.push(("lg.trial", String::from("true")));
     }
     Ok(Plan { headers, resource })
 }
@@ -287,7 +293,8 @@ fn revision(stamp: Option<&str>) -> Option<String> {
 }
 
 /// Starts the exporters of `config` into `late`, for the agent of `owner`.
-/// A second start of a process changes nothing.
+/// `trial` marks an eval trial, as in [`plan`]. A second start of a process
+/// changes nothing.
 ///
 /// # Errors
 ///
@@ -297,9 +304,10 @@ pub fn start(
     late: &Arc<Late>,
     config: &TelemetryConfig,
     owner: &str,
+    trial: bool,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Guard> {
-    let plan = plan(config, owner, var)?;
+    let plan = plan(config, owner, trial, var)?;
     let resource = Resource::builder()
         .with_attributes(
             plan.resource

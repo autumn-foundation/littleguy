@@ -77,6 +77,8 @@ exporter must send each batch soon, and never hold the Sprite awake.
    build stamps its commit: `cargo xtask dist` sets `LG_GIT_REVISION`, and
    the resource carries it as `vcs.ref.head.revision`. A build with no
    whole 40-hex commit id sends none.
+9. **Eval trials.** The resource of an `lg run --trial` carries
+   `lg.trial` = `true`. A query on the health of a daemon leaves them out.
 
 ## Consequences
 

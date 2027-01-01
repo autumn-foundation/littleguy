@@ -22,10 +22,10 @@ use super::{Threads, now_ms};
 use crate::approvals;
 
 /// The tries of the notice of one request that did not go out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Tries {
-    /// The request.
-    approval: i64,
+    /// The sent-report key includes both request and recipient.
+    key: String,
     /// The failed sends that count.
     failed: u32,
     /// When the next try is due. `None` after the last one.
@@ -33,17 +33,17 @@ pub(super) struct Tries {
 }
 
 impl Tries {
-    /// The tries after one more failed send of the notice of `approval` at
+    /// The tries after one more failed send of the notice with `key` at
     /// `now_ms`. `last` is what the host kept before it.
-    fn after(last: Option<Self>, approval: i64, now_ms: i64) -> Self {
-        let last = last.filter(|last| last.approval == approval);
-        let before = last.map_or(0, |last| last.failed);
-        let due_ms = last.and_then(|last| last.next_ms);
+    fn after(last: Option<Self>, key: String, now_ms: i64) -> Self {
+        let last = last.filter(|last| last.key == key);
+        let before = last.as_ref().map_or(0, |last| last.failed);
+        let due_ms = last.as_ref().and_then(|last| last.next_ms);
         let failed = answer_retry::failed_after(before, due_ms, now_ms);
         match last {
             Some(last) if last.failed == failed => last,
             _ => Self {
-                approval,
+                key,
                 failed,
                 next_ms: answer_retry::next_try_ms(now_ms, failed),
             },
@@ -208,8 +208,8 @@ impl Threads {
         });
         let mut notices = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
         match unsent {
-            Some(approval) => {
-                let tries = Tries::after(notices.get(&id).copied(), approval, now_ms());
+            Some(key) => {
+                let tries = Tries::after(notices.remove(&id), key, now_ms());
                 notices.insert(id, tries);
             }
             None => {
@@ -318,19 +318,31 @@ mod tests {
 
     #[test]
     fn the_tries_of_a_notice_wait_longer_and_end() {
-        let first = Tries::after(None, 7, 1_000);
+        let first = Tries::after(None, "7:42".into(), 1_000);
         assert_eq!((first.failed, first.next_ms), (1, Some(6_000)));
         // The second send of one drive changes nothing.
-        assert_eq!(Tries::after(Some(first), 7, 1_001), first);
-        let second = Tries::after(Some(first), 7, 6_000);
+        assert_eq!(
+            Tries::after(Some(first.clone()), "7:42".into(), 1_001),
+            first
+        );
+        let second = Tries::after(Some(first), "7:42".into(), 6_000);
         assert_eq!((second.failed, second.next_ms), (2, Some(16_000)));
         // Another request starts again.
-        assert_eq!(Tries::after(Some(second), 8, 1_000).failed, 1);
+        assert_eq!(
+            Tries::after(Some(second.clone()), "8:42".into(), 1_000).failed,
+            1
+        );
         let mut last = second;
         while let Some(due) = last.next_ms {
-            last = Tries::after(Some(last), 7, due);
+            last = Tries::after(Some(last), "7:42".into(), due);
         }
         assert_eq!(last.failed, answer_retry::MAX_FAILED);
-        assert_eq!(Tries::after(Some(last), 7, i64::MAX), last);
+        assert_eq!(
+            Tries::after(Some(last.clone()), "7:42".into(), i64::MAX),
+            last
+        );
+        // A new recipient gets a fresh retry budget for the same request.
+        let fresh = Tries::after(Some(last), "7:44".into(), 1_000);
+        assert_eq!((fresh.failed, fresh.next_ms), (1, Some(6_000)));
     }
 }

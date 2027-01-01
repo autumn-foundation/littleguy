@@ -1308,6 +1308,13 @@ impl Threads {
                 return;
             }
         };
+        // Reject bad ids before replacing the last turn's failure baseline.
+        if let Some((key, _)) = message_in(&request)
+            && super::MessageId::new(key.to_owned()).is_err()
+        {
+            let _ = reply.send(refused("bad message id"));
+            return;
+        }
         let answer = if runs(&request) {
             match stores.move_subthread(id, Event::Start, now_ms()) {
                 Ok(Moved::Done(_)) => {

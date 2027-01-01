@@ -1096,6 +1096,9 @@ async fn replaying_a_message_keeps_the_failure_of_the_latest_turn() {
             matches!(&failed, Response::NoAnswer { reason } if reason.contains("HTTP 400")),
             "{failed:?}"
         );
+        let bad = ask(&handle, beside(thread, request("", "invalid"))).await;
+        assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
+        assert!(listed(&handle).await[0].last_turn_failed);
         for (key, text) in [("m-2", "refuse this"), ("m-1", "first question")] {
             let replay = ask(&handle, beside(thread, request(key, text))).await;
             assert!(matches!(replay, Response::Duplicate { .. }), "{replay:?}");

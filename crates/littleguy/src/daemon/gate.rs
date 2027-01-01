@@ -1136,17 +1136,18 @@ impl Daemon {
         }
     }
 
-    /// The request that waits and whose notice did not go out, if any.
+    /// The key of the pending notice that did not go out, if any.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     #[cfg(feature = "thread-notices")]
-    pub(super) fn unsent_notice(&self) -> Result<Option<i64>> {
+    pub(super) fn unsent_notice(&self) -> Result<Option<String>> {
         let (Some(id), Some(stores)) = (self.waiting, &self.approvals) else {
             return Ok(None);
         };
-        Ok((!stores.was_sent(&notice_key(id, self.approver.now().as_ref()))?).then_some(id))
+        let key = notice_key(id, self.approver.now().as_ref());
+        Ok((!stores.was_sent(&key)?).then_some(key))
     }
 
     /// Sends each kept answer that is due. The daemon logs a failed send,

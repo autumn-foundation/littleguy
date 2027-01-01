@@ -2248,20 +2248,33 @@ fn render_subthreads(entries: &[SubthreadEntry]) -> String {
 
 /// `lg threads show` needs the live phase only when history has no turns.
 pub async fn render_for(socket: &Path, request: &Request, response: &Response) -> (String, bool) {
-    if let Response::History { turns } = response
-        && turns.is_empty()
-        && let Request::InSubthread { thread, .. } = request
-        && let Ok(Response::Subthread { entry }) = send_within(
-            socket,
-            &Request::SubthreadShow { thread: *thread },
-            Duration::ZERO,
-        )
-        .await
-        && let Some(note) = first_turn(&entry)
-    {
-        return (note, true);
+    let (Request::InSubthread { thread, .. }, Response::History { turns }) = (request, response)
+    else {
+        return render(response);
+    };
+    if !turns.is_empty() {
+        return render(response);
     }
-    render(response)
+    let check = async {
+        let status = Request::SubthreadShow { thread: *thread };
+        let phase = send_within(socket, &status, Duration::ZERO).await?;
+        let Response::Subthread { entry } = phase else {
+            return Ok::<_, anyhow::Error>(render(&phase));
+        };
+        if let Some(note) = first_turn(&entry) {
+            return Ok((note, true));
+        }
+        // The turn may have finished between history and the phase check.
+        Ok(render(&send_within(socket, request, Duration::ZERO).await?))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), check).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => (format!("error: cannot check thread status: {error}"), false),
+        Err(_) => (
+            String::from("error: timed out checking thread status"),
+            false,
+        ),
+    }
 }
 
 /// History only holds finished turns. Show what keeps the first one open.
@@ -2418,6 +2431,26 @@ mod tests {
             active_ms: 0,
             step: None,
         }
+    }
+
+    #[tokio::test]
+    async fn show_needs_the_daemon_only_for_empty_history() {
+        let request = crate::threads_command::beside(Some(working_thread().id), Request::History);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let history = Response::History {
+            turns: vec![crate::protocol::Turn {
+                from: crate::protocol::Speaker::Person,
+                text: String::from("hello"),
+            }],
+        };
+        assert_eq!(
+            render_for(&socket, &request, &history).await,
+            render(&history)
+        );
+        let (text, ok) = render_for(&socket, &request, &Response::History { turns: vec![] }).await;
+        assert!(!ok, "{text}");
+        assert!(text.contains("thread status"), "{text}");
     }
 
     #[tokio::test]

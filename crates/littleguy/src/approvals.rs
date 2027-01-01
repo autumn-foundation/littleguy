@@ -555,7 +555,18 @@ fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
             ),
         }
     });
-    let mut text = header;
+    // Harvest 0.12 calls this “asks once”, but a denial does not consume
+    // the gate. Match only the no-readback reason, not an open outcome.
+    let mut text = if record
+        .reason
+        .starts_with("pending: a person answered an unknown outcome of ")
+    {
+        format!(
+            "You answered the earlier question. This tool keeps asking until you approve a call.\n{header}"
+        )
+    } else {
+        header
+    };
     if !body.is_empty() {
         let (shown, cut) = cut(&body, shown.unwrap_or(usize::MAX));
         text.push('\n');

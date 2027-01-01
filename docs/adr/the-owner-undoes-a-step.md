@@ -65,7 +65,10 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   After more unknown calls than the engine keeps, only a clear of the hold
   is left. `lg reconcile <id> <ran|not-run|clear>` does the same.
   The owner then decides the waiting call. The answer holds across messages,
-  even if this op never calls the tool again (#710). The reviewer of `approve =
+  even if this op never calls the tool again (#710). After `not-run` or
+  `clear`, the engine still requires one approval of the tool once it
+  processes the answer. A denial rejects only that call. Later calls keep
+  asking for approval, not for the outcome (#839). The reviewer of `approve =
   "auto"` skips such a call and each point of no return.
 - **Two writes of one note.** Each undo of a note raises its version. So
   the undo of an older write saw another version, and gave `Conflict`. An

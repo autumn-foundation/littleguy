@@ -396,7 +396,15 @@ impl Daemon {
             ?happened,
             "the owner answered an unknown outcome"
         );
-        Ok(Ok(format!("Noted. Now approve or deny request #{id}.")))
+        let reminder = match happened {
+            Happened::Ran => "",
+            Happened::NotRun | Happened::Clear => {
+                " After this request, the tool keeps asking until you approve a later call."
+            }
+        };
+        Ok(Ok(format!(
+            "Noted. Now approve or deny request #{id}.{reminder}"
+        )))
     }
 
     /// Harvest 0.12 drains answers at op start and before a call of the

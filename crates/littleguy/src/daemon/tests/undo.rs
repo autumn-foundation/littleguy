@@ -924,6 +924,28 @@ async fn a_missing_file_holds_no_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciliation_survives_the_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, model) = held_probe(dir.path()).await;
+    let answer = Request::Reconcile {
+        id: 1,
+        happened: Happened::Ran,
+    };
+    assert!(matches!(
+        daemon.handle_request(UID, answer).await,
+        Response::Noted { .. }
+    ));
+    let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(reply_text(&end), "Done.");
+    let next = daemon
+        .handle_request(UID, request("u-3", "read again"))
+        .await;
+    assert!(
+        reply_text(&next) == "Done.",
+        "expected completion after approval"
+    );
+    assert!(model.answered("reached"));
+}
+
+async fn held_probe(dir: &std::path::Path) -> (Daemon, Arc<Scripted>) {
     let config = undo_config(ReversibilityMode::Enforce);
     // A test tool returns an unknown outcome once. No other rule asks.
     let probe = autumn_harvest_agent::FnTool::new(
@@ -946,13 +968,17 @@ async fn reconciliation_survives_the_checkpoint() {
         done(),
         call("p3", "probe", json!({})),
         done(),
+        call("p4", "probe", json!({})),
+        done(),
+        call("p5", "probe", json!({})),
+        done(),
     ]);
     let extras = Extras {
         mcp: vec![probe],
         ..Extras::default()
     };
     let mut daemon = Daemon::open_with(
-        &dir.path().join("lg.db"),
+        &dir.join("lg.db"),
         &config,
         Arc::clone(&model) as Arc<dyn AgentModel>,
         UID,
@@ -964,24 +990,37 @@ async fn reconciliation_survives_the_checkpoint() {
     assert!(model.answered("outcome_unknown"));
     daemon.handle_request(UID, request("u-2", "read")).await;
     assert!(waiting(&mut daemon).await.happened.contains(&Happened::Ran));
+    (daemon, model)
+}
+
+/// A denial does not consume the approval after a clear (#839).
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_an_outcome_still_needs_one_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, model) = held_probe(dir.path()).await;
     let answer = Request::Reconcile {
         id: 1,
-        happened: Happened::Ran,
+        happened: Happened::Clear,
     };
-    assert!(matches!(
-        daemon.handle_request(UID, answer).await,
-        Response::Noted { .. }
-    ));
-    let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
-    assert_eq!(reply_text(&end), "Done.");
-    let next = daemon
-        .handle_request(UID, request("u-3", "read again"))
-        .await;
-    assert!(
-        reply_text(&next) == "Done.",
-        "expected completion after approval"
-    );
+    let noted = daemon.handle_request(UID, answer).await;
+    for id in 1..=2 {
+        daemon
+            .handle_request(UID, Request::Deny { id, reason: None })
+            .await;
+        daemon
+            .handle_request(UID, request(&format!("retry-{id}"), "retry"))
+            .await;
+        let entry = waiting(&mut daemon).await;
+        assert_eq!(entry.id, id + 1);
+        assert!(entry.text.contains("until you approve"), "{}", entry.text);
+        assert!(entry.happened.is_empty());
+        assert!(!model.answered("reached"));
+    }
+    daemon.handle_request(UID, Request::Approve { id: 3 }).await;
+    let next = daemon.handle_request(UID, request("last", "read")).await;
+    assert_eq!(reply_text(&next), "Done.");
     assert!(model.answered("reached"));
+    assert!(matches!(noted, Response::Noted { text } if text.contains("until you approve")));
 }
 
 /// A call that failed after it went out holds the next call of its tool.

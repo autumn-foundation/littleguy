@@ -649,7 +649,8 @@ pub fn tool(
          or removed, what you answered in past ops, your saved notes, your ideas and goals, \
          your skills and saved scripts, each with its older versions, and the research you \
          kept: the answered rows of past sweeps and the start of each page you fetched. \
-         Use it when you half remember something. Without as_of it searches every time. \
+         Use it when you half remember something. Search is approximate: close matches \
+         can change places after a restart. Raise limit to see more. Without as_of it searches every time. \
          With as_of it sees what you knew then; as_of now sees only what is current. Each \
          hit says whether it is still current: an idea is current while open, a goal while \
          proposed or active, a skill or a script while accepted. A hit with current false is \

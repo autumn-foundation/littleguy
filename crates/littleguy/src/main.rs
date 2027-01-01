@@ -444,9 +444,10 @@ enum Command {
         #[arg(long)]
         request: Option<i64>,
     },
-    /// Say what happened to an earlier call whose outcome nobody knows. It
-    /// lifts the hold on its tool. Then approve or deny the request (ADR
-    /// `the-owner-undoes-a-step`).
+    /// Say what happened to an earlier call, then approve or deny the request.
+    ///
+    /// After not-run or clear, the tool asks again until you approve a call.
+    /// Denying a call rejects only that call (ADR `the-owner-undoes-a-step`).
     Reconcile {
         /// The request number, from `lg approvals`.
         id: i64,
@@ -461,6 +462,9 @@ enum Command {
     New,
     /// Search the memory of the assistant by meaning, as its `recall`
     /// tool does. It reads only, and calls no model (ADR 0061).
+    ///
+    /// Search is approximate. Close matches can change places after a
+    /// restart. Raise --limit to see more of them.
     Recall {
         /// What to look for.
         query: String,
@@ -4001,6 +4005,18 @@ mod tests {
         ));
         assert!(command(&["lg", "reversibility", "clear"]).is_err());
         assert!(command(&["lg", "reversibility", "--days", "3"]).is_err());
+    }
+
+    #[test]
+    fn recall_help_explains_the_cutoff_after_a_restart() {
+        let Err(help) = Cli::try_parse_from(["lg", "recall", "--help"]) else {
+            panic!("expected recall help");
+        };
+        let help = help.to_string();
+        assert!(
+            help.contains("approximate") && help.contains("restart"),
+            "{help}"
+        );
     }
 
     #[test]

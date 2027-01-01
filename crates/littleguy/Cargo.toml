@@ -102,7 +102,7 @@ disk = ["dep:fs4"]
 # each request, and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "change-review", "project-sprite", "index-reflex", "durability"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "change-review", "house-rules", "project-sprite", "index-reflex", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -491,6 +491,12 @@ mutants = ["projects", "project-sprite", "jobs", "littleguy-stores/mutants"]
 # `eg risk` ranks it. The PR states the risk and the open findings (ADR
 # `fresh-eyes-before-a-pr`). Needs `projects`.
 change-review = ["projects", "littleguy-stores/change-reviews"]
+# The rules of a repository reach the agent that codes in it: the
+# `AGENTS.md` of the top folder with the first call on a project, and the
+# one of a folder with the first call there. A folder with no `AGENTS.md`
+# can have a `CLAUDE.md`. The text comes from the base branch (ADR
+# `a-repository-brings-its-rules`). Needs `projects`.
+house-rules = ["projects"]
 # `sprite = true` in `[[projects.project]]`: the work tree of the project
 # lives on a project Sprite of its own, which zerg holds. `run_code` with
 # `project`, the file tools and the checkpoint tools go there through zerg.

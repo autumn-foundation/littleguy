@@ -186,6 +186,10 @@ fn stacked(
     } else {
         provider
     };
+    // It reads the request that the provider gets, under each wrapper that
+    // hides an old result.
+    #[cfg(feature = "house-rules")]
+    let provider = crate::projects::house_rules::wrap(provider, tools.house_rules());
     let provider = planned(provider, config, plan_budget);
     skilled(
         recapped(
@@ -10314,6 +10318,8 @@ mod tests {
                 "thread",
                 "threads",
                 "merged",
+                // A sync of a project.
+                "moved_to",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -14794,6 +14800,8 @@ mod tests {
     mod idle;
     // The test backend lives with the scripts, and the wake with the
     // follow-ups.
+    #[cfg(feature = "house-rules")]
+    mod house_rules;
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
     mod lost_files;

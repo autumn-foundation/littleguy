@@ -367,6 +367,24 @@ impl crate::discover::Meaning for MirrorSearch {
     }
 }
 
+/// A change to one folder may expose a duplicate or a skill beyond the limit.
+#[cfg(feature = "skills")]
+pub(crate) fn record_shelf(
+    stores: &SqliteStores,
+    before: &crate::skills::Shelf,
+    dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let docs = |shelf: &crate::skills::Shelf| {
+        shelf
+            .skills
+            .iter()
+            .map(|s| (s.name.clone(), skill_text(s)))
+            .collect()
+    };
+    stores.record_skill_changes(&docs(before), &docs(&crate::skills::load(dir)?))?;
+    Ok(())
+}
+
 /// The text of `skill` in the mirror: when to load it, then the know-how.
 #[cfg(feature = "skills")]
 #[must_use]
@@ -383,8 +401,8 @@ mod tests {
     use super::*;
 
     async fn stores() -> anyhow::Result<(Arc<SqliteStores>, Arc<AletheiaStores>)> {
-        let mut record = SqliteStores::open_in_memory()?;
-        record.enable_mirror();
+        let record = SqliteStores::open_in_memory()?;
+        record.set_mirror_enabled(true);
         let record = Arc::new(record);
         let stores = Arc::new(
             AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0).await?,
@@ -601,13 +619,12 @@ mod tests {
         assert_eq!(replacement[0].at_ms, 5);
         assert!(replacement[0].text.contains("Sorts files by age"));
         record.retire_script("walk-repo").unwrap();
+        let gap = jiff::Timestamp::now().as_millisecond();
+        changed.accepted_ms = gap + 1;
+        record.put_owner_script(&changed).unwrap();
         mirror.refresh().await;
-        let hits = stores
-            .recall(&recall("files of a repository by size", "scripts").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert!(!hits[0].current, "the retire ended it");
+        query.window = littleguy_stores::aletheia::Window::Then(gap);
+        assert!(stores.recall(&query).await.unwrap().is_empty());
     }
 }
 

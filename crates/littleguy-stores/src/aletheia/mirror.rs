@@ -106,7 +106,7 @@ fn live(scope: &str, name: &str) -> String {
 }
 
 impl Mirrored {
-    #[cfg(any(feature = "plans", feature = "scripts", feature = "skills"))]
+    #[cfg(any(test, feature = "plans", feature = "scripts", feature = "skills"))]
     pub(crate) fn enqueue(
         self,
         tx: &rusqlite::Transaction<'_>,
@@ -123,22 +123,39 @@ impl Mirrored {
 }
 
 impl crate::SqliteStores {
-    /// Enable change capture for a record paired with an Aletheia backend,
-    /// even when the graph is temporarily offline.
-    pub const fn enable_mirror(&mut self) {
-        self.mirror_enabled = true;
+    /// Switch capture for all handles sharing this record on config reload.
+    pub fn set_mirror_enabled(&self, enabled: bool) {
+        self.mirror_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Records a skill as it loads after a write, or its retirement.
+    #[cfg(any(feature = "plans", feature = "scripts", feature = "skills"))]
+    pub(crate) fn capture_changes(&self) -> bool {
+        self.mirror_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record changes in the visible skills, including newly exposed files.
     ///
     /// # Errors
-    /// Returns an error when SQLite cannot save the change.
+    /// Returns an error when SQLite cannot save the changes.
     #[cfg(feature = "skills")]
-    pub fn record_skill_change(&self, name: &str, text: Option<&str>) -> Result<(), AgentError> {
-        if !self.mirror_enabled {
+    pub fn record_skill_changes(
+        &self,
+        before: &BTreeMap<String, String>,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(), AgentError> {
+        if !self.capture_changes() {
             return Ok(());
         }
-        self.write(|tx| Ok(Mirrored::Skill.enqueue(tx, name, text, now_ms())?))
+        let at = now_ms();
+        let changes = plan(after, before);
+        self.write(|tx| {
+            for change in &changes {
+                Mirrored::Skill.enqueue(tx, &change.name, change.text.as_deref(), at)?;
+            }
+            Ok(())
+        })
     }
 
     fn latest_change(&self, kind: Mirrored) -> Result<i64, AgentError> {
@@ -181,6 +198,7 @@ impl AletheiaStores {
         // the read, replay its dated change but defer drift repair: the
         // snapshot could otherwise undo it or give it the refresh date.
         let before = record.latest_change(kind)?;
+        let observed = now_ms();
         let docs = current()?;
         let through = record.latest_change(kind)?;
         while let Some((id, change, at)) = record.next_change(kind)? {
@@ -194,7 +212,10 @@ impl AletheiaStores {
             })?;
         }
         if before == through {
-            wrote += self.reconcile_docs(kind, scope, &docs).await?;
+            let changes = plan(&docs, &self.mirrored_docs(kind, scope).await?);
+            if !changes.is_empty() {
+                wrote += self.put_at(kind, scope, changes, Some(observed)).await?;
+            }
         }
         Ok(wrote)
     }
@@ -523,7 +544,7 @@ mod tests {
         stores
             .refresh_docs(&record, kind, &scope(), || {
                 record.write(|tx| Ok(kind.enqueue(tx, "pier", Some("walrus"), 5)?))?;
-                Ok(BTreeMap::from([("pier".to_owned(), "walrus".to_owned())]))
+                Ok(BTreeMap::new())
             })
             .await
             .unwrap();
@@ -532,6 +553,10 @@ mod tests {
             5
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(
+            stores.mirrored_notes(&scope()).await.unwrap()["pier"],
+            "walrus"
+        );
         let end = now_ms();
         record
             .write(|tx| Ok(kind.enqueue(tx, "pier", None, end)?))

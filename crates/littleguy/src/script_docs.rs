@@ -257,9 +257,13 @@ pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<
         };
         std::fs::write(&installed.path, filled)?;
         #[cfg(feature = "aletheia")]
-        stores.record_skill_change(
-            &installed.name,
-            Some(&crate::mirror::skill_text(&installed)),
+        stores.record_skill_changes(
+            &[(skill.name.clone(), crate::mirror::skill_text(&skill))].into(),
+            &[(
+                installed.name.clone(),
+                crate::mirror::skill_text(&installed),
+            )]
+            .into(),
         )?;
         changed.push(skill.name);
     }

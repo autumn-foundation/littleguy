@@ -452,16 +452,9 @@ impl Kit {
         }
         let stores = crate::memory::open(&self.db, self.tenant.as_deref())?;
         #[cfg(feature = "aletheia")]
-        let stores = {
-            let mut stores = stores;
-            if self.config.memory.enabled && (self.aletheia.is_some() || self.memory_down.is_some())
-            {
-                Arc::get_mut(&mut stores)
-                    .context("the newly opened record is already shared")?
-                    .enable_mirror();
-            }
-            stores
-        };
+        stores.set_mirror_enabled(
+            self.config.memory.enabled && (self.aletheia.is_some() || self.memory_down.is_some()),
+        );
         self.stores = Some(Arc::clone(&stores));
         Ok(stores)
     }
@@ -2103,6 +2096,13 @@ impl Daemon {
             self.refine = built.refine;
         }
         let old = std::mem::replace(&mut self.kit.config, config);
+        #[cfg(feature = "aletheia")]
+        if let Some(record) = &self.kit.stores {
+            record.set_mirror_enabled(
+                self.kit.config.memory.enabled
+                    && (self.kit.aletheia.is_some() || self.kit.memory_down.is_some()),
+            );
+        }
         // Two reloads can come before the engine reads the profile again.
         // The engine then still runs on the first config.
         self.profile_read.get_or_insert_with(|| Box::new(old));

@@ -208,3 +208,10 @@ write time. Replay them in order before reconciling the current records,
 using the time of the change for both ends of a replacement. A search
 still picks up edits made outside littleguy, but cannot recover versions
 that came and went outside it or before this change.
+
+Plan and script changes commit with their records. A skill lives on disk:
+compare the visible shelf before and after the file change and commit the
+whole difference together. A crash or a failed read or commit between the
+file change and that commit has the same limit as an outside edit. The
+next search repairs the current state, not an intervening version already
+gone. Turning memory off stops capture, including on a live reload.

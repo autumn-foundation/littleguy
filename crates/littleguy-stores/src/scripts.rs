@@ -371,7 +371,7 @@ impl SqliteStores {
                     ],
                 )?;
                 #[cfg(feature = "aletheia")]
-                if self.mirror_enabled {
+                if self.capture_changes() {
                     crate::aletheia::Mirrored::Script.enqueue(
                         tx,
                         &script.name,
@@ -411,7 +411,7 @@ impl SqliteStores {
                 ],
             )?;
             #[cfg(feature = "aletheia")]
-            if self.mirror_enabled {
+            if self.capture_changes() {
                 crate::aletheia::Mirrored::Script.enqueue(
                     tx,
                     &script.name,
@@ -521,7 +521,7 @@ impl SqliteStores {
             tx.execute("DELETE FROM script_exits WHERE name = ?1", params![name])?;
             let retired = tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1;
             #[cfg(feature = "aletheia")]
-            if retired && self.mirror_enabled {
+            if retired && self.capture_changes() {
                 crate::aletheia::Mirrored::Script.enqueue(
                     tx,
                     name,

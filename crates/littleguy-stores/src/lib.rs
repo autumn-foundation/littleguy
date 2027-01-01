@@ -1021,7 +1021,7 @@ enum Source {
 /// personal data.
 pub struct SqliteStores {
     #[cfg(feature = "aletheia")]
-    mirror_enabled: bool,
+    mirror_enabled: Arc<std::sync::atomic::AtomicBool>,
     source: Arc<Source>,
     /// The side thread that uses these stores, or none for the main chat.
     /// It only scopes the approvals ([`approvals`]).
@@ -1086,7 +1086,7 @@ impl SqliteStores {
                 kept: KeptConnection::default(),
             }),
             #[cfg(feature = "aletheia")]
-            mirror_enabled: false,
+            mirror_enabled: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
@@ -1143,7 +1143,7 @@ impl SqliteStores {
         Ok(Self {
             source: Arc::new(Source::Held(Mutex::new(conn))),
             #[cfg(feature = "aletheia")]
-            mirror_enabled: false,
+            mirror_enabled: Arc::default(),
             seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),

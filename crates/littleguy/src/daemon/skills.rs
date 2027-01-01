@@ -57,25 +57,6 @@ fn add_refusal(shelf: &skills::Shelf, name: &str, taken: bool, replace: bool) ->
     }
 }
 
-/// A folder can hold a skill whose declared name differs from its own.
-#[cfg(feature = "aletheia")]
-fn record_displacement(
-    stores: &littleguy_stores::SqliteStores,
-    before: &skills::Shelf,
-    dir: &std::path::Path,
-    name: &str,
-) -> Result<()> {
-    let path = dir.join(name).join(skills::SKILL_FILE);
-    if let Some(old) = before
-        .skills
-        .iter()
-        .find(|s| s.path == path && s.name != name)
-    {
-        stores.record_skill_change(&old.name, None)?;
-    }
-    Ok(())
-}
-
 /// Why `request` is off in this daemon, or `None` when it works.
 fn off_reason(daemon: &Daemon, request: &Request) -> Option<String> {
     let (has_dir, has_refine) = (daemon.skills_dir().is_some(), daemon.refine.is_some());
@@ -698,15 +679,7 @@ pub(super) fn write_draft(
     let before = skills::load(dir)?;
     skills::write(dir, &found.name, &found.description, &body, author)?;
     #[cfg(feature = "aletheia")]
-    record_displacement(stores, &before, dir, &found.name)?;
-    #[cfg(feature = "aletheia")]
-    if let Some(installed) = skills::load(dir)?
-        .skills
-        .iter()
-        .find(|s| s.name == found.name)
-    {
-        stores.record_skill_change(&found.name, Some(&crate::mirror::skill_text(installed)))?;
-    }
+    crate::mirror::record_shelf(stores, &before, dir)?;
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
     Ok(None)
 }
@@ -961,6 +934,8 @@ fn add_owner_skill(
     // The record and the validation of the old text no longer hold for
     // the new one.
     if let Some(stores) = stores {
+        #[cfg(feature = "aletheia")]
+        crate::mirror::record_shelf(stores, &before, dir)?;
         stores.forget_skill_record(name)?;
         stores.forget_skill_validation(name)?;
         // The vet never refuses an add. It keeps a verdict to show (ADR
@@ -970,10 +945,6 @@ fn add_owner_skill(
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         let installed = skills::parse(&text, &path).unwrap_or(candidate);
-        #[cfg(feature = "aletheia")]
-        record_displacement(stores, &before, dir, name)?;
-        #[cfg(feature = "aletheia")]
-        stores.record_skill_change(name, Some(&crate::mirror::skill_text(&installed)))?;
         let subject = crate::skill_vet::Subject::of_skill(
             &installed.name,
             &installed.description,
@@ -1227,6 +1198,8 @@ fn retire_owner_skill(
     dir: &std::path::Path,
     name: &str,
 ) -> Result<Option<String>> {
+    #[cfg(feature = "aletheia")]
+    let before = skills::load(dir)?;
     if !skills::retire(dir, name)? {
         return Ok(Some(format!("no skill is named {name}")));
     }
@@ -1234,7 +1207,7 @@ fn retire_owner_skill(
     // its variant.
     if let Some(stores) = stores {
         #[cfg(feature = "aletheia")]
-        stores.record_skill_change(name, None)?;
+        crate::mirror::record_shelf(stores, &before, dir)?;
         stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
         stores.forget_skill_record(name)?;
         #[cfg(feature = "session-cases")]
@@ -2063,8 +2036,8 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("memory.db");
-        let mut record = SqliteStores::open(&db)?;
-        record.enable_mirror();
+        let record = SqliteStores::open(&db)?;
+        record.set_mirror_enabled(true);
         let add = |body, replace| {
             add_owner_skill(
                 Some(&record),

@@ -199,3 +199,21 @@ The order of the build:
   seeds from both. Two parts wait. `Finding -ASKED_IN-> Episode` needs the
   episode id of the op, and the transcript does not carry it.
   `[memory] keep_pages_days` waits until the store grows enough to need it.
+
+## Amendment: versions between searches (#861)
+
+A search must see a version even if another write replaced or ended it
+before the first search. Keep changes to the searchable text in SQLite at
+write time, scoped to the owner. Embed up to 32 changes at once but
+apply and acknowledge each separately so a retry cannot replay an older
+version over a later one. Reconcile the current records after replay,
+using the time of the change for both ends of a replacement. A search
+still picks up edits made outside littleguy, but cannot recover versions
+that came and went outside it or before this change.
+
+Plan and script changes commit with their records. A skill lives on disk:
+compare the visible shelf before and after the file change and commit the
+whole difference together. A crash or a failed read or commit between the
+file change and that commit has the same limit as an outside edit. The
+next search repairs the current state, not an intervening version already
+gone. Turning memory off stops capture, including on a live reload.

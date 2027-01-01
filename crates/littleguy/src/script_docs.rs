@@ -238,6 +238,8 @@ pub fn refusal(stores: &SqliteStores, body: &str) -> Option<String> {
 ///
 /// Returns an error when the folder or a file cannot be read or written.
 pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<Vec<String>> {
+    #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
     let mut changed = Vec::new();
     for skill in crate::skills::load(dir)?.skills {
         if !named(&skill.body).iter().any(|marked| marked == name) {
@@ -248,11 +250,25 @@ pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<
         if filled == text {
             continue;
         }
-        if let Err(reason) = crate::skills::parse(&filled, &skill.path) {
-            tracing::warn!(skill = %skill.name, script = %name, "the script section was not written: {reason}");
-            continue;
+        let installed = match crate::skills::parse(&filled, &skill.path) {
+            Ok(installed) => installed,
+            Err(reason) => {
+                tracing::warn!(skill = %skill.name, script = %name, "the script section was not written: {reason}");
+                continue;
+            }
+        };
+        std::fs::write(&installed.path, filled)?;
+        #[cfg(feature = "aletheia")]
+        if let Err(error) = stores.record_skill_changes(
+            &[(skill.name.clone(), crate::mirror::skill_text(&skill))].into(),
+            &[(
+                installed.name.clone(),
+                crate::mirror::skill_text(&installed),
+            )]
+            .into(),
+        ) {
+            tracing::warn!(%error, "skill history missed a script section update");
         }
-        std::fs::write(&skill.path, filled)?;
         changed.push(skill.name);
     }
     Ok(changed)

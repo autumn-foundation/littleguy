@@ -536,7 +536,13 @@ pub fn absorb(dir: &Path, stores: &SqliteStores, merge: &MergeOf, into: &str) ->
     for source in merge.local() {
         // A merge across agents may take the name of a source here. The
         // merged skill then replaces it, and keeps its own evals.
+        #[cfg(feature = "aletheia")]
+        let _guard = crate::mirror::lock_shelf();
+        #[cfg(feature = "aletheia")]
+        let before = crate::skills::load(dir)?;
         crate::skills::retire_merged(dir, source, into)?;
+        #[cfg(feature = "aletheia")]
+        crate::mirror::record_shelf(stores, &before, dir);
         #[cfg(feature = "session-cases")]
         stores.merge_session_cases(source, into)?;
         stores.forget_skill_evals(source, now)?;

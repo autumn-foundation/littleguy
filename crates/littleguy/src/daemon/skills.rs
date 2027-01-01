@@ -675,7 +675,13 @@ pub(super) fn write_draft(
         }
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
+    #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
+    #[cfg(feature = "aletheia")]
+    let before = skills::load(dir)?;
     skills::write(dir, &found.name, &found.description, &body, author)?;
+    #[cfg(feature = "aletheia")]
+    crate::mirror::record_shelf(stores, &before, dir);
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
     Ok(None)
 }
@@ -921,14 +927,19 @@ fn add_owner_skill(
     if let Err(reason) = skills::check(&candidate) {
         return Ok(Some(reason));
     }
+    #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
     let taken = candidate.path.exists();
-    if let Some(reason) = add_refusal(&skills::load(dir)?, name, taken, replace) {
+    let before = skills::load(dir)?;
+    if let Some(reason) = add_refusal(&before, name, taken, replace) {
         return Ok(Some(reason));
     }
     let path = skills::write(dir, name, description, body, OWNER_AUTHOR)?;
     // The record and the validation of the old text no longer hold for
     // the new one.
     if let Some(stores) = stores {
+        #[cfg(feature = "aletheia")]
+        crate::mirror::record_shelf(stores, &before, dir);
         stores.forget_skill_record(name)?;
         stores.forget_skill_validation(name)?;
         // The vet never refuses an add. It keeps a verdict to show (ADR
@@ -1191,12 +1202,18 @@ fn retire_owner_skill(
     dir: &std::path::Path,
     name: &str,
 ) -> Result<Option<String>> {
+    #[cfg(feature = "aletheia")]
+    let _guard = crate::mirror::lock_shelf();
+    #[cfg(feature = "aletheia")]
+    let before = skills::load(dir)?;
     if !skills::retire(dir, name)? {
         return Ok(Some(format!("no skill is named {name}")));
     }
     // A retired skill is never measured again, and a later draft is not
     // its variant.
     if let Some(stores) = stores {
+        #[cfg(feature = "aletheia")]
+        crate::mirror::record_shelf(stores, &before, dir);
         stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
         stores.forget_skill_record(name)?;
         #[cfg(feature = "session-cases")]
@@ -2014,6 +2031,68 @@ mod tests {
     use littleguy_core::config::SkillMode;
 
     use super::*;
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn versions_between_searches_survive_reopening_the_skill_store() -> Result<()> {
+        use littleguy_core::embed::HashingEmbedder;
+        use littleguy_stores::SqliteStores;
+        use littleguy_stores::aletheia::{AletheiaStores, Window};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("memory.db");
+        let record = SqliteStores::open(&db)?;
+        record.set_mirror_scopes(Some((
+            crate::mirror::plans_scope("mark"),
+            crate::mirror::skills_scope("mark"),
+        )));
+        let add = |body, replace| {
+            add_owner_skill(
+                Some(&record),
+                dir.path(),
+                "boat",
+                "Dock the boat.",
+                body,
+                replace,
+            )
+        };
+        assert_eq!(add("Moor at the walrus pier.", false)?, None);
+        let between = jiff::Timestamp::now().as_millisecond();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(add("Moor at the heron pier.", true)?, None);
+        assert_eq!(retire_owner_skill(Some(&record), dir.path(), "boat")?, None);
+        let gap = jiff::Timestamp::now().as_millisecond();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(add("Moor at the heron pier.", false)?, None);
+        drop(record);
+
+        let record = Arc::new(SqliteStores::open(&db)?);
+        let stores = Arc::new(
+            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0).await?,
+        );
+        let folder = crate::plans::SkillsDir::default();
+        folder.set(Some(dir.path().to_owned()));
+        let mirror =
+            crate::mirror::KnowledgeMirror::new(&stores, &record, "mark").with_skills(&folder);
+        assert_eq!(mirror.sync_skills().await?, 4);
+        let mut query = crate::recall::parse(
+            &serde_json::json!({"query":"walrus", "kind":"skills"}),
+            &crate::recall::scope_of("mark"),
+        )?;
+        let hits = stores.recall(&query).await?;
+        assert!(
+            hits.iter()
+                .any(|hit| !hit.current && hit.text.contains("walrus"))
+        );
+        query.window = Window::Then(between);
+        assert!(stores.recall(&query).await?[0].text.contains("walrus"));
+        query.window = Window::Then(gap);
+        query.query = "heron".into();
+        assert_eq!(stores.recall(&query).await?.len(), 0);
+        assert_eq!(mirror.sync().await?, 0);
+        Ok(())
+    }
 
     /// The vet of the kept text of `skill` alone.
     fn kept_skill_vet(

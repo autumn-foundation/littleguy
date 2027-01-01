@@ -71,7 +71,7 @@ const RESERVED_DEVICE_NAMES: [&str; 22] = [
 /// ignores a trailing space or dot, and a device name after a path separator,
 /// but every id shares one shape and `/` is graphic ASCII, so only the part
 /// before the first `.` is compared.
-fn is_reserved_device(text: &str) -> bool {
+pub(crate) fn is_reserved_device(text: &str) -> bool {
     let stem = text.split('.').next().unwrap_or(text);
     let lower = stem.to_ascii_lowercase();
     RESERVED_DEVICE_NAMES.contains(&lower.as_str())

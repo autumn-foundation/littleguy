@@ -185,6 +185,15 @@ pub const fn act(switch: Switch, verdict: Verdict, held: bool, said: bool, texts
     // mirror-end act
 }
 
+/// Whether the verdict can change what [`act`] does. When it cannot, no
+/// caller has to count the ops of the log for it.
+#[must_use]
+pub const fn needs_verdict(switch: Switch, texts: u32) -> bool {
+    // mirror-begin needs_verdict
+    matches!(switch, Switch::On) && texts < MAX_TEXTS
+    // mirror-end needs_verdict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +260,23 @@ mod tests {
         assert_eq!(say(Switch::Kept, Verdict::Quiet), Act::Speak);
         assert_eq!(say(Switch::On, Verdict::Measuring), Act::Speak);
         assert_eq!(say(Switch::On, Verdict::Works), Act::Speak);
+    }
+
+    #[test]
+    fn a_verdict_that_is_not_needed_changes_nothing() {
+        let verdicts = [Verdict::Measuring, Verdict::Works, Verdict::Quiet];
+        for switch in Switch::ALL {
+            for texts in 0..=MAX_TEXTS + 1 {
+                let acts = |held, said| verdicts.map(|one| act(switch, one, held, said, texts));
+                let same = [(false, false), (false, true), (true, false), (true, true)]
+                    .into_iter()
+                    .all(|(held, said)| {
+                        let [first, rest @ ..] = acts(held, said);
+                        rest.iter().all(|one| *one == first)
+                    });
+                assert_eq!(needs_verdict(switch, texts), !same, "{switch:?} {texts}");
+            }
+        }
     }
 
     #[test]

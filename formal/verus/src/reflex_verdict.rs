@@ -134,9 +134,21 @@ pub fn held_back(hash: u64, hold_out: u64) -> (r: bool)
     // mirror-end held_back
 }
 
+/// What a reflex does with a match.
+pub open spec fn acts(switch: Switch, verdict: Verdict, held: bool, said: bool, texts: u32) -> Act {
+    if switch is Off || said || texts >= MAX_TEXTS || (verdict is Quiet && !(switch is Kept)) {
+        Act::Rest
+    } else if held {
+        Act::Hold
+    } else {
+        Act::Speak
+    }
+}
+
 // mirror: crates/littleguy-core/src/reflex_verdict.rs act
 pub fn act(switch: Switch, verdict: Verdict, held: bool, said: bool, texts: u32) -> (r: Act)
     ensures
+        r == acts(switch, verdict, held, said, texts),
         // A reflex that is off, or that spoke of the subject, is silent.
         switch is Off || said ==> r is Rest,
         // A quiet reflex is silent unless the owner keeps it.
@@ -162,6 +174,27 @@ pub fn act(switch: Switch, verdict: Verdict, held: bool, said: bool, texts: u32)
         Act::Speak
     }
     // mirror-end act
+}
+
+// mirror: crates/littleguy-core/src/reflex_verdict.rs needs_verdict
+pub fn needs_verdict(switch: Switch, texts: u32) -> (r: bool)
+    ensures
+        // Without it, each verdict gives the same act. So a caller can skip
+        // the count of the log.
+        !r ==> forall|one: Verdict, other: Verdict, held: bool, said: bool|
+            acts(switch, one, held, said, texts) == acts(switch, other, held, said, texts),
+        // With it, the verdict decides whether the reflex speaks.
+        r ==> acts(switch, Verdict::Quiet, false, false, texts) is Rest && acts(
+            switch,
+            Verdict::Works,
+            false,
+            false,
+            texts,
+        ) is Speak,
+{
+    // mirror-begin needs_verdict
+    matches!(switch, Switch::On) && texts < MAX_TEXTS
+    // mirror-end needs_verdict
 }
 
 } // verus!

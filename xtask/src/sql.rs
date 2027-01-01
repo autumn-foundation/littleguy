@@ -71,6 +71,7 @@ use smop::prelude::*;
 
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
+pub mod code_search;
 mod council;
 mod logs;
 mod said;
@@ -490,6 +491,19 @@ fn fresh(home: &Path) -> Result<()> {
 /// Starts `lg serve` with the offline model in `home`, with `config` as
 /// its config file.
 fn serve(lg_bin: &Path, home: &Path, log: &Path, config_text: &str) -> Result<Daemon> {
+    serve_with(lg_bin, home, log, config_text, &["--model", "offline"], &[])
+}
+
+/// Starts `lg serve` in `home`, with `config` as its config file, `model` as
+/// the arguments that select its model and the variables `env`.
+fn serve_with(
+    lg_bin: &Path,
+    home: &Path,
+    log: &Path,
+    config_text: &str,
+    model: &[&str],
+    env: &[(&str, String)],
+) -> Result<Daemon> {
     let config = home.join("lg.toml");
     fs::write_string(&config, config_text)?;
     let socket = home.join("lg.sock");
@@ -498,13 +512,14 @@ fn serve(lg_bin: &Path, home: &Path, log: &Path, config_text: &str) -> Result<Da
         .arg("--socket")
         .arg(&socket)
         .arg("serve")
-        .args(["--model", "offline"])
+        .args(model)
         .arg("--config")
         .arg(&config)
         .arg("--db")
         .arg(home.join("lg.db"))
         .env_clear()
         .envs(path_env())
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))

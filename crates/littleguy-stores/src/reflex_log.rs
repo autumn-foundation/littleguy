@@ -78,6 +78,28 @@ impl SqliteStores {
         self.read(|conn| Ok(standing(conn, reflex, version, now_ms)?))
     }
 
+    /// The switch of `reflex`, with the texts that `run` got so far.
+    ///
+    /// It reads the rows of `run` only. [`Self::reflex_in_run`] also counts
+    /// each op that the reflex met, so a caller takes it only for a verdict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn reflex_so_far(
+        &self,
+        reflex: &str,
+        version: u32,
+        run: &str,
+    ) -> Result<(Switch, Texts), AgentError> {
+        self.read(|conn| {
+            Ok((
+                switch_of(conn, reflex)?,
+                texts_of(conn, reflex, version, run)?,
+            ))
+        })
+    }
+
     /// The standing of `version` of `reflex`, with the texts that `run` got
     /// so far.
     ///
@@ -92,18 +114,7 @@ impl SqliteStores {
         now_ms: i64,
     ) -> Result<(Standing, Texts), AgentError> {
         self.read(|conn| {
-            let texts = conn.query_row(
-                "SELECT coalesce(sum(texts) FILTER (WHERE reflex = ?2 AND version = ?3), 0), \
-                        coalesce(sum(texts), 0) \
-                 FROM reflex_log WHERE run = ?1",
-                params![run, reflex, version],
-                |row| {
-                    Ok(Texts {
-                        own: row.get(0)?,
-                        all: row.get(1)?,
-                    })
-                },
-            )?;
+            let texts = texts_of(conn, reflex, version, run)?;
             Ok((standing(conn, reflex, version, now_ms)?, texts))
         })
     }
@@ -187,6 +198,33 @@ impl SqliteStores {
     }
 }
 
+/// The texts that `run` got so far, of `version` of `reflex` and of each
+/// reflex.
+fn texts_of(conn: &Connection, reflex: &str, version: u32, run: &str) -> rusqlite::Result<Texts> {
+    conn.prepare_cached(
+        "SELECT coalesce(sum(texts) FILTER (WHERE reflex = ?2 AND version = ?3), 0), \
+                coalesce(sum(texts), 0) \
+         FROM reflex_log WHERE run = ?1",
+    )?
+    .query_row(params![run, reflex, version], |row| {
+        Ok(Texts {
+            own: row.get(0)?,
+            all: row.get(1)?,
+        })
+    })
+}
+
+/// The position of the switch of `reflex`.
+fn switch_of(conn: &Connection, reflex: &str) -> rusqlite::Result<Switch> {
+    let word: Option<String> = conn
+        .prepare_cached("SELECT position FROM reflex_switches WHERE reflex = ?1")?
+        .query_row(params![reflex], |row| row.get(0))
+        .optional()?;
+    Ok(word
+        .and_then(|word| Switch::of_word(&word))
+        .unwrap_or_default())
+}
+
 /// The standing of `version` of `reflex` at `now_ms`.
 fn standing(
     conn: &Connection,
@@ -194,18 +232,9 @@ fn standing(
     version: u32,
     now_ms: i64,
 ) -> rusqlite::Result<Standing> {
-    let word: Option<String> = conn
-        .query_row(
-            "SELECT position FROM reflex_switches WHERE reflex = ?1",
-            params![reflex],
-            |row| row.get(0),
-        )
-        .optional()?;
     let settled = now_ms.saturating_sub(SETTLE_MS);
     let mut standing = Standing {
-        switch: word
-            .and_then(|word| Switch::of_word(&word))
-            .unwrap_or_default(),
+        switch: switch_of(conn, reflex)?,
         ..Standing::default()
     };
     let mut statement = conn.prepare(

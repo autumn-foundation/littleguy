@@ -159,6 +159,17 @@ fn script_of(row: &Row<'_>) -> rusqlite::Result<Script> {
 const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage, purpose";
 const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms, usage";
 
+/// The text of `script` in the mirror: its name, its runtime and what it
+/// does. The code stays out: code embeds poorly, and `read_script` shows it.
+#[cfg(feature = "aletheia")]
+#[must_use]
+pub fn script_text(script: &Script) -> String {
+    format!(
+        "{} ({})\n\n{}",
+        script.name, script.runtime, script.description
+    )
+}
+
 impl SqliteStores {
     /// Stores a draft for the call `key`. Returns its id. A draft with the
     /// name of a waiting draft revises it, so one name waits once. The
@@ -340,6 +351,10 @@ impl SqliteStores {
                 params![id],
             )? == 1;
             if closed {
+                #[cfg(feature = "aletheia")]
+                let capture = self.capture_scope(crate::aletheia::Mirrored::Script);
+                #[cfg(feature = "aletheia")]
+                let changed = capture.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM scripts WHERE name=?1 AND runtime=?2 AND description=?3)", params![script.name,script.runtime,script.description], |row| row.get::<_,bool>(0))?;
                 tx.execute(
                     "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
                      draft, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
@@ -359,6 +374,15 @@ impl SqliteStores {
                         script.usage
                     ],
                 )?;
+                #[cfg(feature = "aletheia")]
+                if let Some(scope) = capture.filter(|_| changed) {
+                    crate::aletheia::Mirrored::Script.enqueue(
+                        tx, &scope,
+                        &script.name,
+                        Some(&script_text(script)),
+                        script.accepted_ms,
+                    )?;
+                }
             }
             Ok(closed)
         })
@@ -373,6 +397,10 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn put_owner_script(&self, script: &Script) -> Result<(), AgentError> {
         self.write(|tx| {
+            #[cfg(feature = "aletheia")]
+            let capture = self.capture_scope(crate::aletheia::Mirrored::Script);
+            #[cfg(feature = "aletheia")]
+            let changed = capture.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM scripts WHERE name=?1 AND runtime=?2 AND description=?3)", params![script.name,script.runtime,script.description], |row| row.get::<_,bool>(0))?;
             tx.execute(
                 "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
                  draft, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7) \
@@ -390,6 +418,15 @@ impl SqliteStores {
                     script.usage
                 ],
             )?;
+            #[cfg(feature = "aletheia")]
+            if let Some(scope) = capture.filter(|_| changed) {
+                crate::aletheia::Mirrored::Script.enqueue(
+                    tx, &scope,
+                    &script.name,
+                    Some(&script_text(script)),
+                    script.accepted_ms,
+                )?;
+            }
             Ok(())
         })
     }
@@ -490,7 +527,21 @@ impl SqliteStores {
     pub fn retire_script(&self, name: &str) -> Result<bool, AgentError> {
         self.write(|tx| {
             tx.execute("DELETE FROM script_exits WHERE name = ?1", params![name])?;
-            Ok(tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1)
+            let retired = tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1;
+            #[cfg(feature = "aletheia")]
+            if let Some(scope) = self
+                .capture_scope(crate::aletheia::Mirrored::Script)
+                .filter(|_| retired)
+            {
+                crate::aletheia::Mirrored::Script.enqueue(
+                    tx,
+                    &scope,
+                    name,
+                    None,
+                    crate::aletheia::now_ms(),
+                )?;
+            }
+            Ok(retired)
         })
     }
 

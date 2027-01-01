@@ -56,10 +56,10 @@ pub fn of_call(tool: &str, input: &Value) -> Vec<Move> {
         "read_file" | "project_read" | "editor_read" => {
             moves.extend(text("path").map(|path| Move::Reads(path.to_owned())));
         }
-        "write_file" | "delete_file" | "editor_edit" => {
+        "write_file" | "delete_file" => {
             moves.extend(text("path").map(|path| Move::Edits(path.to_owned())));
         }
-        "project_edit" => {
+        "project_edit" | "editor_edit" => {
             let edits = input.get("edits").and_then(Value::as_array);
             for path in edits.into_iter().flatten().filter_map(|edit| {
                 let path = edit.get("path")?.as_str()?;
@@ -68,6 +68,18 @@ pub fn of_call(tool: &str, input: &Value) -> Vec<Move> {
                 if !moves.contains(&path) {
                     moves.push(path);
                 }
+            }
+        }
+        // The editor runs one program with its arguments, and no shell.
+        "editor_run" => {
+            let args = input.get("args").and_then(Value::as_array);
+            let args = args.into_iter().flatten().filter_map(Value::as_str);
+            if let Some(program) = text("command") {
+                let words = std::iter::once(program).chain(args);
+                moves.extend(of_command(&Command {
+                    words: words.map(str::to_owned).collect(),
+                    piped: false,
+                }));
             }
         }
         _ if SCRIPT_TOOLS.contains(&tool) && matches!(text("runtime"), Some("bash" | "sh")) => {
@@ -84,7 +96,8 @@ pub struct Outcome {
     /// Whether it failed: an exit code that is not zero, a signal or a
     /// timeout. A script such as `cargo test | tail` hides a failure.
     pub failed: bool,
-    /// What it printed: `stdout`, then `stderr`.
+    /// What it printed: `stdout`, then `stderr`. The editor gives both in
+    /// one `output`.
     pub output: String,
 }
 
@@ -106,6 +119,7 @@ pub fn outcome(result: &Value) -> Option<Outcome> {
         output.push('\n');
     }
     output.push_str(stream("stderr"));
+    output.push_str(stream("output"));
     Some(Outcome { failed, output })
 }
 
@@ -162,11 +176,14 @@ impl Search {
 pub fn of_script(script: &str) -> Vec<Move> {
     shell::commands(script)
         .iter()
-        .flat_map(|command| {
-            let runs = Move::Runs(command.words.join(" "));
-            std::iter::once(runs).chain(search(command).map(Move::Searches))
-        })
+        .flat_map(of_command)
         .collect()
+}
+
+/// The moves of one command.
+fn of_command(command: &Command) -> impl Iterator<Item = Move> + use<> {
+    let runs = Move::Runs(command.words.join(" "));
+    std::iter::once(runs).chain(search(command).map(Move::Searches))
 }
 
 /// The search that `command` runs, if any.

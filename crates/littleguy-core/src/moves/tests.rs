@@ -210,9 +210,27 @@ fn each_call_is_a_call_and_says_what_it_does() {
     );
     // Two edits of one file are one move.
     let edits = json!({"edits": [{"path": "a"}, {"path": "b"}, {"path": "a"}, {}]});
+    for tool in ["project_edit", "editor_edit"] {
+        assert_eq!(
+            moves(tool, edits.clone()),
+            [Move::Edits("a".into()), Move::Edits("b".into())]
+        );
+    }
+    let search = json!({"command": "rg", "args": ["-n", "route_gate", "src"]});
+    let found = moves("editor_run", search);
+    assert_eq!(found[0], Move::Runs("rg -n route_gate src".into()));
+    assert!(matches!(&found[1], Move::Searches(search) if search.symbols() == ["route_gate"]));
     assert_eq!(
-        moves("project_edit", edits),
-        [Move::Edits("a".into()), Move::Edits("b".into())]
+        moves("editor_run", json!({"command": "make"})),
+        [Move::Runs("make".into())]
+    );
+    let ran = json!({"exit_code": 2, "timed_out": false, "output": "no rule"});
+    assert_eq!(
+        outcome(&ran),
+        Some(Outcome {
+            failed: true,
+            output: "no rule".into()
+        })
     );
     let script = json!({"runtime": "bash", "code": "cd app && rg -n route_gate\ncargo  'test'"});
     for tool in ["run_code", "start_job"] {

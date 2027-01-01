@@ -3,7 +3,10 @@ use super::*;
 fn searches(script: &str) -> Vec<Search> {
     of_script(script)
         .into_iter()
-        .map(|Move::Searches(search)| search)
+        .filter_map(|act| match act {
+            Move::Searches(search) => Some(search),
+            _ => None,
+        })
         .collect()
 }
 
@@ -179,4 +182,99 @@ fn a_search_of_logs_and_text_reaches_no_code() {
     }
     assert!(one("rg route_gate").in_code());
     assert!(one("rg route_gate README.md src").in_code());
+}
+
+#[test]
+fn each_call_is_a_call_and_says_what_it_does() {
+    use serde_json::json;
+
+    let moves = |tool: &str, input: Value| of_call(tool, &input).split_off(1);
+    assert_eq!(
+        of_call("recall", &json!({"query": "x"})),
+        [Move::Calls("recall".into())]
+    );
+    assert_eq!(
+        moves("grep_files", json!({"pattern": "a b", "path": "notes"})),
+        [Move::Searches(Search {
+            patterns: vec!["a b".into()],
+            paths: vec!["notes".into()],
+        })]
+    );
+    assert_eq!(
+        moves("project_read", json!({"project": "app", "path": "src"})),
+        [Move::Reads("src".into())]
+    );
+    assert_eq!(
+        moves("write_file", json!({"path": "a.md", "content": ""})),
+        [Move::Edits("a.md".into())]
+    );
+    // Two edits of one file are one move.
+    let edits = json!({"edits": [{"path": "a"}, {"path": "b"}, {"path": "a"}, {}]});
+    for tool in ["project_edit", "editor_edit"] {
+        assert_eq!(
+            moves(tool, edits.clone()),
+            [Move::Edits("a".into()), Move::Edits("b".into())]
+        );
+    }
+    let search = json!({"command": "rg", "args": ["-n", "route_gate", "src"]});
+    let found = moves("editor_run", search);
+    assert_eq!(found[0], Move::Runs("rg -n route_gate src".into()));
+    assert!(matches!(&found[1], Move::Searches(search) if search.symbols() == ["route_gate"]));
+    assert_eq!(
+        moves("editor_run", json!({"command": "make"})),
+        [Move::Runs("make".into())]
+    );
+    let ran = json!({"exit_code": 2, "timed_out": false, "output": "no rule"});
+    assert_eq!(
+        outcome(&ran),
+        Some(Outcome {
+            failed: true,
+            output: "no rule".into()
+        })
+    );
+    let script = json!({"runtime": "bash", "code": "cd app && rg -n route_gate\ncargo  'test'"});
+    for tool in ["run_code", "start_job"] {
+        let found = moves(tool, script.clone());
+        assert_eq!(found[0], Move::Runs("cd app".into()));
+        assert_eq!(found[1], Move::Runs("rg -n route_gate".into()));
+        assert!(matches!(&found[2], Move::Searches(search) if search.symbols() == ["route_gate"]));
+        assert_eq!(found[3], Move::Runs("cargo test".into()));
+    }
+    let none: [Move; 0] = [];
+    assert_eq!(
+        moves(
+            "run_code",
+            json!({"runtime": "python", "code": "import os"})
+        ),
+        none
+    );
+    assert_eq!(moves("read_file", json!({"path": 3})), none);
+}
+
+#[test]
+fn the_result_of_a_script_says_how_it_ended() {
+    use serde_json::json;
+
+    let remote = |code: i64, timed_out: bool| json!({"exit_code": code, "timed_out": timed_out, "stdout": "a", "stderr": "b"});
+    let local = |status: Value| json!({"status": status, "stdout": "a\n", "stderr": "b"});
+    for (result, failed) in [
+        (remote(0, false), false),
+        (remote(101, false), true),
+        (remote(124, true), true),
+        (local(json!({"kind": "exited", "code": 0})), false),
+        (local(json!({"kind": "exited", "code": 1})), true),
+        (local(json!({"kind": "signaled", "signal": 9})), true),
+        (local(json!({"kind": "timed_out"})), true),
+    ] {
+        assert_eq!(
+            outcome(&result),
+            Some(Outcome {
+                failed,
+                output: "a\nb".into()
+            }),
+            "{result}"
+        );
+    }
+    assert_eq!(outcome(&json!({"path": "a", "status": "ok"})), None);
+    assert_eq!(outcome(&json!("text")), None);
 }

@@ -1949,6 +1949,34 @@ mod jobs {
         assert_eq!(ended["stdout"], "half\n");
     }
 
+    /// Two jobs of one project can run at once, so the project alone does
+    /// not say which one a failed poll belongs to.
+    #[tokio::test]
+    async fn a_failed_poll_names_its_job_in_the_log() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        // The jobs of this test run on its own thread.
+        let _log = tracing::subscriber::set_default(subscriber);
+        let (rig, fake) = sprite_rig(false).await;
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.failing = BTreeMap::from([(String::from("poll"), 1)]);
+            state.polls = VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
+        }
+        let jobs = registry();
+        let id = begin(&rig, &jobs, "c1").await;
+        end(&jobs, &id).await;
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.contains("a poll of a job failed"))
+            .unwrap();
+        assert!(line.contains(&format!("job={id} ")), "{line}");
+    }
+
     #[tokio::test]
     async fn a_job_that_zerg_never_starts_leaves_no_job() {
         let (rig, fake) = sprite_rig(false).await;

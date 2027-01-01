@@ -472,3 +472,25 @@ fn a_new_head_drops_the_progress_of_the_old_one() {
     assert_eq!(stores.mutant_progress(old).unwrap(), None);
     assert!(!stores.save_mutant_progress(old, "{}", "", true).unwrap());
 }
+
+#[test]
+fn a_project_keeps_the_build_that_fits_for_a_day() {
+    let stores = store();
+    let whole = MutantBuild::default();
+    let small = MutantBuild {
+        frugal: true,
+        small: true,
+    };
+    assert_eq!(stores.mutant_build("app", 5).unwrap(), whole);
+    let frugal = MutantBuild {
+        frugal: true,
+        small: false,
+    };
+    stores.keep_mutant_build("app", frugal, 5).unwrap();
+    assert_eq!(stores.mutant_build("app", 6).unwrap(), frugal);
+    stores.keep_mutant_build("app", small, 10).unwrap();
+    assert_eq!(stores.mutant_build("app", 9 + DAY).unwrap(), small);
+    // Another project learns its own, and a day later a run tries again.
+    assert_eq!(stores.mutant_build("web", 11).unwrap(), whole);
+    assert_eq!(stores.mutant_build("app", 10 + DAY).unwrap(), whole);
+}

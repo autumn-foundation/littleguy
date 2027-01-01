@@ -44,8 +44,6 @@ use autumn_harvest::sandbox::{
     SandboxRuntime,
 };
 #[cfg(feature = "sandbox")]
-use autumn_harvest_agent::sandbox::SandboxTool;
-#[cfg(feature = "sandbox")]
 use littleguy_core::{FirecrackerConfig, SandboxFiles};
 use littleguy_core::{SandboxApprove, SandboxBackend, SandboxConfig};
 
@@ -57,6 +55,8 @@ pub mod host_code;
 mod owner_env;
 #[cfg(feature = "sandbox")]
 mod toolchain;
+#[cfg(feature = "sandbox")]
+pub mod work_files;
 
 /// The toolchains of `[sandbox]` as the host gave them at start.
 #[cfg(feature = "sandbox")]
@@ -243,7 +243,7 @@ pub fn tool(
     }
     #[cfg(not(all(feature = "host-code", any(target_os = "linux", target_os = "macos"))))]
     let _ = (host, seatbelt);
-    Some(SandboxTool::new(runtime).shared())
+    Some(work_files::WorkFiles::new(runtime).shared())
 }
 
 /// The `run_code` tool on `runtime`. This build has no sandbox, so there

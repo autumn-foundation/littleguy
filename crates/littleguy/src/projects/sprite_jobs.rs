@@ -215,25 +215,44 @@ pub(super) async fn run_code_at(
 
 /// Follows each job that an older daemon left on a project Sprite.
 /// `starter_of` names the conversation at a seat.
-pub fn resume(jobs: &Arc<Jobs>, projects: &Arc<Projects>, starter_of: impl Fn(u64) -> Starter) {
+pub fn resume(
+    jobs: &Arc<Jobs>,
+    projects: Option<&Arc<Projects>>,
+    starter_of: impl Fn(u64) -> Starter,
+) {
     resume_at(jobs, projects, starter_of, PACE);
 }
 
 /// [`resume`] with the times of `pace`.
 pub(super) fn resume_at(
     jobs: &Arc<Jobs>,
-    projects: &Arc<Projects>,
+    projects: Option<&Arc<Projects>>,
     starter_of: impl Fn(u64) -> Starter,
     pace: Pace,
 ) {
     for kept in jobs.lost() {
+        let starter = starter_of(kept.seat);
+        let entry = Entry {
+            runtime: kept.runtime.clone(),
+            project: Some(kept.project.clone()),
+            waker: starter.waker,
+            thread: Some(kept.seat).filter(|seat| *seat != 0),
+        };
+        match jobs.replay_end(&kept, &entry) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, job = %kept.id, "could not check for a saved result");
+                continue;
+            }
+        }
+        let Some(projects) = projects else { continue };
         let Ok(project) = projects.project(&kept.project).cloned() else {
             if now_ms().saturating_sub(kept.started_ms) > ORPHAN_MS {
                 jobs.forget(&kept.id);
             }
             continue;
         };
-        let starter = starter_of(kept.seat);
         #[cfg(feature = "subthreads")]
         let projects = Arc::new(projects.at_seat(kept.seat, starter.own));
         #[cfg(not(feature = "subthreads"))]
@@ -247,7 +266,6 @@ pub(super) fn resume_at(
             key: kept.run.clone(),
             pace,
         };
-        let entry = remote.entry(&kept.runtime, starter.waker);
         let followed = jobs.resume(&kept, entry, |work| async move {
             Some(remote.follow(&work).await)
         });

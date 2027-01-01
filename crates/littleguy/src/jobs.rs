@@ -35,7 +35,7 @@ use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect};
 use base64::Engine as _;
 use jiff::Timestamp;
 use littleguy_core::call_key;
-pub use littleguy_stores::kept_jobs::JobId;
+pub use littleguy_stores::kept_jobs::{JobId, KEPT_ENDED};
 #[cfg(feature = "project-sprite")]
 use littleguy_stores::{SqliteStores, kept_jobs::KeptJob};
 use serde::Deserialize;
@@ -68,9 +68,6 @@ pub const NO_ALERT: &str = "Call job_wait to wait for it, or do other work and l
 /// The characters of the end of each stream that a status shows.
 pub const TAIL_CHARS: usize = 16 * 1024;
 
-/// The ended jobs that the registry keeps. The oldest one goes first.
-pub const KEPT_ENDED: usize = 32;
-
 /// Books and cancels the wake that tells a conversation that a job ended.
 pub trait Waker: Send + Sync + fmt::Debug {
     /// The side thread that hears the wake, or `None` for the main chat.
@@ -82,6 +79,16 @@ pub trait Waker: Send + Sync + fmt::Debug {
     /// says. Returns its id, or `None` when no wake was booked. `about` can
     /// hold text from outside.
     fn book(&self, key: &str, job: &JobId, about: &str) -> Option<i64>;
+
+    /// Whether a failed booking can succeed on reload.
+    #[cfg(feature = "project-sprite")]
+    fn retry_booking(&self) -> bool {
+        true
+    }
+
+    /// Refresh any cached plan after a stored wake changes.
+    #[cfg(feature = "project-sprite")]
+    fn refresh(&self) {}
 
     /// Cancels the wake `wake`.
     fn cancel(&self, wake: i64);
@@ -312,7 +319,9 @@ impl Jobs {
         waker: Option<Arc<dyn Waker>>,
         hold: bool,
     ) -> Self {
-        let start = u64::try_from(now_ms() / 1000).unwrap_or_default();
+        // Avoid reusing cached ids on a restart in the same second.
+        let start =
+            getrandom::u64().unwrap_or_else(|_| u64::try_from(now_ms()).unwrap_or_default());
         Self {
             runtime,
             running: usize::try_from(running).unwrap_or(1).max(1),
@@ -479,6 +488,46 @@ impl Jobs {
         Fut: Future<Output = Option<Ended>> + Send + 'static,
     {
         self.enter_as(key, entry, None, work)
+    }
+
+    /// Replay a completed job before looking up its project.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the saved result cannot be read.
+    #[cfg(feature = "project-sprite")]
+    pub fn replay_end(&self, kept: &KeptJob, entry: &Entry) -> Result<bool, AgentError> {
+        // A stop between saving the result and forgetting the running row
+        // leaves both. Replay only the keyed wake, never the remote poll.
+        if let Some(stores) = self.stores.get()
+            && let Some(result) = stores.job_result(&kept.id)?
+        {
+            let note = end_note(entry);
+            if let Some(bell) = entry.waker.clone().or_else(|| self.waker()) {
+                let about = end_message(
+                    &kept.id,
+                    &note,
+                    result["outcome"].as_str().unwrap_or("ended"),
+                    result["log"].as_str(),
+                );
+                if bell
+                    .book(
+                        &format!("{}{}", littleguy_stores::kept_jobs::END_KEY, kept.call),
+                        &kept.id,
+                        &about,
+                    )
+                    .is_none()
+                    && bell.retry_booking()
+                {
+                    // Retry on reload. An archived side thread, by contrast,
+                    // will never accept a wake.
+                    return Ok(true);
+                }
+            }
+            self.forget(&kept.id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Goes on with the job `kept` of an older daemon, with its id. The
@@ -657,14 +706,20 @@ impl Jobs {
             return;
         };
         tracing::info!(job = %id, outcome = %ended.outcome, "a job ended");
-        let log = ended.log.as_ref().map_or_else(String::new, |log| {
-            format!(" The project Sprite keeps the whole output in {log}.")
-        });
-        let about = format!(
-            "Background job {id}{note} ended: {}. Call job_status with this id to see its \
-             output.{log}",
-            ended.outcome
-        );
+        let about = end_message(&id, &note, &ended.outcome, ended.log.as_deref());
+        #[cfg(feature = "project-sprite")]
+        if let Some(stores) = self.stores.get() {
+            let result = lock(&self.registry)
+                .jobs
+                .get(&id)
+                .filter(|job| job.project.is_some())
+                .map(|job| view(id.as_str(), job, Some(&ended), now_ms()));
+            if let Some(result) = result
+                && let Err(error) = stores.save_job_result(&id, &key, &result)
+            {
+                tracing::warn!(%error, job = %id, "a restart will lose this result");
+            }
+        }
         sender.send_replace(Some(ended));
         self.tell(&id, &key, waker, &about);
         // The wake is booked first. So a stop between the two tells twice at
@@ -676,14 +731,12 @@ impl Jobs {
     /// Books the wake at the end of the job `id`, unless a status or a wait
     /// showed the end.
     fn tell(&self, id: &JobId, key: &str, bell: Option<Arc<dyn Waker>>, about: &str) {
-        let seen = lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen);
-        if seen {
-            return;
-        }
-        let bell = bell.or_else(|| self.waker());
-        let Some(bell) = bell else {
+        let Some(bell) = bell.or_else(|| self.waker()) else {
             return;
         };
+        if lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen) {
+            return;
+        }
         let wake = bell
             .book(
                 &format!("{}{key}", littleguy_stores::kept_jobs::END_KEY),
@@ -709,16 +762,30 @@ impl Jobs {
     }
 
     /// The view of the job `id`. A view that shows the end cancels its
-    /// wake.
+    /// pending wake, including after a restart.
     ///
     /// # Errors
     ///
-    /// Returns a refusal for an id that the registry does not hold.
+    /// Returns a refusal for an unknown id, or an error if the lookup fails.
     pub fn status(&self, id: &str) -> Result<Value, AgentError> {
+        let key = JobId::new(id);
         let mut registry = lock(&self.registry);
-        let Some(job) = registry.jobs.get_mut(&JobId::new(id)) else {
+        let Some(job) = registry.jobs.get_mut(&key) else {
+            drop(registry);
+            #[cfg(feature = "project-sprite")]
+            if let Some(stores) = self.stores.get()
+                && let Some(result) = stores.job_result(&key)?
+            {
+                if let Err(error) = stores.acknowledge_job(&key, now_ms()) {
+                    tracing::warn!(%error, job = %id, "the wake of a job did not cancel");
+                }
+                if let Some(bell) = self.waker() {
+                    bell.refresh();
+                }
+                return Ok(result);
+            }
             return Err(refuse(format!(
-                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
+                "no job `{id}`. A restart of lg drops sandbox jobs. Old results expire. \
                  job_status with no id lists the jobs"
             )));
         };
@@ -727,10 +794,16 @@ impl Jobs {
         // can see an end that the view does not show.
         let end = job.end.borrow().clone();
         let view = view(id, job, end.as_ref(), now_ms());
+        #[cfg(feature = "project-sprite")]
+        let retire = end.is_some() && job.project.is_some() && !job.seen;
         let wake = acknowledge(job, end.as_ref());
         drop(registry);
         if let Some(wake) = wake {
             wake.cancel();
+        }
+        #[cfg(feature = "project-sprite")]
+        if retire {
+            self.forget(&key);
         }
         Ok(view)
     }
@@ -774,17 +847,14 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// Returns a refusal for an id that the registry does not hold.
+    /// Returns a refusal for an unknown id, or an error if the lookup fails.
     pub async fn wait(&self, id: &str, wait: Duration) -> Result<Value, AgentError> {
         let end = lock(&self.registry)
             .jobs
             .get(&JobId::new(id))
             .map(|job| job.end.clone());
         let Some(mut end) = end else {
-            return Err(refuse(format!(
-                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
-                 job_status with no id lists the jobs"
-            )));
+            return self.status(id);
         };
         // A closed channel means that the job task is gone, so the status
         // that follows says what is known.
@@ -900,6 +970,17 @@ fn view(id: &str, job: &Job, end: Option<&Ended>, now: i64) -> Value {
     view
 }
 
+/// The same wake message for a new or a recovered result.
+fn end_message(id: &JobId, note: &str, outcome: &str, log: Option<&str>) -> String {
+    let log = log.map_or_else(String::new, |log| {
+        format!(" The project Sprite keeps the whole output in {log}.")
+    });
+    format!(
+        "Background job {id}{note} ended: {outcome}. Call job_status with this id to see its \
+             output.{log}",
+    )
+}
+
 /// `value` in base 36, lower case.
 fn base36(mut value: u64) -> String {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -969,6 +1050,11 @@ pub struct StoredWaker {
 
 #[cfg(feature = "followups")]
 impl Waker for StoredWaker {
+    #[cfg(feature = "project-sprite")]
+    fn refresh(&self) {
+        self.links.changed.store(true, Ordering::SeqCst);
+    }
+
     fn book(&self, key: &str, _: &JobId, about: &str) -> Option<i64> {
         let now = now_ms();
         let at = now.saturating_add(littleguy_stores::wakes::MIN_AHEAD_MS + 1000);

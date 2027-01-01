@@ -489,7 +489,7 @@ fn a_wait_ends_before_the_tool_timeout() {
 }
 
 #[test]
-fn ids_carry_the_start_in_base_36() {
+fn ids_carry_the_prefix_in_base_36() {
     assert_eq!(base36(0), "0");
     assert_eq!(base36(35), "z");
     assert_eq!(base36(36), "10");
@@ -674,4 +674,19 @@ async fn only_the_owner_listing_an_end_before_tell_prevents_the_wake() {
         f.jobs.tell(&id, "call-1", None, "done");
         assert_eq!(f.waker.booked.lock().unwrap().is_empty(), owner);
     }
+}
+
+#[cfg(feature = "project-sprite")]
+#[tokio::test]
+async fn sandbox_output_stays_out_of_the_sprite_result_cache() {
+    let f = fixture(1);
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    f.jobs.keep_in(Arc::clone(&stores));
+    let id = f.jobs.start("sandbox", job("a"), &[], None).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    assert_eq!(stores.job_result(&id).unwrap(), None);
+    let next = fixture(1);
+    next.jobs.keep_in(stores);
+    assert!(next.jobs.status(id.as_str()).is_err());
 }

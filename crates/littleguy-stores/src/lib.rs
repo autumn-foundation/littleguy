@@ -149,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 58;
+pub const SCHEMA_VERSION: i64 = 59;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -619,6 +619,13 @@ CREATE TABLE IF NOT EXISTS kept_jobs (
     seat       INTEGER NOT NULL,
     started_ms INTEGER NOT NULL
 );
+-- Version 59 (ADR `background-jobs`): the results that wakes can read.
+CREATE TABLE IF NOT EXISTS job_results (
+    id INTEGER PRIMARY KEY,
+    job TEXT NOT NULL UNIQUE,
+    wake_key TEXT NOT NULL,
+    result TEXT NOT NULL
+);
 -- Version 55 (ADR `fresh-eyes-before-a-pr`): the reviews of the pushed
 -- branches, with what `eg risk` measured.
 CREATE TABLE IF NOT EXISTS change_reviews (
@@ -929,8 +936,8 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-/// `kept_jobs` is not copied for that reason too. A move then loses the
-/// alert of a job that runs at that moment.
+/// `kept_jobs` and `job_results` stay behind for that reason too. A move
+/// loses the alert of a running job and the results of ended jobs.
 /// `reflex_log` and `reflex_switches` are not copied. Each search changes a
 /// row after the copy. A reflex is then measured again from zero.
 /// `note_marks` and `note_priors` are not copied. A prior only serves the

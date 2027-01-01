@@ -2247,6 +2247,25 @@ mod jobs {
     // Regression: an upgrade of `lg` during a build lost the job, and the
     // assistant never heard of its end.
     #[cfg(feature = "followups")]
+    #[derive(Debug)]
+    struct CheckBooking(crate::jobs::StoredWaker);
+
+    #[cfg(feature = "followups")]
+    impl crate::jobs::Waker for CheckBooking {
+        fn book(&self, key: &str, job: &crate::jobs::JobId, about: &str) -> Option<i64> {
+            assert_eq!(
+                self.0.stores.job_result(job).unwrap().unwrap()["stdout"],
+                "ok\n"
+            );
+            self.0.book(key, job, about)
+        }
+
+        fn cancel(&self, wake: i64) {
+            self.0.cancel(wake);
+        }
+    }
+
+    #[cfg(feature = "followups")]
     #[tokio::test]
     async fn a_restart_goes_on_with_a_job_and_wakes_at_its_end() {
         use super::super::super::sprite_jobs::{Starter, resume_at};
@@ -2258,7 +2277,7 @@ mod jobs {
                 stores: Arc::clone(&stores),
                 links: crate::plans::WakeLinks::default(),
             };
-            let jobs = Jobs::new(None, 1, Some(Arc::new(waker)), false);
+            let jobs = Jobs::new(None, 1, Some(Arc::new(CheckBooking(waker))), false);
             jobs.keep_in(Arc::clone(&stores));
             Arc::new(jobs)
         };
@@ -2286,10 +2305,11 @@ mod jobs {
             .unwrap();
         assert_eq!(stores.kept_jobs().unwrap().len(), 1);
 
+        let running = stores.kept_jobs().unwrap().remove(0);
         let next = registry();
-        resume_at(&next, &projects, |_| Starter::default(), PACE);
+        resume_at(&next, Some(&projects), |_| Starter::default(), PACE);
         // A reload follows no job twice.
-        resume_at(&next, &projects, |_| Starter::default(), PACE);
+        resume_at(&next, Some(&projects), |_| Starter::default(), PACE);
         assert_eq!(next.list(None)["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(next.status(id.as_str()).unwrap()["state"], "running");
         // It still holds the project for the thread that started it.
@@ -2313,6 +2333,39 @@ mod jobs {
         assert!(about.contains(".lg-runs/ab.log"), "{about}");
         #[cfg(feature = "subthreads")]
         assert!(about.contains("side thread #3"), "{about}");
+
+        // A restart after booking must not poll again or lose the output.
+        let third = registry();
+        resume_at(&third, Some(&projects), |_| Starter::default(), PACE);
+        let view = third.status(id.as_str()).unwrap();
+        assert_eq!(view["state"], "ended");
+        assert_eq!(view["stdout"], "ok\n");
+        assert_eq!(view["exit_code"], 0);
+        assert_eq!(view["log"], "/home/sprite/.lg-runs/ab.log");
+        assert_eq!(third.wait(id.as_str(), Duration::ZERO).await.unwrap(), view);
+
+        assert_eq!(stores.pending_wakes().unwrap(), Vec::new());
+
+        // A stop before booking leaves both rows and no wake.
+        let mut running = running;
+        running.call = littleguy_stores::kept_jobs::CallKey::new("new-call");
+        running.project = "removed".to_owned();
+        stores
+            .save_job_result(&id, running.call.as_str(), &view)
+            .unwrap();
+        stores.keep_job(&running).unwrap();
+        let fourth = registry();
+        resume_at(&fourth, None, |_| Starter::default(), PACE);
+        assert_eq!(stores.kept_jobs().unwrap(), Vec::new());
+        let replay = stores.pending_wakes().unwrap();
+        assert_eq!(replay.len(), 1);
+        assert!(replay[0].about.contains("exited 0"));
+        assert!(replay[0].about.contains(".lg-runs/ab.log"));
+        assert_eq!(
+            fourth.wait(id.as_str(), Duration::ZERO).await.unwrap(),
+            view
+        );
+        assert_eq!(stores.pending_wakes().unwrap(), Vec::new());
     }
 
     /// The bell of a side thread, which records each end.
@@ -2370,7 +2423,7 @@ mod jobs {
                 waker: Some(Arc::clone(&bell) as Arc<dyn crate::jobs::Waker>),
             }
         };
-        resume_at(&jobs, &projects, starter, PACE);
+        resume_at(&jobs, Some(&projects), starter, PACE);
         holds.take("app", 0).unwrap();
         for _ in 0..500 {
             if stores.kept_jobs().unwrap().is_empty() {

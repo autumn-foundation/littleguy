@@ -19,9 +19,17 @@ use tokio::net::{TcpListener, TcpStream};
 use super::super::tests::{Rig, rig_with, sh_git};
 use super::super::zerg::{RunLines, Zerg};
 use super::{CHECKPOINT_HEADS, SpriteCode};
+use crate::projects::Projects;
+use crate::projects::code::ProjectCode;
 use crate::ticks::Attended;
 
 pub const TOKEN: &str = "zmcp.mark.0123456789abcdef";
+
+/// `run_code` with the place of [`SpriteCode`], and no sandbox.
+fn code_of(projects: &Arc<Projects>) -> ProjectCode {
+    let place = SpriteCode::new(Arc::clone(projects));
+    ProjectCode::new(None, Arc::clone(projects), vec![Box::new(place)])
+}
 
 /// What the fake zerg keeps.
 #[derive(Debug, Default)]
@@ -1034,7 +1042,7 @@ async fn the_shell_mode_never_points_at_the_typed_tools() {
         "{names:?}"
     );
     // A run with a file to write says to write it with the code.
-    let code = SpriteCode::new(None, Arc::clone(&rig.projects));
+    let code = code_of(&rig.projects);
     let refused = code
         .execute(
             json!({"project": "app", "runtime": "bash", "code": "true",
@@ -1176,7 +1184,7 @@ async fn a_sync_keeps_a_dirty_project_sprite_unless_it_discards() {
 async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_call() {
     let (rig, fake) = sprite_rig(false).await;
     rig.ok("project_sync", json!({"project": "app"})).await;
-    let code = SpriteCode::new(None, Arc::clone(&rig.projects));
+    let code = code_of(&rig.projects);
     assert_eq!(code.name(), "run_code");
     assert!(code.input_schema()["properties"]["project"].is_object());
     let ctx = ctx_of("r1", "c1");
@@ -1225,7 +1233,7 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         let error = code.execute(bad, &ctx_of("r1", "c3")).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
     }
-    // A project without a project Sprite runs nothing.
+    // A project in a local checkout runs nothing with no `[sandbox]`.
     let local = code
         .execute(
             json!({"project": "local", "runtime": "bash", "code": "true"}),
@@ -1233,7 +1241,7 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         )
         .await
         .unwrap_err();
-    assert!(local.to_string().contains("sprite = true"), "{local}");
+    assert!(local.to_string().contains("[sandbox]"), "{local}");
     assert_eq!(local.kind(), ErrorKind::Refused);
     let gone = code
         .execute(
@@ -1534,7 +1542,7 @@ async fn an_unwatched_write_needs_the_switch_of_its_project() {
         refused.to_string().contains("unattended = true"),
         "{refused}"
     );
-    let code = SpriteCode::new(None, Arc::clone(&projects));
+    let code = code_of(&projects);
     let refused = code
         .execute(
             json!({"project": "app", "runtime": "bash", "code": "true"}),
@@ -1744,7 +1752,7 @@ mod own_sprite {
         let (_rig, holds, _main, third, _fourth) = chats().await;
         third.ok("project_sync", json!({})).await;
         third.fake.state.lock().unwrap().watch = Some((Arc::clone(&holds), 3));
-        let code = SpriteCode::new(None, Arc::clone(&third.projects));
+        let code = code_of(&third.projects);
         let input = json!({"project": "app", "runtime": "bash", "code": "true"});
         code.execute(input, &ctx_of("r", "c")).await.unwrap();
         let seen = third.fake.seen();
@@ -2122,7 +2130,7 @@ mod jobs {
     #[tokio::test]
     async fn a_long_run_points_at_start_job() {
         let (rig, _fake) = sprite_rig(false).await;
-        let code = SpriteCode::new(None, Arc::clone(&rig.projects));
+        let code = code_of(&rig.projects);
         let input =
             json!({"project": "app", "runtime": "bash", "code": "true", "timeout_secs": 1800});
         let error = code.execute(input, &ctx_of("r1", "c1")).await.unwrap_err();
@@ -2254,8 +2262,9 @@ mod jobs {
         rig.ok("project_sync", json!({"project": "app"})).await;
         fake.state.lock().unwrap().polls =
             VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
-        let code = SpriteCode::new(None, Arc::clone(&rig.projects))
+        let place = SpriteCode::new(Arc::clone(&rig.projects))
             .with_jobs(Some(background(&registry(), true)));
+        let code = ProjectCode::new(None, Arc::clone(&rig.projects), vec![Box::new(place)]);
         assert_eq!(
             code.input_schema()["properties"]["timeout_secs"]["maximum"],
             14_400
@@ -2513,7 +2522,7 @@ async fn the_tools_of_a_project_sprite_declare_their_effects_and_say_where_they_
             "{name}"
         );
     }
-    let code = SpriteCode::new(None, Arc::clone(&rig.projects));
+    let code = code_of(&rig.projects);
     assert_eq!(code.effect(), ToolEffect::External);
     assert!(code.labels().iter().any(|l| l == "untrusted_input"));
     assert!(code.description().contains("app"));

@@ -13,8 +13,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{
-    ConfigError, RawTools, RemoteSanMateo, RemoteToken, SanMateoConfig, ToolsConfig,
-    chat_relay::service_url, is_name, is_repo, is_variable,
+    ConfigError, RawTools, RemoteSanMateo, RemoteToken, SanMateoConfig, SandboxBackend,
+    SandboxConfig, ToolsConfig, chat_relay::service_url, is_name, is_repo, is_variable,
 };
 
 /// The longest project name.
@@ -39,8 +39,7 @@ pub enum ProjectTools {
     #[default]
     Typed,
     /// `run_code` with the checkout as its work folder, and no typed file
-    /// tools. `run_code` reaches a checkout only on a project Sprite, so
-    /// the config needs `sprite = true` on each project.
+    /// tools. So the config needs a `[sandbox]` that reaches the checkout.
     Shell,
 }
 
@@ -68,8 +67,8 @@ pub(super) struct RawProjects {
     git_token_env: Option<String>,
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
-    /// `run_code` in the checkout. `run_code` reaches a checkout only on a
-    /// project Sprite, so `shell` needs `sprite = true` on each project.
+    /// `run_code` in the checkout, so it needs `[sandbox]` with the backend
+    /// `process`, `seatbelt` or `host`.
     tools: Option<ProjectTools>,
     /// The projects.
     #[serde(default)]
@@ -368,11 +367,12 @@ pub(super) fn with_tools(
     raw_tools: &RawTools,
     raw: Option<RawProjects>,
     san_mateo: Option<&SanMateoConfig>,
+    sandbox: Option<&SandboxConfig>,
     retired: &mut Vec<String>,
 ) -> Result<(ToolsConfig, Option<ProjectsConfig>), ConfigError> {
     let tools = super::tools(raw_tools)?;
     let section = raw
-        .map(|raw| projects(raw, san_mateo, retired))
+        .map(|raw| projects(raw, san_mateo, sandbox, retired))
         .transpose()?;
     Ok((tools, section))
 }
@@ -475,7 +475,7 @@ fn reachable(
     Ok(())
 }
 
-/// Checks the `[projects]` section against `[san_mateo]`. A
+/// Checks the `[projects]` section against `[san_mateo]` and `[sandbox]`. A
 /// retired key adds a note to `retired`.
 ///
 /// # Errors
@@ -484,6 +484,7 @@ fn reachable(
 fn projects(
     raw: RawProjects,
     san_mateo: Option<&SanMateoConfig>,
+    sandbox: Option<&SandboxConfig>,
     retired: &mut Vec<String>,
 ) -> Result<ProjectsConfig, ConfigError> {
     let bad = |why: String| ConfigError::Projects(why);
@@ -556,13 +557,16 @@ fn projects(
         });
     }
     // The shell mode hides the typed file tools, so `run_code` must reach
-    // each checkout. It reaches one only on a project Sprite.
+    // each checkout.
+    let code_is_local =
+        sandbox.is_some_and(|sandbox| !matches!(sandbox.backend, SandboxBackend::Firecracker(_)));
     if tools == ProjectTools::Shell
+        && !code_is_local
         && let Some(local) = projects.iter().find(|project| !project.sprite)
     {
         return Err(bad(format!(
-            "tools = \"shell\" needs run_code in each checkout, and run_code reaches a \
-             checkout only on a project Sprite: project `{}` has no `sprite = true`",
+            "tools = \"shell\" needs run_code in the checkout of project `{}`: add [sandbox] with \
+             the backend process, seatbelt or host",
             local.name
         )));
     }

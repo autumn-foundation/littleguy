@@ -2087,7 +2087,7 @@ scopes = ["repo"]
 [projects]
 # agent = "laptop"                         # names the branches; the default is littleguy
 # dir = "projects"                         # next to lg.toml; ~ works as in [skills]
-# tools = "typed"                          # "shell" waits for run_code in a project
+# tools = "typed"                          # "shell" leaves the files to run_code
 
 [[projects.project]]
 name = "app"
@@ -2168,8 +2168,35 @@ project.
 A heartbeat works in a project only with `unattended = true`. Then it
 may sync, edit, run code, push and open PRs there, with no
 approval and no cap (ADR `one-permission-model`). On the `host` backend
-that code runs as `lg`, with no isolation. `run_code` in an isolated
-checkout waits for the next engine release (ADR `coding-in-a-project`).
+that code runs as `lg`, with no isolation.
+
+With `[sandbox]`, `run_code` takes a `project` and runs in its checkout, so
+the assistant builds and tests there (ADR
+[`code-runs-in-the-local-checkout`](docs/adr/code-runs-in-the-local-checkout.md)).
+What the code writes in the checkout stays, and `approve` decides when a call
+waits. On a Mac, this runs it with no approval and no network, and it writes
+only in the checkout:
+
+```toml
+[sandbox]
+backend = "seatbelt"
+work_dir = "/Users/you/lg-work"     # for a call with no project
+approve = "local"
+# read_only = ["/opt/homebrew"]     # the tools that a build needs
+
+[sandbox.limits.max]
+timeout_secs = 1800        # the default is 300
+memory_mib = 8192
+```
+
+On Linux, take `backend = "process"` and `files = "private"`, with no
+`work_dir`. There, `toolchains = ["rust"]` builds offline from the crates in
+your cargo home. `backend = "host"` needs no list of tools on either system,
+because it isolates nothing.
+
+The `firecracker` backend shares no folder with the machine, and the `process`
+backend needs an `lg` that does not run as root. Git does not work inside a
+run: the git folder stays out of its reach.
 
 With `sprite = true` (feature `project-sprite`) and the git proxy of zerg, the work tree of the
 project lives on a project Sprite of its own, which zerg makes and holds
@@ -2187,8 +2214,8 @@ Sprite stays until you remove it on the Projects page of zerg.
 `tools = "shell"` hides `project_read` and `project_edit` and leaves
 `run_code` in the checkout. A strong model can do better with fewer,
 larger calls, and a weak one much worse, so `typed` stays the default.
-`run_code` reaches a checkout only on a project Sprite, so `shell` needs
-`sprite = true` on each project. The config refuses it otherwise.
+`shell` needs a `[sandbox]` that reaches the checkout, and the config refuses
+it otherwise.
 
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as

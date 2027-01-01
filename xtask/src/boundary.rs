@@ -183,12 +183,17 @@ pub fn check(root: &Path, args: &BoundaryArgs) -> Result<()> {
     )
 }
 
-/// Builds `lg` with all features, and starts it on `docs/config/laptop.toml`
-/// in a fresh home.
+/// The tests that need the system of a laptop: code in a checkout runs on the
+/// real sandbox of this system, and no other job has Seatbelt.
+const ON_THIS_SYSTEM: [&str; 2] = ["projects::local::", "sandbox::checkout::"];
+
+/// Builds `lg` with all features, starts it on `docs/config/laptop.toml`
+/// in a fresh home, and runs the tests of [`ON_THIS_SYSTEM`].
 ///
 /// # Errors
 ///
-/// Returns an error when the build fails or `lg serve` does not start.
+/// Returns an error when the build fails, `lg serve` does not start or a test
+/// fails.
 pub fn laptop(root: &Path) -> Result<()> {
     sh::cargo()
         .args(["build", "--workspace", "--all-features", "--locked"])
@@ -208,6 +213,19 @@ pub fn laptop(root: &Path) -> Result<()> {
         println!("laptop: [{section}] does not start yet: {reason}");
     }
     println!("laptop: lg serve starts on {LAPTOP} with all features");
+    sh::cargo()
+        .args([
+            "test",
+            "--package",
+            "littleguy",
+            "--all-features",
+            "--locked",
+        ])
+        .args(["--bin", "lg", "--"])
+        .args(ON_THIS_SYSTEM)
+        .dir(root)
+        .echo()
+        .run()?;
     Ok(())
 }
 

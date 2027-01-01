@@ -31,6 +31,27 @@ const THREAD_HEADER: &str = "Zerg-Thread";
 /// The most bytes of one part of an output.
 const PART: usize = 64 * 1024;
 
+/// The git commands that look at the files of the checkout.
+const LOOKS: [&str; 6] = ["add", "checkout", "clean", "diff", "reset", "status"];
+
+/// The submodules in `listed`, the output of `git ls-files -s -t -z`, that
+/// git still looks into. Each path ends with a NUL.
+fn open_submodules(listed: &[u8]) -> Vec<u8> {
+    let mut paths = Vec::new();
+    for entry in listed.split(|byte| *byte == 0) {
+        // `<tag> <mode> <id> <stage>\t<path>`. The tag `S` is skip-worktree.
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let (about, path) = entry.split_at(tab);
+        if !about.starts_with(b"S ") && about.get(1..).is_some_and(|a| a.starts_with(b" 160000 ")) {
+            paths.extend_from_slice(&path[1..]);
+            paths.push(0);
+        }
+    }
+    paths
+}
+
 /// Takes each part of an output, and says whether to read on.
 type TakePart<'a> = dyn FnMut(&[u8]) -> ControlFlow<()> + Send + 'a;
 
@@ -210,7 +231,6 @@ impl Git {
     /// # Errors
     ///
     /// Returns why git did not run, or its stderr when it failed.
-    #[cfg(any(feature = "project-sprite", feature = "house-rules"))]
     pub async fn bytes_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
         use tokio::io::AsyncWriteExt as _;
         let mut command = self.command(args, None);
@@ -351,10 +371,57 @@ impl Git {
         }
     }
 
+    /// Tells git to leave each submodule of the checkout alone.
+    ///
+    /// git runs `git status` in a submodule, and that one reads the config
+    /// of the submodule. The config can name a program, such as a filter,
+    /// and code in the checkout can write it. So the program would run as
+    /// `lg`, outside the sandbox. The mark is in the index, which no code in
+    /// the checkout reaches. `lg` never fills a submodule, so nothing is lost.
+    async fn close_submodules(&self) -> Result<(), String> {
+        let mut listed = Vec::new();
+        let mut take = |part: &[u8]| {
+            listed.extend_from_slice(part);
+            ControlFlow::Continue(())
+        };
+        let (ok, stderr) = self
+            .spawn_as_is(&["ls-files", "-s", "-t", "-z"], false, &mut take)
+            .await?;
+        if !ok {
+            return Err(format!(
+                "git ls-files failed: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            ));
+        }
+        let open = open_submodules(&listed);
+        if open.is_empty() {
+            return Ok(());
+        }
+        self.bytes_in(&["update-index", "--skip-worktree", "-z", "--stdin"], &open)
+            .await
+            .map(drop)
+    }
+
+    /// Runs `git` with `args`, as [`Self::spawn_as_is`] does. A command that
+    /// looks at the checkout closes its submodules first.
+    async fn spawn(
+        &self,
+        args: &[&str],
+        remote: bool,
+        take: &mut TakePart<'_>,
+    ) -> Result<(bool, Vec<u8>), String> {
+        if let Some(command) = args.first().filter(|command| LOOKS.contains(command)) {
+            self.close_submodules()
+                .await
+                .map_err(|error| format!("git {command} did not start: {error}"))?;
+        }
+        self.spawn_as_is(args, remote, take).await
+    }
+
     /// Runs `git` with `args`, and gives each part of its stdout to `take`.
     /// Returns whether it ended well or `take` stopped it, and at most
     /// [`MAX_OUTPUT`] bytes of its stderr.
-    async fn spawn(
+    async fn spawn_as_is(
         &self,
         args: &[&str],
         remote: bool,

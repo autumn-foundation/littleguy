@@ -10,7 +10,8 @@ Mark chose to build it, engine first. The project tools are built (see
 the amendment at the end). `run_code` in a project, `project_fetch` and
 the toolchains needed the engine release with read-write folders
 (autumn-harvest issue #2952). Engine 0.12, which littleguy uses, has it.
-`run_code` in a project runs on its project Sprite (ADR
+`run_code` in a project runs in the local checkout (ADR
+`code-runs-in-the-local-checkout`), or on its project Sprite (ADR
 `a-project-runs-on-its-own-sprite`). zerg ADR `repos-through-zerg` is the other
 half.
 
@@ -312,3 +313,9 @@ that is reliant on me flipping it".
 2027-01-01. Without `git_url` and `git_token_env`, git reaches GitHub with
 the account that the owner connected (ADR `projects-with-your-own-account`).
 The git proxy of zerg stays one way to plug in.
+
+## Amendment: code runs in the local checkout
+
+2027-01-01. `run_code` with `project` runs in the checkout on this machine, in
+the `[sandbox]` of the owner (ADR `code-runs-in-the-local-checkout`).
+`project_fetch` is not built. A cargo build uses the toolchain of `[sandbox]`.

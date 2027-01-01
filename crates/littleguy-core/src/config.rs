@@ -4906,6 +4906,7 @@ fn grants(
     raw_projects: Option<projects::RawProjects>,
     raw_permissions: Option<permissions::RawPermissions>,
     san_mateo: Option<&SanMateoConfig>,
+    sandbox: Option<&SandboxConfig>,
 ) -> Result<
     (
         ToolsConfig,
@@ -4916,7 +4917,8 @@ fn grants(
     ConfigError,
 > {
     let mut retired = Vec::new();
-    let (tools, projects) = projects::with_tools(raw_tools, raw_projects, san_mateo, &mut retired)?;
+    let (tools, projects) =
+        projects::with_tools(raw_tools, raw_projects, san_mateo, sandbox, &mut retired)?;
     let permissions =
         permissions::permissions(raw_permissions, raw_tools, tools.files, &mut retired)?;
     Ok((tools, projects, permissions, retired))
@@ -5145,16 +5147,17 @@ impl Config {
                 )
             })
             .transpose()?;
+        let (sandbox_section, scripts_section, jobs_section) =
+            sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
         let (tools_section, projects_section, permissions_section, mut retired) = grants(
             &raw.tools,
             raw.projects,
             raw.permissions,
             san_mateo_section.as_ref(),
+            sandbox_section.as_ref(),
         )?;
         retired.extend(san_mateo_note.flatten());
         let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
-        let (sandbox_section, scripts_section, jobs_section) =
-            sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
         no_fleet(raw.fleet.as_ref())?;
         let owner = owner::owner(raw.owner, default_owner, raw.durability.is_some())?;
         let owner = durable_owner(owner, raw.durability.is_some())?;
@@ -7093,14 +7096,34 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("[san_mateo]")));
-        // The shell mode needs run_code in each checkout, so each project
-        // lives on a project Sprite.
+        // The shell mode needs run_code in each checkout.
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
         let local = bad(&format!("[projects]\ntools = \"shell\"\n{}", one("")));
         assert!(
-            local.contains("project Sprite") && local.contains("`app`"),
+            local.contains("[sandbox]") && local.contains("`app`"),
             "{local}"
         );
+        for (sandbox, reaches) in [
+            ("backend = \"process\"", true),
+            ("backend = \"seatbelt\"\nwork_dir = \"/work\"", true),
+            ("backend = \"host\"\nnetwork = true", true),
+            (
+                "backend = \"firecracker\"\n[sandbox.firecracker]\nfirecracker = \"/f\"\n\
+                 jailer = \"/j\"\nkernel = \"/k\"\nrootfs = \"/r\"\nuid = 1\ngid = 1",
+                false,
+            ),
+        ] {
+            let text = format!(
+                "[projects]\ntools = \"shell\"\n{}[sandbox]\n{sandbox}\n",
+                one("")
+            );
+            assert_eq!(
+                parse(&text).is_ok(),
+                reaches,
+                "{sandbox}: {:?}",
+                parse(&text).err()
+            );
+        }
         let boxed = parse(&format!(
             "[projects]\ntools = \"shell\"\n{}",
             one("sprite = true\n")

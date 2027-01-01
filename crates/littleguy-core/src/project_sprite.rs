@@ -35,7 +35,7 @@ pub enum Route {
 /// - `writes`: whether the tool is a project write, such as an edit, a
 ///   run or a restore.
 /// - `sprite_only`: whether the tool exists only on a project Sprite, such
-///   as `run_code` with `project` or a checkpoint.
+///   as a checkpoint.
 #[must_use]
 pub const fn route(
     sprites: &[bool],

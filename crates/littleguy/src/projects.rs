@@ -20,6 +20,8 @@
 
 #[cfg(feature = "change-review")]
 pub mod change_review;
+#[cfg(any(feature = "sandbox", feature = "project-sprite"))]
+pub mod code;
 pub mod files;
 #[cfg(feature = "mutants")]
 pub mod gate;
@@ -28,6 +30,8 @@ pub mod git;
 pub mod house_rules;
 pub mod issues;
 pub mod job_log;
+#[cfg(feature = "sandbox")]
+pub mod local;
 pub mod login;
 pub mod no_change;
 pub mod reviews;
@@ -2275,7 +2279,7 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
 /// `[projects] tools = "shell"` leaves out `project_read` and
 /// `project_edit`: the model works on the files with `run_code` (ADR
 /// `the-harness-fits-the-model`). Git, the branch, the PR and the issue
-/// tools stay, because they go through the proxy of zerg.
+/// tools stay, because no run reaches the git folder or the account.
 #[must_use]
 pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
     let typed = projects.config.tools == littleguy_core::ProjectTools::Typed;

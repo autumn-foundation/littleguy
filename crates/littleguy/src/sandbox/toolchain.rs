@@ -162,6 +162,22 @@ impl Watch {
         config
     }
 
+    /// `config` with each toolchain that the host gave at start, with no log
+    /// line. The start of the sandbox logged them.
+    #[cfg(feature = "projects")]
+    #[must_use]
+    pub fn found(&self, config: &SandboxConfig) -> SandboxConfig {
+        let mut config = config.clone();
+        for found in self
+            .started
+            .iter()
+            .filter_map(|(_, found)| found.as_ref().ok())
+        {
+            merge(&mut config, found.clone());
+        }
+        config
+    }
+
     /// Logs a warning for each project in `read_only` whose toolchain file
     /// names another toolchain than the sandbox has. The probe runs from
     /// `/`, so the sandbox has the default of the host. A shell in the

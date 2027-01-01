@@ -150,7 +150,23 @@ pub fn rig_with(
     configure: impl FnOnce(ProjectsConfig) -> ProjectsConfig,
     wrap: impl FnOnce(Projects) -> Projects,
 ) -> Rig {
-    let temp = tempfile::tempdir().unwrap();
+    rig_in(
+        tempfile::tempdir().unwrap(),
+        ticks,
+        seed_files,
+        configure,
+        wrap,
+    )
+}
+
+/// [`rig_with`] with each folder in `temp`.
+pub fn rig_in(
+    temp: tempfile::TempDir,
+    ticks: bool,
+    seed_files: &[(&str, &str)],
+    configure: impl FnOnce(ProjectsConfig) -> ProjectsConfig,
+    wrap: impl FnOnce(Projects) -> Projects,
+) -> Rig {
     let seed = temp.path().join("seed");
     std::fs::create_dir_all(seed.join("src")).unwrap();
     std::fs::create_dir_all(seed.join(".github/workflows")).unwrap();

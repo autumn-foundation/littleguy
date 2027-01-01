@@ -47,6 +47,8 @@ use autumn_harvest::sandbox::{
 use littleguy_core::{FirecrackerConfig, SandboxFiles};
 use littleguy_core::{SandboxApprove, SandboxBackend, SandboxConfig};
 
+#[cfg(all(feature = "sandbox", feature = "projects"))]
+pub mod checkout;
 #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
 pub mod host;
 #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
@@ -367,7 +369,28 @@ fn host_backend(dir: Option<PathBuf>, secrets: &[String]) -> Result<Arc<dyn Back
         work_dir = %dir.display(),
         "the host backend runs code as lg itself, with the network and no isolation; the code can read the environment of lg and reach its socket"
     );
+    host_backend_in(dir, secrets)
+}
+
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
+/// The `host` backend in the folder `dir`, with no log line. The start logs
+/// one for each call.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a build with no host backend refuses, so both share one signature"
+)]
+fn host_backend_in(dir: PathBuf, secrets: &[String]) -> Result<Arc<dyn Backend>> {
     Ok(Arc::new(host::HostBackend::new(dir, secrets)))
+}
+
+#[cfg(all(
+    feature = "sandbox",
+    feature = "projects",
+    not(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))
+))]
+/// Refuses the `host` backend, as [`host_backend`] does.
+fn host_backend_in(dir: PathBuf, secrets: &[String]) -> Result<Arc<dyn Backend>> {
+    host_backend(Some(dir), secrets)
 }
 
 #[cfg(all(feature = "sandbox", not(feature = "host-code")))]
@@ -713,27 +736,34 @@ fn runtime_with(backend: Arc<dyn Backend>, policy: SandboxPolicy) -> Result<Arc<
 /// A backend that runs code as a host process. With `files = "private"`,
 /// each call gets a new root that holds only the system folders and the
 /// `read_only` folders (ADR 0064).
+fn process(files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
+    if *files == SandboxFiles::Shared {
+        tracing::warn!(
+            "the sandbox runs code as a host process that sees the files of the daemon; this is for development only"
+        );
+    }
+    process_in(files, Vec::new())
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+/// The process backend, whose private root also holds the folders
+/// `read_write`. A change there stays on the host.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "off Linux the same function refuses, so both share one signature"
 )]
-fn process(files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
+fn process_in(files: &SandboxFiles, read_write: Vec<PathBuf>) -> Result<Arc<dyn Backend>> {
     use autumn_harvest::sandbox::exec::ExecOptions;
     use autumn_harvest::sandbox::fs_isolation::{FsIsolation, PIVOT_READ_ONLY};
     let fs = match files {
-        SandboxFiles::Shared => {
-            tracing::warn!(
-                "the sandbox runs code as a host process that sees the files of the daemon; this is for development only"
-            );
-            FsIsolation::Shared
-        }
+        SandboxFiles::Shared => FsIsolation::Shared,
         SandboxFiles::Private { read_only } => FsIsolation::Pivot {
             read_only: PIVOT_READ_ONLY
                 .iter()
                 .map(std::path::PathBuf::from)
                 .chain(read_only.iter().cloned())
                 .collect(),
-            read_write: Vec::new(),
+            read_write,
         },
     };
     Ok(Arc::new(
@@ -748,6 +778,12 @@ fn process(files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
 /// Refuses the process backend, because the engine builds it only on Linux.
 fn process(_files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
     anyhow::bail!(only_on_linux("process"))
+}
+
+#[cfg(all(feature = "sandbox", feature = "projects", not(target_os = "linux")))]
+/// Refuses the process backend, as [`process`] does.
+fn process_in(files: &SandboxFiles, _read_write: Vec<PathBuf>) -> Result<Arc<dyn Backend>> {
+    process(files)
 }
 
 #[cfg(all(feature = "sandbox", not(target_os = "linux")))]

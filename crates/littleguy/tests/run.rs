@@ -598,7 +598,7 @@ mod on_a_provider {
 
     /// A project, and the San Mateo remote that it needs.
     #[cfg(all(unix, feature = "projects"))]
-    const PROJECT_CONFIG: &str = "[san_mateo.remote]\nurl = \"https://zerg.example/sm\"\n\
+    const PROJECT_CONFIG: &str = "[san_mateo.remote]\nurl = \"https://remote.example/sm\"\n\
         bearer_env = \"LG_TEST_REMOTE\"\n\
         [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n\
         [projects]\n[[projects.project]]\nname = \"app\"\n\

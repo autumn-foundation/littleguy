@@ -275,7 +275,7 @@ fn listing(stores: &SqliteStores, optimize: Option<OptimizeConfig>) -> Result<Re
         measure_blocked: off(optimize, true).or_else(|| too_few_held_out(held_out)),
     };
     let runs = stores
-        .prompt_runs(LISTED_RUNS)?
+        .refine_runs(LISTED_RUNS)?
         .into_iter()
         .map(entry)
         .collect();

@@ -687,7 +687,7 @@ CREATE TABLE IF NOT EXISTS mutant_progress (
     progress   TEXT NOT NULL
 );
 -- Version 60 (ADR `mutants-run-in-shards`): the build that fits in the
--- memory of the project Sprite.
+-- memory of the machine that builds the project.
 CREATE TABLE IF NOT EXISTS mutant_builds (
     project    TEXT PRIMARY KEY,
     frugal     INTEGER NOT NULL,

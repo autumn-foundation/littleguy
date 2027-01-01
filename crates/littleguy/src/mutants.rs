@@ -752,7 +752,7 @@ impl Progress {
                 String::from("the project Sprite lost the mutant folder")
             }
             StepError::Memory(why) if !begun.first => format!(
-                "the project Sprite ran out of memory, though this build fitted before. Another \
+                "the machine of the project ran out of memory, though this build fitted before. Another \
                  build probably ran beside it: {why}"
             ),
             StepError::Memory(why) => format!(
@@ -858,7 +858,7 @@ async fn walk(
                 let build = progress.build();
                 let failed = progress.fail(error, begun);
                 // Each push starts a new run. It must not take the memory of
-                // the Sprite again to learn the same.
+                // the machine again to learn the same.
                 if progress.build() != build {
                     stores.keep_mutant_build(&run.project, progress.build(), now_ms())?;
                 }

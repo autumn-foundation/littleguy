@@ -25,7 +25,7 @@ pub const KEEP_FINISHED: usize = 500;
 pub const MAX_TRIES: u32 = 3;
 
 /// How the mutant runs of a project build, so that the build fits in the
-/// memory of its Sprite. The default is the whole build.
+/// memory of its machine. The default is the whole build.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MutantBuild {
     /// One compiler and one test at a time.
@@ -548,7 +548,7 @@ impl SqliteStores {
     }
 
     /// Keeps `build` for the next runs of `project`: a larger one took the
-    /// memory of its Sprite at `now_ms`.
+    /// memory of its machine at `now_ms`.
     ///
     /// # Errors
     ///
@@ -572,7 +572,7 @@ impl SqliteStores {
     }
 
     /// The build that a new run of `project` starts with. After a day it is
-    /// the whole build again. Another build on the Sprite can be what took
+    /// the whole build again. Another build on the machine can be what took
     /// the memory, and a dependency can get smaller.
     ///
     /// # Errors

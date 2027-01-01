@@ -528,10 +528,10 @@ async fn a_run_never_mixes_two_builds() {
 }
 
 /// A push restarts the measure, and the next run has the same memory. It
-/// must not take the memory of the Sprite twice again to learn that.
+/// must not take the memory of the machine twice again to learn that.
 #[tokio::test]
 async fn a_later_run_starts_with_the_build_that_fitted() {
-    let (rig, stores, _, _zerg) = queued().await;
+    let (rig, stores, _, _proxy) = queued().await;
     let steps = fits_when_small(gains);
     let settings = setup(&rig, &steps);
     assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);

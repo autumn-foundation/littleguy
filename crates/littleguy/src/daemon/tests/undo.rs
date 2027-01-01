@@ -924,7 +924,7 @@ async fn a_missing_file_holds_no_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciliation_survives_the_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut daemon, model) = held_probe(dir.path()).await;
+    let (mut daemon, model) = Box::pin(held_probe(dir.path())).await;
     let answer = Request::Reconcile {
         id: 1,
         happened: Happened::Ran,
@@ -999,7 +999,7 @@ async fn held_probe(dir: &std::path::Path) -> (Daemon, Arc<Scripted>) {
 async fn approving_the_held_call_after_clear_or_not_run_still_leaves_one_approval() {
     for happened in [Happened::Clear, Happened::NotRun] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut daemon, model) = held_probe(dir.path()).await;
+        let (mut daemon, model) = Box::pin(held_probe(dir.path())).await;
         let answer = Request::Reconcile { id: 1, happened };
         daemon.handle_request(UID, answer).await;
         let end = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
@@ -1010,7 +1010,7 @@ async fn approving_the_held_call_after_clear_or_not_run_still_leaves_one_approva
             .await;
         let entry = waiting(&mut daemon).await;
         assert_eq!(entry.id, 2);
-        assert!(entry.happened.is_empty());
+        assert_eq!(entry.happened, [] as [Happened; 0]);
         assert!(entry.text.contains("until you approve"), "{}", entry.text);
     }
 }
@@ -1019,7 +1019,7 @@ async fn approving_the_held_call_after_clear_or_not_run_still_leaves_one_approva
 #[tokio::test(flavor = "multi_thread")]
 async fn clearing_an_outcome_still_needs_one_approval() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut daemon, model) = held_probe(dir.path()).await;
+    let (mut daemon, model) = Box::pin(held_probe(dir.path())).await;
     let answer = Request::Reconcile {
         id: 1,
         happened: Happened::Clear,
@@ -1035,7 +1035,7 @@ async fn clearing_an_outcome_still_needs_one_approval() {
         let entry = waiting(&mut daemon).await;
         assert_eq!(entry.id, id + 1);
         assert!(entry.text.contains("until you approve"), "{}", entry.text);
-        assert!(entry.happened.is_empty());
+        assert_eq!(entry.happened, [] as [Happened; 0]);
         assert!(!model.answered("reached"));
     }
     daemon.handle_request(UID, Request::Approve { id: 3 }).await;

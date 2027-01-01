@@ -76,7 +76,7 @@ async fn write(dir: &Path, history: usize, range: std::ops::Range<usize>, persis
 /// index of the directory.
 async fn ready(dir: &Path, history: usize) -> (AletheiaDb, Index) {
     let mut config = fleet_template(embedder().dimensions(), history);
-    assert!(!config.auto_vector_index);
+    config.auto_vector_index = false;
     config.path = dir.to_string_lossy().into_owned();
     let db = AletheiaDb::open(config).await.unwrap();
     let index = index::ready(&db).await.unwrap();
@@ -511,6 +511,7 @@ async fn equal_episodes_do_not_hide_facts_after_a_restart() {
         .collect();
     for start in 0..=8 {
         let mut config = fleet_template(256, TEST_HISTORY);
+        config.auto_vector_index = false;
         config.path = path.to_string_lossy().into_owned();
         let db = AletheiaDb::open(config).await.unwrap();
         let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::new(256));

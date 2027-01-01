@@ -394,9 +394,7 @@ pub fn says_locked(error: &str) -> bool {
 /// `aletheiadb-memory-is-durable`). The fleet sets the path.
 #[must_use]
 pub fn fleet_template(dimensions: u32, history: usize) -> AletheiaDbConfig {
-    let mut config = db_config(String::new(), dimensions, history);
-    config.auto_vector_index = false;
-    config
+    db_config(String::new(), dimensions, history)
 }
 
 /// Finishes the fleet open after the engine restores the directory. As
@@ -567,7 +565,7 @@ impl AletheiaStores {
     /// Runs the store on `db`, which a durable fleet opened at the data
     /// directory `dir` (ADR `aletheiadb-memory-is-durable`). The fleet
     /// holds the lock of the directory, so the store takes none. Open `db`
-    /// with [`fleet_template`] of the same `history` and call [`ready_on_fleet`].
+    /// with [`fleet_template`] of the same `history`.
     ///
     /// The fleet opens the directory, so this call cannot move it. Call
     /// [`settle`](Self::settle) before the fleet opens it. On

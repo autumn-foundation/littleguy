@@ -209,6 +209,10 @@ pub(crate) struct Search {
     pub as_of: Option<AletheiaTime>,
 }
 
+fn small_memory(total_nodes: usize) -> bool {
+    total_nodes <= super::recall::MAX_SEARCH
+}
+
 /// A restored HNSW graph can miss hits even when asked for every vector
 /// (#836). Bound the scan by the total node count, an O(1) check. Sort
 /// before projecting nodes so only the best k need their JSON fields.
@@ -322,10 +326,7 @@ impl Db {
 
     async fn search(&self, search: Search, exact_if_small: bool) -> DbResult<Vec<SimilarityHit>> {
         let run = self.inner.with_engine("semantic_search", move |engine| {
-            if exact_if_small
-                && search.as_of.is_none()
-                && engine.node_count() <= super::recall::MAX_SEARCH
-            {
+            if exact_if_small && search.as_of.is_none() && small_memory(engine.node_count()) {
                 return exact(engine, &search);
             }
             let mut query = SimilarityQuery::from_embedding(search.embedding)
@@ -754,6 +755,12 @@ mod tests {
     use super::super::graph::find_all;
     use super::super::tests::{add, embedder, replace, scope, store};
     use super::*;
+
+    #[test]
+    fn exact_search_has_a_total_node_budget() {
+        assert!(small_memory(4_096));
+        assert!(!small_memory(4_097));
+    }
 
     /// The guards of the test holder that are alive.
     static LIVE: AtomicU64 = AtomicU64::new(0);

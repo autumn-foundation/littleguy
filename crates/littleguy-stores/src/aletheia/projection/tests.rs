@@ -130,7 +130,6 @@ async fn each_open_of_a_store_on_disk_sweeps_the_copies_left_behind() {
     let db = autumn_plugin_aletheiadb::AletheiaDb::open(config)
         .await
         .unwrap();
-    crate::aletheia::ready_on_fleet(&db).await.unwrap();
     let store = AletheiaStores::on_fleet(db, &dir, embedder(), TEST_HISTORY, 0)
         .await
         .unwrap();

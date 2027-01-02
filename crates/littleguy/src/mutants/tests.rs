@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::mutant_gate::Outcome;
-use littleguy_core::mutant_plan::ArmReport;
+use littleguy_core::mutant_plan::{ArmReport, ChangedLines};
+use littleguy_core::mutant_tests::{Target, TestName, Written};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::{MAX_TRIES, MutantRun, NewMutantRun, RunState, Start};
 use serde_json::json;
@@ -27,6 +28,7 @@ type Act = Box<dyn Fn(Arm, &[String]) -> Result<ArmReport, StepError> + Send + S
 /// Steps that answer from a script and record each call.
 struct Fake {
     names: Vec<String>,
+    written: Written,
     act: Act,
     /// The answers of the prepares, before the names.
     prepares: Mutex<VecDeque<StepError>>,
@@ -37,6 +39,8 @@ struct Fake {
     frugal: Mutex<Vec<bool>>,
     /// Whether each arm step built without default features.
     small: Mutex<Vec<bool>>,
+    /// The tests of each arm step, and whether it ends at the first kill.
+    tests: Mutex<Vec<(Vec<String>, bool)>>,
 }
 
 impl std::fmt::Debug for Fake {
@@ -45,19 +49,56 @@ impl std::fmt::Debug for Fake {
     }
 }
 
+/// A test of the name `name`.
+fn test(name: &str) -> TestName {
+    TestName {
+        module: None,
+        root: false,
+        name: name.to_owned(),
+    }
+}
+
+/// What a fake arm builds.
+fn target(arg: &str) -> Target {
+    Target {
+        packages: vec![String::from("app")],
+        args: vec![arg.to_owned()],
+    }
+}
+
+/// A branch that adds one test and edits another one.
+fn both() -> Written {
+    Written {
+        added: vec![test("fresh")],
+        edited: vec![test("adds")],
+        ..Written::default()
+    }
+}
+
 impl Fake {
     fn new(
         names: Vec<String>,
         act: impl Fn(Arm, &[String]) -> Result<ArmReport, StepError> + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::with(both(), names, act)
+    }
+
+    /// The fake of a branch that writes the tests `written`.
+    fn with(
+        written: Written,
+        names: Vec<String>,
+        act: impl Fn(Arm, &[String]) -> Result<ArmReport, StepError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             names,
+            written,
             act: Box::new(act),
             prepares: Mutex::default(),
             calls: Mutex::default(),
             limits: Mutex::default(),
             frugal: Mutex::default(),
             small: Mutex::default(),
+            tests: Mutex::default(),
         })
     }
 
@@ -83,11 +124,16 @@ impl Shards for Fake {
         self.calls.lock().unwrap().push((key.to_owned(), kind));
         let failed = self.prepares.lock().unwrap().pop_front();
         let names = self.names.clone();
+        let written = self.written.clone();
         Box::pin(async move {
             failed.map_or_else(
                 || {
                     Ok(Prepared {
                         names,
+                        changed: ChangedLines::of_diff("+++ b/src/calc.rs\n@@ -0,0 +1 @@\n+x\n"),
+                        written,
+                        target: target("--lib"),
+                        old_target: target("--test=old"),
                         old: String::from("0ld"),
                     })
                 },
@@ -109,12 +155,22 @@ impl Shards for Fake {
             "0ld"
         };
         assert_eq!(step.tree, tree);
+        // The old arm does not have the files of the added tests.
+        let builds = if step.arm == Arm::New {
+            "--lib"
+        } else {
+            "--test=old"
+        };
+        assert_eq!(*step.target, target(builds));
         assert!((1..=SHARD).contains(&step.names.len()));
         let kind = format!("{} {}", step.arm.name(), step.names.len());
         self.calls.lock().unwrap().push((key.to_owned(), kind));
         self.limits.lock().unwrap().push(step.limit_secs);
         self.frugal.lock().unwrap().push(step.frugal);
         self.small.lock().unwrap().push(step.small);
+        let tests = step.tests.iter().map(|test| test.name.clone()).collect();
+        let tests = (tests, step.until_kill);
+        self.tests.lock().unwrap().push(tests);
         let answer = (self.act)(step.arm, step.names);
         let answer = if alive() {
             answer
@@ -131,6 +187,7 @@ fn all(names: &[String], of: impl Fn(&str) -> Outcome) -> ArmReport {
         baseline_ok: true,
         mutants: names.iter().map(|n| (n.clone(), of(n))).collect(),
         cut: false,
+        absent: false,
     }
 }
 
@@ -285,22 +342,17 @@ async fn a_run_with_no_verdict_wakes_nobody() {
 #[tokio::test]
 async fn a_run_measures_each_mutant_in_shards_and_a_gain_wakes_nobody() {
     let (rig, stores, id, _zerg) = queued().await;
-    let steps = Fake::new(names(20), ok(gains));
+    let steps = Fake::new(names(12), ok(gains));
     let (settings, told) = listening(&rig, &steps);
     assert_eq!(pass(&stores, &settings, 1_000).await.unwrap(), Pass::Ended);
-    assert_eq!(
-        steps.kinds(),
-        [
-            "prepare", "new 8", "old 8", "new 8", "old 8", "new 4", "old 4"
-        ]
-    );
+    assert_eq!(steps.kinds(), ["prepare", "new 8", "old 8", "new 4"]);
     // Each step has a key of its own.
     let mut keys = steps.keys();
     keys.dedup();
-    assert_eq!(keys.len(), 7);
+    assert_eq!(keys.len(), 4);
     let run = stores.mutant_run(id).unwrap().unwrap();
     assert_eq!(run.verdict.as_deref(), Some("gain"));
-    assert_eq!((run.counted, run.gained, run.lost), (20, 20, 0));
+    assert_eq!((run.counted, run.gained, run.lost), (8, 8, 0));
     assert!(told.lock().unwrap().is_empty());
     assert_eq!(pass(&stores, &settings, 2_000).await.unwrap(), Pass::Idle);
 }
@@ -329,6 +381,109 @@ async fn a_lost_kill_or_no_new_kill_is_no_gain() {
     assert_eq!(run.survivors.len(), 9);
 }
 
+/// The old suite does not have an added test, so nothing of it must run, and
+/// one kill is the whole answer.
+#[tokio::test]
+async fn a_branch_that_adds_a_test_runs_one_arm_and_ends_at_a_kill() {
+    let adds = || Written {
+        added: vec![test("fresh")],
+        ..Written::default()
+    };
+    let steps = Fake::with(adds(), names(12), ok(gains));
+    let run = end_of(&steps).await;
+    assert_eq!(steps.kinds(), ["prepare", "new 8"]);
+    assert_eq!((run.verdict.as_deref(), run.gained), (Some("gain"), 8));
+    assert_eq!(run.reason, "");
+    let fresh = (vec![String::from("fresh")], true);
+    assert_eq!(*steps.tests.lock().unwrap(), [fresh]);
+
+    let steps = Fake::with(adds(), names(12), ok(misses));
+    let run = end_of(&steps).await;
+    assert_eq!(steps.kinds(), ["prepare", "new 8", "new 4"]);
+    assert_eq!((run.verdict.as_deref(), run.missed), (Some("no_gain"), 12));
+}
+
+/// Most edits follow a change of the code. They must lose no kill, and they
+/// do not have to catch more.
+#[tokio::test]
+async fn a_branch_that_only_edits_a_test_must_lose_no_kill() {
+    let edits = || Written {
+        edited: vec![test("adds")],
+        ..Written::default()
+    };
+    // Only a missed mutant can show a lost kill.
+    let half = |_, names: &[String]| {
+        all(names, |name| {
+            if name.ends_with("m0") {
+                Outcome::Missed
+            } else {
+                Outcome::Caught
+            }
+        })
+    };
+    let steps = Fake::with(edits(), names(3), move |arm, names| Ok(half(arm, names)));
+    let run = end_of(&steps).await;
+    assert_eq!(steps.kinds(), ["prepare", "new 3", "old 1"]);
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+    assert!(
+        run.reason.contains("lost no kill: they catch 2 of 3"),
+        "{run:?}"
+    );
+
+    let steps = Fake::with(edits(), names(3), |arm, names| {
+        Ok(all(names, |_| match arm {
+            Arm::Old => Outcome::Caught,
+            Arm::New => Outcome::Missed,
+        }))
+    });
+    let run = end_of(&steps).await;
+    assert_eq!((run.verdict.as_deref(), run.lost), (Some("no_gain"), 3));
+}
+
+/// The test that the build leaves out could catch what the other ones miss.
+#[tokio::test]
+async fn a_build_without_one_of_the_tests_says_no_no_gain() {
+    let partial = |good: fn(Arm, &[String]) -> ArmReport| {
+        Fake::new(names(3), move |arm, names| {
+            let absent = arm == Arm::New;
+            Ok(ArmReport {
+                absent,
+                ..good(arm, names)
+            })
+        })
+    };
+    let run = end_of(&partial(misses)).await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"), "{run:?}");
+    assert!(run.reason.contains("not in this build"), "{run:?}");
+    let run = end_of(&partial(gains)).await;
+    assert_eq!(run.verdict.as_deref(), Some("gain"), "{run:?}");
+    let loses = |arm, names: &[String]| {
+        all(names, |_| match arm {
+            Arm::Old => Outcome::Caught,
+            Arm::New => Outcome::Missed,
+        })
+    };
+    let run = end_of(&partial(loses)).await;
+    assert_eq!(run.verdict.as_deref(), Some("no_gain"), "{run:?}");
+}
+
+/// An upgrade can come in the middle of a run that measured all the tests.
+#[tokio::test]
+async fn a_run_of_an_older_version_starts_again() {
+    let (rig, stores, id, _proxy) = queued().await;
+    assert_eq!(stores.start_mutant_run(id, 1, 100).unwrap(), Start::Started);
+    let old = json!({"step": 5, "prepared": true, "picked": 100, "left": ["m1"]});
+    stores
+        .save_mutant_progress(id, &old.to_string(), "", true)
+        .unwrap();
+    stores.requeue_running_mutant_runs().unwrap();
+    let steps = Fake::new(names(3), ok(gains));
+    pass(&stores, &setup(&rig, &steps), 1_000).await.unwrap();
+    assert_eq!(steps.kinds()[0], "prepare");
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 3));
+}
+
 #[tokio::test]
 async fn a_restart_goes_on_from_the_step_that_ran() {
     let (rig, stores, id, _zerg) = queued().await;
@@ -349,10 +504,10 @@ async fn a_restart_goes_on_from_the_step_that_ran() {
     let steps = Fake::new(names(12), ok(gains));
     let settings = setup(&rig, &steps);
     assert_eq!(pass(&stores, &settings, 2_000).await.unwrap(), Pass::Ended);
-    assert_eq!(steps.kinds(), ["old 8", "new 4", "old 4"]);
+    assert_eq!(steps.kinds(), ["old 8", "new 4"]);
     assert_eq!(steps.keys().first(), before.last());
     let run = stores.mutant_run(id).unwrap().unwrap();
-    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 12));
+    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 8));
     assert_eq!(stores.mutant_progress(id).unwrap(), None);
 }
 
@@ -377,7 +532,7 @@ async fn a_prepare_that_a_restart_cut_runs_under_a_new_key() {
 #[tokio::test]
 async fn a_lost_folder_is_prepared_again_and_keeps_the_shards() {
     let lost = Arc::new(Mutex::new(true));
-    let steps = Fake::new(names(16), move |arm, names| {
+    let steps = Fake::new(names(12), move |arm, names| {
         if arm == Arm::Old && std::mem::take(&mut *lost.lock().unwrap()) {
             return Err(StepError::Unprepared);
         }
@@ -386,11 +541,9 @@ async fn a_lost_folder_is_prepared_again_and_keeps_the_shards() {
     let run = end_of(&steps).await;
     assert_eq!(
         steps.kinds(),
-        [
-            "prepare", "new 8", "old 8", "prepare", "old 8", "new 8", "old 8"
-        ]
+        ["prepare", "new 8", "old 8", "prepare", "old 8", "new 4"]
     );
-    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 16));
+    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 8));
 }
 
 #[tokio::test]
@@ -610,7 +763,7 @@ async fn a_run_that_cannot_go_on_judges_the_shards_that_ended() {
     // The second shard never runs.
     let shards = |good: fn(Arm, &[String]) -> ArmReport| {
         let done = AtomicU32::new(0);
-        Fake::new(names(16), move |arm, names| {
+        Fake::new(names(12), move |arm, names| {
             if done.fetch_add(1, Ordering::SeqCst) >= 2 {
                 return Err(StepError::Failed(String::from("the disk is full")));
             }
@@ -622,7 +775,7 @@ async fn a_run_that_cannot_go_on_judges_the_shards_that_ended() {
     // A mutant that did not run could show the gain, so it is no `no_gain`.
     let run = end_of(&shards(misses)).await;
     assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
-    assert!(run.reason.contains("8 of 16"), "{}", run.reason);
+    assert!(run.reason.contains("8 of 12"), "{}", run.reason);
     assert!(run.reason.contains("the disk is full"), "{}", run.reason);
     assert_eq!(run.survivors.len(), 8);
     // With no shard at all, the reason is the failure.
@@ -645,11 +798,8 @@ async fn a_shard_that_the_clock_cut_leaves_its_mutants_for_the_next_one() {
         Ok(report)
     });
     let run = end_of(&steps).await;
-    assert_eq!(
-        steps.kinds(),
-        ["prepare", "new 8", "old 3", "new 5", "old 5"]
-    );
-    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 8));
+    assert_eq!(steps.kinds(), ["prepare", "new 8", "old 3", "new 5"]);
+    assert_eq!((run.verdict.as_deref(), run.counted), (Some("gain"), 3));
 }
 
 #[tokio::test]
@@ -722,9 +872,8 @@ async fn no_mutant_in_the_code_is_unmeasured() {
 
 #[tokio::test]
 async fn a_run_over_the_bound_runs_a_sample() {
-    let steps = Fake::new(names(300), ok(gains));
-    let run = end_of(&steps).await;
-    assert_eq!(run.counted, 100);
+    let run = end_of(&Fake::new(names(300), ok(misses))).await;
+    assert_eq!(run.counted, 12);
 }
 
 #[tokio::test]

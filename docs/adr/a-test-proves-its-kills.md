@@ -10,6 +10,10 @@ mutants that they kill. It is issue #282. It builds on
 [ADR: Sandbox toolchains](sandbox-toolchains.md). The runner needs
 `run_code` in a project. The section "As built" says where it runs.
 
+[ADR: A gate for the tests you write](a-gate-for-the-tests-you-write.md)
+narrows the sample and the suites: only the tests that the branch adds or edits
+run, on the code that they are for.
+
 ## Context
 
 A coding littleguy clones a repository into a project, edits it, pushes
@@ -148,7 +152,7 @@ agent (a zerg PR after this one).
 | Key | Default | Bound | What |
 |---|---|---|---|
 | `on` | `true` | | Off: no run, and `open_pr` works as before |
-| `max_mutants` | `100` | 10 to 2,000 | The mutants of one run |
+| `max_mutants` | `12` | 10 to 2,000 | The mutants of one run |
 | `timeout_secs` | `3600` | 60 to 21,600 | The wall clock of one arm |
 | `daily_runs` | `10` | 1 to 200 | The runs that may start in one day |
 

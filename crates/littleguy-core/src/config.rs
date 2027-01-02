@@ -7169,7 +7169,7 @@ mod tests {
         assert!(plain.on);
         assert_eq!(
             (plain.max_mutants, plain.timeout_secs, plain.daily_runs),
-            (100, 3_600, 10)
+            (12, 3_600, 10)
         );
         let set = parse(
             "[projects.mutants]\non = false\nmax_mutants = 2000\ntimeout_secs = 60\ndaily_runs = 200\n",

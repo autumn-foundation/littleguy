@@ -182,8 +182,9 @@ pub fn pr_gate(run: Option<&MutantRun>, head: &str) -> PrGate {
         RunState::Queued | RunState::Running => PrGate::stating(run.id, String::from(MEASURING)),
         RunState::Done => match run.verdict.as_deref() {
             Some("no_gain") => PrGate::Refuse(format!(
-                "the mutant gate found no gain: {}. The new tests must lose no kill and catch at \
-                 least one mutant that the old tests miss. Write a test that catches a \
+                "the mutant gate found no gain: {}. It ran only the tests that the branch adds or \
+                 edits. The new ones must catch at least one mutant, and an edited one must \
+                 lose no kill. Write a test that catches a \
                  survivor, and push again. The owner may open the branch anyway from the \
                  no-gain log. Survivors:\n{}",
                 counts(run),
@@ -231,7 +232,7 @@ pub fn run_json(run: &MutantRun) -> Value {
 
 /// The files of the tree of `head`, by path. A path that is not UTF-8 is
 /// left out.
-async fn tree_files(git: &Git, head: &str) -> Result<BTreeSet<String>, String> {
+pub(super) async fn tree_files(git: &Git, head: &str) -> Result<BTreeSet<String>, String> {
     let raw = git
         .bytes(&["ls-tree", "-r", "-z", "--name-only", head])
         .await?;

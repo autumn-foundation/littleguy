@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::mutant_gate::{self, Judgement, Outcome};
+use crate::mutant_tests::Target;
 
 /// The most survivors that a verdict lists.
 pub const MAX_SURVIVORS: usize = 20;
@@ -119,6 +120,70 @@ pub fn mutate_set(changed: &[&str], files: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
+/// How far from a changed line a mutant still counts as near, in lines. The
+/// mutant that replaces a function names its first line, and the change is
+/// often some lines below.
+const NEAR: u32 = 20;
+
+/// The lines that a branch changed, by file, as the head counts them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedLines(BTreeMap<String, Vec<(u32, u32)>>);
+
+impl ChangedLines {
+    /// The lines of `diff`, the output of `git diff -U0`. A hunk that only
+    /// removes lines counts as the two lines beside it.
+    #[must_use]
+    pub fn of_diff(diff: &str) -> Self {
+        let mut found = Self::default();
+        let mut file = None;
+        // The lines of the hunk that are left. A changed line can look like
+        // the head of a file.
+        let mut body = 0_u32;
+        for line in diff.lines() {
+            if body > 0 && line.starts_with(['+', '-']) {
+                body -= 1;
+            } else if let Some(path) = line.strip_prefix("+++ ") {
+                file = path.strip_prefix("b/").map(str::to_owned);
+            } else if let Some((old, (start, count))) = hunk_of(line) {
+                body = old.saturating_add(count);
+                if let Some(file) = &file {
+                    // With no new line, git names the line before the gap.
+                    let more = if count == 0 { 1 } else { count - 1 };
+                    let last = start.saturating_add(more);
+                    found.0.entry(file.clone()).or_default().push((start, last));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the mutant `name` is at most [`NEAR`] lines from a change.
+    #[must_use]
+    pub fn near(&self, name: &str) -> bool {
+        let Some((file, line)) = line_of(name) else {
+            return false;
+        };
+        self.0.get(&file).is_some_and(|hunks| {
+            hunks.iter().any(|&(first, last)| {
+                line >= first.saturating_sub(NEAR) && line <= last.saturating_add(NEAR)
+            })
+        })
+    }
+}
+
+/// How many old lines `@@ -a,b +c,d @@` has, and the start and the count of
+/// its new ones. A count that is not there is 1.
+fn hunk_of(line: &str) -> Option<(u32, (u32, u32))> {
+    let mut parts = line.strip_prefix("@@ -")?.split(' ');
+    let range = |text: &str| {
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let (_, old): (u32, u32) = range(parts.next()?)?;
+    let new = range(parts.next()?.strip_prefix('+')?)?;
+    Some((old, new))
+}
+
 /// The key of `name` in the sample of `head`.
 fn sample_key(head: &str, name: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -128,21 +193,76 @@ fn sample_key(head: &str, name: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
+/// The name of the function that the mutant `name` changes, or `None` when the
+/// name does not say. `replace a::f -> T with X` and `... in a::f` give `f`.
+fn function_of(name: &str) -> Option<&str> {
+    let what = name.splitn(4, ':').nth(3)?.trim_start();
+    let path = match what.rsplit_once(" in ") {
+        Some((_, path)) => path,
+        None => what
+            .strip_prefix("replace ")?
+            .split(" -> ")
+            .next()?
+            .split(" with ")
+            .next()?,
+    };
+    let last = path.rsplit("::").next()?.trim();
+    (!last.is_empty()).then_some(last)
+}
+
+/// The most files where a word of a test names a function. `new` is in many
+/// files, so it says nothing of what the test calls.
+const MAX_NAMESAKES: usize = 3;
+
 /// At most `max` of `names`, with no copy, in the order of their shards.
 ///
-/// The names sort by the SHA-256 of `head` and the name, and the first `max`
-/// stay. So the same head always gives the same sample. The order also
-/// spreads the files over the shards, so a run that ends early still
-/// measured a fair part.
+/// Only the code that the tests of the branch are for stays: a function that
+/// one of `words`, the words of those tests, names, and the mutants near a
+/// line of `changed`. Functions that are both come first, then the other ones
+/// that the tests name. So the first mutant often gives the verdict.
+///
+/// Each part sorts by the SHA-256 of `head` and the name, and the first `max`
+/// stay. So the same head always gives the same sample.
 #[must_use]
-pub fn sample(head: &str, names: Vec<String>, max: usize) -> Vec<String> {
+pub fn sample(
+    head: &str,
+    names: Vec<String>,
+    changed: &ChangedLines,
+    words: &BTreeSet<String>,
+    max: usize,
+) -> Vec<String> {
     let unique: BTreeSet<String> = names.into_iter().filter(|name| fits(name)).collect();
-    let mut keyed: Vec<([u8; 32], String)> = unique
-        .into_iter()
-        .map(|name| (sample_key(head, &name), name))
+    let mut places: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for name in &unique {
+        if let (Some(function), Some((file, _))) = (function_of(name), name.split_once(':'))
+            && words.contains(function)
+        {
+            places.entry(function).or_default().insert(file);
+        }
+    }
+    let in_a_test = |name: &str| {
+        function_of(name)
+            .and_then(|function| places.get(function))
+            .is_some_and(|files| files.len() <= MAX_NAMESAKES)
+    };
+    let mut keyed: Vec<(u8, [u8; 32], &String)> = unique
+        .iter()
+        .filter_map(|name| {
+            let part = match (in_a_test(name), changed.near(name)) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => return None,
+            };
+            Some((part, sample_key(head, name), name))
+        })
         .collect();
     keyed.sort();
-    keyed.into_iter().take(max).map(|(_, name)| name).collect()
+    keyed
+        .into_iter()
+        .take(max)
+        .map(|(_, _, name)| name.clone())
+        .collect()
 }
 
 /// An output of `cargo mutants` that does not read.
@@ -177,22 +297,28 @@ pub fn examinable(files: &[String]) -> Vec<String> {
 /// The config file of `cargo mutants` for a run.
 ///
 /// It examines each file of [`examinable`], and, with `names`, only the
-/// mutants of those exact names. A run passes it with `--config`, so the
+/// mutants of those exact names, with the tests of `target`. A run passes it with `--config`, so the
 /// tool does not read the config of the repository.
 #[must_use]
-pub fn tool_config(files: &[String], names: Option<&[String]>) -> String {
+pub fn tool_config(files: &[String], only: Option<(&[String], &Target)>) -> String {
     let mut doc = toml::Table::new();
     let globs: Vec<toml::Value> = examinable(files)
         .into_iter()
         .map(toml::Value::String)
         .collect();
     doc.insert(String::from("examine_globs"), toml::Value::Array(globs));
-    if let Some(names) = names {
+    if let Some((names, target)) = only {
         let exact: Vec<toml::Value> = names
             .iter()
             .map(|name| toml::Value::String(format!("^{}$", regex::escape(name))))
             .collect();
         doc.insert(String::from("examine_re"), toml::Value::Array(exact));
+        let list = |words: &[String]| {
+            toml::Value::Array(words.iter().cloned().map(toml::Value::String).collect())
+        };
+        // A mutant of one package often has its test in another one.
+        doc.insert(String::from("test_package"), list(&target.packages));
+        doc.insert(String::from("additional_cargo_args"), list(&target.args));
     }
     toml::to_string(&doc).unwrap_or_default()
 }
@@ -227,6 +353,9 @@ pub struct ArmReport {
     pub mutants: BTreeMap<String, Outcome>,
     /// Whether the clock stopped the arm before its last mutant.
     pub cut: bool,
+    /// Whether the build had only a part of the tests to run.
+    #[serde(default)]
+    pub absent: bool,
 }
 
 /// The outcome of a summary of `cargo mutants`, or `None` for another one.

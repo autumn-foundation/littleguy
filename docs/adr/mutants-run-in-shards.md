@@ -249,6 +249,29 @@ Sprite also ends the jobs of the agent.
   failures happened while a job of the agent ran on the same Sprite. The
   reason now says that another build probably ran beside it.
 
+## Amendment: the changed lines go first
+
+Narrowed the same day by [ADR: A gate for the tests you
+write](a-gate-for-the-tests-you-write.md): the rest of the code no longer fills
+the sample, and only the written tests run.
+
+2027-01-01. A run on `autumn-harvest` measures about 26 of the 100 mutants of
+its sample before its time ends. A changed integration test names each source
+file of its crate, which is 45,000 mutants there. So a random sample hardly
+ever reached the code of the branch.
+
+- **The mutants near a changed line run first.** Near is 20 lines or less,
+  because the mutant that replaces a function names its first line.
+- **The order in each part is still random,** and the head still fixes it. The
+  rest of the code fills the sample, so a lost kill elsewhere still shows.
+- **A branch that changes only tests has no such line.** Its sample stays
+  random.
+- **The tests of a small build run side by side again.** One test at a time was
+  for a run whose tests could be what took the memory. A small build comes
+  after that did not help. On 4 cores, a mutant of `autumn-harvest` that no
+  test catches took 152 s, and all of it was tests. Side by side, the same
+  tests take about 70 s, and no test program passed 0.9 GB.
+
 ## Amendment: only a run with no gain wakes the agent
 
 2026-12-29. Mark: the littleguy does not need to read the verdict, because

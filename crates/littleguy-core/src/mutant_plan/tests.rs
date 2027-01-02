@@ -117,24 +117,105 @@ fn a_range_changes_tests_only_with_a_test_path() {
     assert!(!changes_tests(&[]));
 }
 
+/// `n` mutants, and the words of a test that names each one.
+fn named(n: usize) -> (Vec<String>, BTreeSet<String>) {
+    let names = (0..n).map(|i| format!("src/a.rs:{i}:1: replace m{i} -> u8 with 0"));
+    (names.collect(), (0..n).map(|i| format!("m{i}")).collect())
+}
+
+fn none() -> ChangedLines {
+    ChangedLines::default()
+}
+
 #[test]
 fn a_sample_under_the_bound_keeps_every_name() {
-    let names = vec!["b".to_owned(), "a".to_owned()];
-    let mut picked = sample("abc", names, 5);
+    let (names, words) = named(2);
+    let mut picked = sample("abc", names.clone(), &none(), &words, 5);
     picked.sort();
-    assert_eq!(picked, vec!["a", "b"]);
+    assert_eq!(picked, names);
 }
 
 #[test]
 fn a_sample_over_the_bound_is_fixed_by_the_head() {
-    let names: Vec<String> = (0..50).map(|n| format!("m{n}")).collect();
-    let one = sample("head1", names.clone(), 10);
-    let again = sample("head1", names.clone(), 10);
-    let other = sample("head2", names.clone(), 10);
+    let (names, words) = named(50);
+    let one = sample("head1", names.clone(), &none(), &words, 10);
+    let again = sample("head1", names.clone(), &none(), &words, 10);
+    let other = sample("head2", names.clone(), &none(), &words, 10);
     assert_eq!(one.len(), 10);
     assert_eq!(one, again);
     assert_ne!(one, other);
     assert!(one.iter().all(|name| names.contains(name)));
+}
+
+/// Only the code that the tests are for counts: what they name, and what the
+/// branch changes.
+#[test]
+fn a_sample_holds_only_the_code_of_the_tests() {
+    let changed = ChangedLines::of_diff(DIFF);
+    let words: BTreeSet<String> = ["big", "new", "at"].map(String::from).into();
+    let both = "src/a.rs:101:7: replace > with == in Calc::big";
+    let called = "src/b.rs:9:1: replace at -> P with Default::default()";
+    let near = "src/a.rs:100:1: replace other -> u8 with 0";
+    let mut names = vec![near, called, both, "src/b.rs:30:1: replace far with ()"];
+    // A name in many files does not say what the test calls.
+    names.extend([
+        "src/c.rs:1:1: replace new with ()",
+        "src/d.rs:1:1: replace new with ()",
+        "src/e.rs:1:1: replace new with ()",
+        "src/f.rs:1:1: replace new with ()",
+    ]);
+    let names: Vec<String> = names.into_iter().map(String::from).collect();
+    assert_eq!(
+        sample("h", names, &changed, &words, 99),
+        [both, called, near]
+    );
+}
+
+/// A diff with no context: lines 100 and 101 are new, line 300 changed, and
+/// the lines after 500 went.
+const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n\
+    index 1..2 100644\n\
+    --- a/src/a.rs\n\
+    +++ b/src/a.rs\n\
+    @@ -99,0 +100,2 @@ fn f() {\n\
+    +let x = 1;\n\
+    +++ b/src/trap.rs\n\
+    @@ -298 +300 @@\n\
+    -old\n\
+    +new\n\
+    \\ No newline at end of file\n\
+    @@ -499,3 +500,0 @@\n\
+    -a\n\
+    -b\n\
+    -c\n\
+    diff --git a/src/gone.rs b/src/gone.rs\n\
+    --- a/src/gone.rs\n\
+    +++ /dev/null\n\
+    @@ -1 +0,0 @@\n\
+    -x\n";
+
+#[test]
+fn a_diff_gives_the_lines_near_a_change() {
+    let changed = ChangedLines::of_diff(DIFF);
+    let near = |at: &str| changed.near(&format!("src/{at}:5: replace f"));
+    for at in ["a.rs:100", "a.rs:101", "a.rs:300", "a.rs:500", "a.rs:501"] {
+        assert!(near(at), "{at}");
+    }
+    assert!(
+        near("a.rs:80") && near("a.rs:121"),
+        "the code around counts"
+    );
+    for at in [
+        "a.rs:79",
+        "a.rs:122",
+        "a.rs:1",
+        "b.rs:100",
+        "trap.rs:300",
+        "gone.rs:1",
+    ] {
+        assert!(!near(at), "{at}");
+    }
+    assert!(!changed.near("no place"));
 }
 
 fn outcomes(baseline: &str, rows: &[(&str, &str)]) -> String {
@@ -185,6 +266,7 @@ fn report(baseline_ok: bool, rows: &[(&str, Outcome)]) -> ArmReport {
     ArmReport {
         baseline_ok,
         cut: false,
+        absent: false,
         mutants: rows.iter().map(|(n, o)| ((*n).to_owned(), *o)).collect(),
     }
 }
@@ -256,16 +338,16 @@ fn survivors_stop_at_the_bound() {
 proptest! {
     #[test]
     fn a_smaller_sample_starts_a_larger_one(n in 0usize..60, max in 1usize..40) {
-        let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
-        let whole = sample("h", names.clone(), n);
-        let part = sample("h", names, max);
+        let (names, words) = named(n);
+        let whole = sample("h", names.clone(), &none(), &words, n);
+        let part = sample("h", names, &none(), &words, max);
         prop_assert_eq!(&whole[..part.len()], &part[..]);
     }
 
     #[test]
     fn a_sample_never_passes_the_bound(n in 0usize..80, max in 1usize..40, head in "[a-f0-9]{8}") {
-        let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
-        let picked = sample(&head, names, max);
+        let (names, words) = named(n);
+        let picked = sample(&head, names, &none(), &words, max);
         prop_assert_eq!(picked.len(), n.min(max));
         let unique: BTreeSet<&String> = picked.iter().collect();
         prop_assert_eq!(unique.len(), picked.len());
@@ -287,8 +369,14 @@ proptest! {
 fn the_tool_config_names_the_files_and_the_exact_names() {
     let files = vec![String::from("src/calc.rs"), String::from("src/odd[1].rs")];
     let names = vec![String::from("src/calc.rs:2:32: replace > with == in big")];
-    let text = tool_config(&files, Some(&names));
+    let target = Target {
+        packages: vec![String::from("app")],
+        args: vec![String::from("--lib")],
+    };
+    let text = tool_config(&files, Some((&names, &target)));
     let doc: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(doc["test_package"][0].as_str(), Some("app"));
+    assert_eq!(doc["additional_cargo_args"][0].as_str(), Some("--lib"));
     assert_eq!(doc["examine_globs"].as_array().unwrap().len(), 1);
     assert_eq!(doc["examine_globs"][0].as_str(), Some("src/calc.rs"));
     let re = doc["examine_re"][0].as_str().unwrap();
@@ -345,8 +433,13 @@ fn only_files_in_a_folder_go_to_the_tool() {
 #[test]
 fn a_name_that_is_empty_or_too_long_is_left_out() {
     let long = "x".repeat(MAX_NAME_CHARS + 1);
-    let names = vec![String::new(), long, String::from("ok")];
-    assert_eq!(sample("h", names, 5), vec!["ok"]);
+    let (ok, words) = named(1);
+    let names = vec![
+        String::new(),
+        format!("src/a.rs:0:1: replace m0 with {long}"),
+        ok[0].clone(),
+    ];
+    assert_eq!(sample("h", names, &none(), &words, 5), ok);
     assert!(parse_outcomes("{}").is_err());
 }
 

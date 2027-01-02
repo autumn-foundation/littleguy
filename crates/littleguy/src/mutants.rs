@@ -6,9 +6,11 @@
 //!
 //! 1. prepares two arms on the project Sprite: `new` at the head, and `old`
 //!    with each changed test path as the fork point has it;
-//! 2. lists the mutants of the changed code in `new`, and takes a fixed
-//!    sample of `max_mutants`;
-//! 3. runs the sample in shards of [`SHARD`] mutants, each one in both arms;
+//! 2. lists the mutants in `new`, and takes a fixed sample of `max_mutants` in
+//!    the code that the tests of the branch are for;
+//! 3. runs only those tests on the sample, in shards of [`SHARD`] mutants. A
+//!    branch that only adds tests needs no `old` arm, and its run ends at the
+//!    first kill (ADR `a-gate-for-the-tests-you-write`);
 //! 4. pairs the outcomes by name, and records the verdict of
 //!    `littleguy_core::mutant_gate`. Only a run with no gain wakes the
 //!    agent, because only that one needs a new test. The runner writes each
@@ -25,8 +27,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use autumn_harvest_agent::BoxFuture;
-use littleguy_core::mutant_gate::Verdict;
-use littleguy_core::mutant_plan::{self, ArmReport};
+use littleguy_core::mutant_gate::{Outcome, Verdict};
+use littleguy_core::mutant_plan::{self, ArmReport, ChangedLines};
+use littleguy_core::mutant_tests::{Target, TestName, Written};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::mutant_runs::{MutantBuild, MutantEnding, MutantRun, RunState, Start};
 use serde::{Deserialize, Serialize};
@@ -77,6 +80,14 @@ const MIN_STEP_SECS: u64 = 600;
 pub struct Prepared {
     /// Each mutant of the changed code.
     pub names: Vec<String>,
+    /// The lines that the branch changed.
+    pub changed: ChangedLines,
+    /// The tests that the branch writes.
+    pub written: Written,
+    /// What the run builds for those tests.
+    pub target: Target,
+    /// What the old arm builds. It does not have the files of the added tests.
+    pub old_target: Target,
     /// The commit of the old arm.
     pub old: String,
 }
@@ -90,6 +101,12 @@ pub struct ArmStep<'a> {
     pub tree: &'a str,
     /// The mutants of the shard.
     pub names: &'a [String],
+    /// The tests to run.
+    pub tests: &'a [TestName],
+    /// What to build for those tests.
+    pub target: &'a Target,
+    /// Whether the step ends at the first kill, because it gives the verdict.
+    pub until_kill: bool,
     /// How long the tool may run, in seconds.
     pub limit_secs: u64,
     /// Whether an earlier step took the memory of the Sprite, so this one
@@ -389,8 +406,9 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
 fn news(run: &MutantRun, ending: &MutantEnding) -> String {
     format!(
         "The mutant gate of {} in {} found no gain: {} mutants counted, {} kills gained, {} lost, \
-         {} missed. The new tests lost a kill, or caught no fault that the old ones miss. Read \
-         the survivors with project_status, write a test that catches one, and push the branch \
+         {} missed. Only the tests that the branch adds or edits ran, on the code that it changes \
+         or that they name. An edited test lost a kill, or no new test caught a fault. Read the \
+         survivors with project_status, write a test that catches one, and push the branch \
          again.",
         run.branch, run.project, ending.counted, ending.gained, ending.lost, ending.missed
     )
@@ -443,6 +461,13 @@ struct Progress {
     prepared: bool,
     /// The commit of the old arm.
     old: String,
+    /// The tests that the branch writes. `None` in the progress of an older
+    /// version, whose run starts again.
+    written: Option<Written>,
+    /// What the new arm builds.
+    target: Target,
+    /// What the old arm builds.
+    old_target: Target,
     /// The mutants of the sample.
     picked: usize,
     /// The mutants with no outcome yet, in the order of the shards.
@@ -484,6 +509,56 @@ impl Progress {
             frugal: self.frugal,
             small: self.small,
         }
+    }
+
+    /// Whether the branch adds a test. Only an added test must catch a fault.
+    fn adds(&self) -> bool {
+        self.written.as_ref().is_some_and(|w| !w.added.is_empty())
+    }
+
+    /// Whether the branch edits a test. Only the old version of that test can
+    /// show a lost kill, so only then an old arm runs.
+    fn edits(&self) -> bool {
+        self.written.as_ref().is_some_and(|w| !w.edited.is_empty())
+    }
+
+    /// Whether the run has a kill that the old tests do not have.
+    fn has_gain(&self) -> bool {
+        self.new.mutants.iter().any(|(name, new)| {
+            *new == Outcome::Caught && self.old_report.mutants.get(name) == Some(&Outcome::Missed)
+        })
+    }
+
+    /// The tests of `arm`.
+    fn tests(&self, arm: Arm) -> Vec<TestName> {
+        let Some(written) = &self.written else {
+            return Vec::new();
+        };
+        match arm {
+            Arm::New => written
+                .added
+                .iter()
+                .chain(&written.edited)
+                .cloned()
+                .collect(),
+            Arm::Old => written.edited.clone(),
+        }
+    }
+
+    /// The mutants of `new` that the old arm must run: the missed ones, which
+    /// can show a lost kill, and the caught ones while an added test has no
+    /// gain to show.
+    fn for_old(&self, new: &ArmReport) -> Vec<String> {
+        let wants_gain = self.adds() && !self.has_gain();
+        new.mutants
+            .iter()
+            .filter(|(_, outcome)| match outcome {
+                Outcome::Missed => true,
+                Outcome::Caught => wants_gain,
+                _ => false,
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// What the status says of the run.
@@ -541,9 +616,26 @@ impl Progress {
             }
         });
         self.new.baseline_ok = true;
+        self.new.absent |= report.absent;
+        if none_ran {
+            return;
+        }
+        // The old tests do not have an added test, so they catch nothing with
+        // it. That needs no run.
+        if !self.edits() {
+            self.old_report.baseline_ok = true;
+            let missed = report.mutants.keys().map(|n| (n.clone(), Outcome::Missed));
+            self.old_report.mutants.extend(missed);
+            self.new.mutants.extend(report.mutants);
+            return;
+        }
         // The old arm must not run with no name: the tool reads that as
         // every mutant.
-        self.pending = (!none_ran).then_some(report);
+        if self.for_old(&report).is_empty() {
+            self.new.mutants.extend(report.mutants);
+        } else {
+            self.pending = Some(report);
+        }
     }
 
     /// Takes the report of the old arm on the shard that waits.
@@ -569,12 +661,15 @@ fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
     // A mutant that did not run could show the gain, so a cut run rejects
     // no branch for the lack of one. A lost kill still does. The counts and
     // the survivors stay, so the agent can act on them.
-    // A mutant ran when both arms have its outcome.
+    // The old arm ran each mutant of the new one that it had to, unless the
+    // clock cut it.
     let ran = progress
         .new
         .mutants
-        .keys()
-        .filter(|name| progress.old_report.mutants.contains_key(*name))
+        .iter()
+        .filter(|(name, new)| {
+            **new != Outcome::Missed || progress.old_report.mutants.contains_key(*name)
+        })
         .count();
     let cut = ran < progress.picked && judged.lost == 0 && judged.gained == 0;
     let (verdict, reason) = if cut {
@@ -586,6 +681,23 @@ fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
         (Verdict::Unmeasured, reason)
     } else if progress.small && judged.verdict == Verdict::Unmeasured {
         let reason = format!("{ran} mutants ran, and none of them shows a gain that counts");
+        (Verdict::Unmeasured, reason)
+    } else if progress.new.absent && judged.lost == 0 && judged.gained == 0 {
+        // The test that did not run could show the gain.
+        let reason = format!(
+            "{ran} mutants ran, and none of them shows a gain. Some tests that the branch adds \
+             or edits are not in this build, probably behind a feature that it leaves out"
+        );
+        (Verdict::Unmeasured, reason)
+    } else if !progress.adds() && judged.lost == 0 && judged.gained == 0 {
+        // An edit of a test, such as a new fixture field, must lose no kill.
+        // It does not have to catch more than before.
+        let caught = progress.new.mutants.values();
+        let caught = caught.filter(|new| **new == Outcome::Caught).count();
+        let reason = format!(
+            "the branch adds no test, and the tests that it edits lost no kill: they catch \
+             {caught} of {ran} mutants"
+        );
         (Verdict::Unmeasured, reason)
     } else {
         (judged.verdict, String::new())
@@ -640,7 +752,11 @@ fn next_step(progress: &Progress, clock: Clock) -> Next {
         return Next::Prepare;
     }
     if let Some(pending) = &progress.pending {
-        return Next::Old(pending.mutants.keys().cloned().collect());
+        return Next::Old(progress.for_old(pending));
+    }
+    // With no edited test, no kill can be lost, so a gain is the verdict.
+    if !progress.edits() && progress.has_gain() {
+        return Next::Done;
     }
     if progress.left.is_empty() || progress.spent_secs >= clock.budget() {
         return Next::Done;
@@ -690,11 +806,24 @@ impl Progress {
                 self.old = found.old;
                 // A second prepare keeps the shards that ended.
                 if self.picked == 0 {
-                    self.left = mutant_plan::sample(head, found.names, max);
+                    self.left = mutant_plan::sample(
+                        head,
+                        found.names,
+                        &found.changed,
+                        &found.written.words,
+                        max,
+                    );
                     self.picked = self.left.len();
                 }
-                return (self.picked == 0)
-                    .then(|| unmeasured("the mutant tool found no mutant in the changed code"));
+                self.written = Some(found.written);
+                self.target = found.target;
+                self.old_target = found.old_target;
+                return (self.picked == 0).then(|| {
+                    unmeasured(
+                        "the mutant tool found no mutant in the code that the branch changes or \
+                         that its tests name",
+                    )
+                });
             }
             Did::New(_, report) | Did::Old(report) if begun.first && !report.baseline_ok => {
                 return Some(unmeasured(format!(
@@ -894,10 +1023,18 @@ fn saved(stores: &SqliteStores, run: &MutantRun) -> Result<Progress> {
         let build = stores.mutant_build(&run.project, now_ms())?;
         return Ok(Progress::starting(build));
     };
-    Ok(serde_json::from_str(&text).unwrap_or_else(|error| {
+    let progress: Progress = serde_json::from_str(&text).unwrap_or_else(|error| {
         tracing::warn!(%error, run = run.id, "the progress of a mutant run does not read");
         Progress::default()
-    }))
+    });
+    // An older version measured another sample with all the tests.
+    if progress.prepared && progress.written.is_none() {
+        return Ok(Progress {
+            step: progress.step + 1,
+            ..Progress::starting(progress.build())
+        });
+    }
+    Ok(progress)
 }
 
 /// The key of the step `step` of `run`. It holds the head, so a run of an
@@ -932,6 +1069,12 @@ async fn take_step(
         arm,
         tree,
         names: &names,
+        tests: &progress.tests(arm),
+        target: match arm {
+            Arm::New => &progress.target,
+            Arm::Old => &progress.old_target,
+        },
+        until_kill: arm == Arm::New && !progress.edits(),
         limit_secs,
         frugal: progress.frugal,
         small: progress.small,

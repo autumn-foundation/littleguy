@@ -469,3 +469,64 @@ async fn the_page_of_a_thread_shows_a_message_with_no_answer() {
     };
     page.assert_selector_count("#unanswered button", 0);
 }
+
+/// ADR `a-side-thread-goes-on-after-an-early-stop`: the page of a thread
+/// says why its last turn stopped early, and its button lets the work go on
+/// once.
+#[cfg(feature = "thread-go-on")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_thread_says_why_it_stopped_early() {
+    use littleguy_core::SubthreadId;
+    use littleguy_core::early_stop::EarlyStop;
+    use littleguy_core::subthread::Event;
+    use littleguy_stores::SqliteStores;
+    use littleguy_stores::subthreads::TurnEnd;
+
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    let path = opened(&rig, &token).await;
+    let page = rig.client.get(&path).send().await;
+    page.assert_selector_count("#early-stop", 1);
+    page.assert_selector_count("#early-stop .approval", 0);
+    let id = SubthreadId::new(1).unwrap();
+    let memory = crate::memory::path_for(&rig.marker.with_file_name("lg.db"));
+    let stores = SqliteStores::open(memory).unwrap();
+    let stops = |goes_on| {
+        let end = TurnEnd::Early(EarlyStop {
+            reason: String::from("No <b> left"),
+            goes_on,
+        });
+        stores.move_subthread(id, Event::Start, 1_000).unwrap();
+        stores.end_subthread(id, 2_000, &end).unwrap();
+    };
+    stops(false);
+    let page = rig.client.get(&path).send().await;
+    page.assert_text_contains("#early-stop", "No <b> left.");
+    page.assert_text_contains("#early-stop", "in another way");
+    page.assert_selector_count("#early-stop button", 0);
+    let on = format!("{path}/go-on");
+    let refused = post(&rig, &token, &on, "").await;
+    refused.assert_body_contains("would stop the same way again");
+
+    stops(true);
+    // A page that stays open takes it with the list.
+    let list = rig.client.get("/threads?open=1").send().await;
+    list.assert_selector_count("#early-stop[hx-swap-oob] button", 1);
+    list.assert_text_contains("#thread-1 .state", "stopped early");
+    let sent = post(&rig, &token, &on, "").await;
+    sent.assert_status(200);
+    let to = sent
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("hx-redirect"));
+    assert_eq!(to.map(|(_, to)| to.as_str()), Some(path.as_str()));
+    let page = loop {
+        let page = rig.client.get(&path).send().await;
+        if page.text().contains("you said") {
+            break page;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    page.assert_selector_count("#early-stop .approval", 0);
+    page.assert_text_contains("#thread", "Go on from where you stopped.");
+}

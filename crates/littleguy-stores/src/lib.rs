@@ -149,7 +149,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 61;
+pub const SCHEMA_VERSION: i64 = 62;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -222,7 +222,9 @@ CREATE TABLE IF NOT EXISTS subthreads (
     failures_before INTEGER,
     segments_before INTEGER,
     last_turn_failed INTEGER NOT NULL DEFAULT 0,
-    turn_key   TEXT
+    turn_key   TEXT,
+    early_stop TEXT,
+    goes_on    INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS subthread_asks (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2087,6 +2089,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // message of the last turn, and why a message got no answer.
     ("subthreads", "turn_key", "TEXT"),
     ("subthread_asks", "error", "TEXT"),
+    // Version 62 (ADR `a-side-thread-goes-on-after-an-early-stop`): why the
+    // last turn gave no whole answer, and whether the same work can go on.
+    ("subthreads", "early_stop", "TEXT"),
+    ("subthreads", "goes_on", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

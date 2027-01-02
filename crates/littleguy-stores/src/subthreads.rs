@@ -15,6 +15,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
+use littleguy_core::early_stop::EarlyStop;
 use littleguy_core::subthread::{Event, Phase, step};
 use littleguy_core::thread_model::ThreadModel;
 use littleguy_core::{SubthreadId, ThreadMessageId};
@@ -84,6 +85,9 @@ pub struct Subthread {
     pub phase: Phase,
     /// Whether the last completed turn failed.
     pub last_turn_failed: bool,
+    /// Why the last completed turn gave no whole answer, when it did not
+    /// fail (ADR `a-side-thread-goes-on-after-an-early-stop`).
+    pub early_stop: Option<EarlyStop>,
     /// How many messages wait for their turn.
     pub queued: u32,
     /// How many messages got no answer, and wait for the owner.
@@ -114,7 +118,8 @@ impl Subthread {
 
 pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms, project, model, last_turn_failed, \
      (SELECT COUNT(*) FROM subthread_asks a WHERE a.thread = subthreads.id AND a.state = 'waits'), \
-     (SELECT COUNT(*) FROM subthread_asks a WHERE a.thread = subthreads.id AND a.state = 'failed')";
+     (SELECT COUNT(*) FROM subthread_asks a WHERE a.thread = subthreads.id AND a.state = 'failed'), \
+     early_stop, goes_on";
 
 pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
     let id: u32 = row.get(0)?;
@@ -145,6 +150,13 @@ pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
         opener: Opener::parse(&opener),
         phase: phase_of(&phase),
         last_turn_failed: row.get(8)?,
+        early_stop: match row.get(11)? {
+            Some(reason) => Some(EarlyStop {
+                reason,
+                goes_on: row.get(12)?,
+            }),
+            None => None,
+        },
         queued: row.get(9)?,
         unanswered: row.get(10)?,
         created_ms: row.get(4)?,
@@ -172,6 +184,17 @@ pub enum Moved {
     Refused(Subthread),
     /// No thread has the number.
     Unknown,
+}
+
+/// How a turn of a thread ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEnd<'a> {
+    /// It gave its answer.
+    Answered,
+    /// It failed, for this reason.
+    Failed(&'a str),
+    /// It stopped before its whole answer.
+    Early(EarlyStop),
 }
 
 impl SqliteStores {
@@ -299,9 +322,9 @@ impl SqliteStores {
     }
 
     /// Ends a turn and records its outcome in the same transaction as its
-    /// phase. `failed` says why the turn gave no answer. The message of such a
-    /// turn stays for the owner (ADR
-    /// `a-side-thread-keeps-an-unanswered-message`).
+    /// phase. The message of a turn that failed stays for the owner (ADR
+    /// `a-side-thread-keeps-an-unanswered-message`). An early stop stays until
+    /// the next turn ends (ADR `a-side-thread-goes-on-after-an-early-stop`).
     ///
     /// # Errors
     ///
@@ -310,9 +333,9 @@ impl SqliteStores {
         &self,
         id: SubthreadId,
         now_ms: i64,
-        failed: Option<&str>,
+        end: &TurnEnd<'_>,
     ) -> Result<Moved, AgentError> {
-        self.move_with_result(id, Event::End, now_ms, Some(failed.map_or(Ok(()), Err)))
+        self.move_with_result(id, Event::End, now_ms, Some(end))
     }
 
     fn move_with_result(
@@ -320,7 +343,7 @@ impl SqliteStores {
         id: SubthreadId,
         event: Event,
         now_ms: i64,
-        outcome: Option<Result<(), &str>>,
+        outcome: Option<&TurnEnd<'_>>,
     ) -> Result<Moved, AgentError> {
         self.write(|tx| {
             let Some(mut thread) = find(tx, id)? else {
@@ -341,10 +364,14 @@ impl SqliteStores {
             {
                 return Ok(Moved::Refused(thread));
             }
-            if let Some(ended) = outcome {
-                thread.last_turn_failed = ended.is_err();
+            if let Some(end) = outcome {
+                thread.last_turn_failed = matches!(end, TurnEnd::Failed(_));
+                thread.early_stop = match end {
+                    TurnEnd::Early(stop) => Some(stop.clone()),
+                    TurnEnd::Answered | TurnEnd::Failed(_) => None,
+                };
             }
-            if let Some(Err(why)) = outcome {
+            if let Some(TurnEnd::Failed(why)) = outcome {
                 let of_turn: Option<i64> = tx
                     .query_row(
                         "SELECT id FROM subthread_asks \
@@ -360,8 +387,16 @@ impl SqliteStores {
                 }
             }
             tx.execute(
-                "UPDATE subthreads SET phase = ?1, active_ms = ?2, last_turn_failed = ?4 WHERE id = ?3",
-                params![phase_text(phase), now_ms, id.get(), thread.last_turn_failed],
+                "UPDATE subthreads SET phase = ?1, active_ms = ?2, last_turn_failed = ?4, \
+                 early_stop = ?5, goes_on = ?6 WHERE id = ?3",
+                params![
+                    phase_text(phase),
+                    now_ms,
+                    id.get(),
+                    thread.last_turn_failed,
+                    thread.early_stop.as_ref().map(|stop| &stop.reason),
+                    thread.early_stop.as_ref().is_some_and(|stop| stop.goes_on),
+                ],
             )?;
             thread.phase = phase;
             thread.active_ms = now_ms;
@@ -493,14 +528,17 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "ALTER TABLE subthreads DROP COLUMN last_turn_failed; ALTER TABLE subthreads DROP COLUMN segments_before; ALTER TABLE subthreads DROP COLUMN turn_key; ALTER TABLE subthread_asks DROP COLUMN error; PRAGMA user_version = 57;",
+                "ALTER TABLE subthreads DROP COLUMN last_turn_failed; ALTER TABLE subthreads DROP COLUMN segments_before; ALTER TABLE subthreads DROP COLUMN turn_key; ALTER TABLE subthreads DROP COLUMN early_stop; ALTER TABLE subthreads DROP COLUMN goes_on; ALTER TABLE subthread_asks DROP COLUMN error; PRAGMA user_version = 57;",
             )
             .unwrap();
         let stores = SqliteStores::open(&path).unwrap();
         assert!(!stores.subthreads().unwrap()[0].last_turn_failed);
+        assert_eq!(stores.subthreads().unwrap()[0].early_stop, None);
         assert_eq!(stores.turn_of(id).unwrap().unwrap().segments_before, None);
         stores.move_subthread(id, Event::Start, 2_000).unwrap();
-        stores.end_subthread(id, 3_000, Some("no model")).unwrap();
+        stores
+            .end_subthread(id, 3_000, &TurnEnd::Failed("no model"))
+            .unwrap();
         drop(stores);
         let stores = SqliteStores::open(&path).unwrap();
         let thread = stores.subthread(id).unwrap().unwrap();

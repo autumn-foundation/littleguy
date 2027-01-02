@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use autumn_harvest_agent::{
-    AgentError, BoxFuture, ChatRequest, ChatResponse, ContentPart, StopReason, TokenUsage,
+    AgentError, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, StopReason, TokenUsage,
 };
 use littleguy_core::subthread::Event;
 use littleguy_core::thread_model::ThreadModel;
@@ -72,6 +72,28 @@ impl AgentModel for Gated {
                     autumn_harvest_agent::ErrorKind::Provider,
                     "HTTP 400: refused",
                 ));
+            }
+            // A message to dig asks for tools for as long as it may. The
+            // engine and `lg` add user messages of their own to a turn.
+            let digs = request
+                .messages
+                .iter()
+                .rev()
+                .filter(|message| message.role == ChatRole::User)
+                .map(MemoryModel::text)
+                .find(|text| text.contains("dig") || text.contains("Go on from"))
+                .is_some_and(|text| text.contains("dig"));
+            if of_thread && digs {
+                let n = request.messages.len();
+                return Ok(ChatResponse {
+                    content: vec![ContentPart::ToolCall {
+                        id: format!("dig-{n}"),
+                        name: String::from("read_file"),
+                        arguments: json!({"path": format!("{n}.md")}),
+                    }],
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::new(1, 1),
+                });
             }
             let next = (!of_thread)
                 .then(|| self.script.lock().unwrap().pop_front())
@@ -1576,6 +1598,131 @@ async fn the_main_chat_sends_a_message_again_that_got_no_answer() {
             matches!(&refused, Response::Error { message } if message.contains("is archived")),
             "{refused:?}"
         );
+    })
+    .await;
+}
+
+/// Waits until the last turn of `id` stopped early, or until it did not, and
+/// gives the entry of the thread.
+#[cfg(feature = "thread-go-on")]
+async fn at_rest(handle: &Handle, id: SubthreadId, early: bool) -> SubthreadEntry {
+    let wait = async {
+        loop {
+            let entries = listed(handle).await;
+            let found = entries.into_iter().find(|entry| {
+                entry.id == id
+                    && entry.phase == SubthreadPhase::Idle
+                    && entry.queued == 0
+                    && entry.early_stop.is_some() == early
+            });
+            if let Some(entry) = found {
+                return entry;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LONG, wait)
+        .await
+        .unwrap_or_else(|_| panic!("an early stop is never {early}"))
+}
+
+/// ADR `a-side-thread-goes-on-after-an-early-stop` (issue #911): a turn that
+/// used up its tool rounds says so in its thread, whoever wrote the message,
+/// and one request of the owner lets each such thread go on, once.
+#[cfg(feature = "thread-go-on")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_that_stopped_early_says_why_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = open_tools();
+    config.max_steps = Some(2);
+    let daemon = open_main(dir.path(), &config, &Arc::default());
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let (passed, typed, fine) = (
+            new_thread(&handle, "k-1").await,
+            new_thread(&handle, "k-2").await,
+            new_thread(&handle, "k-3").await,
+        );
+        let dig = json!({"action": "message", "thread": passed.get(), "message": "dig"});
+        call(&handle, "m-1", "threads", &dig).await;
+        let typed_in = ask(&handle, beside(typed, request("c-1", "dig here"))).await;
+        assert!(
+            matches!(&typed_in, Response::NoAnswer { reason } if reason.contains("tool round")),
+            "{typed_in:?}"
+        );
+        say(&handle, fine, "c-2", "docs").await;
+        for id in [passed, typed] {
+            let stop = at_rest(&handle, id, true).await.early_stop.unwrap();
+            assert!(stop.goes_on, "{stop:?}");
+            assert_eq!(
+                stop.reason,
+                "I used every tool round that one message gets"
+            );
+        }
+        at_rest(&handle, fine, false).await;
+        // The main chat can tell the owner which threads are not done.
+        let list = call(&handle, "c-3", "threads", &json!({"action": "list"})).await;
+        assert_eq!(list.matches("stopped_early").count(), 2, "{list}");
+
+        let refused = ask(&handle, Request::SubthreadGoOn { thread: Some(fine) }).await;
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("did not stop early")),
+            "{refused:?}"
+        );
+        let on = ask(&handle, Request::SubthreadGoOn { thread: None }).await;
+        assert!(
+            matches!(&on, Response::SubthreadsGoOn { threads } if threads.len() == 2),
+            "{on:?}"
+        );
+        for id in [passed, typed] {
+            at_rest(&handle, id, false).await;
+            let shown = format!("{:?}", ask(&handle, beside(id, Request::Thread)).await);
+            // Once in the message, and once in the answer that repeats it.
+            assert_eq!(shown.matches("Go on from where").count(), 2, "{shown}");
+            let turn = stores.turn_of(id).unwrap().unwrap();
+            assert!(turn.attended && !turn.owes, "{turn:?}");
+        }
+        let again = ask(&handle, Request::SubthreadGoOn { thread: None }).await;
+        assert!(
+            matches!(&again, Response::SubthreadsGoOn { threads } if threads.is_empty()),
+            "{again:?}"
+        );
+    })
+    .await;
+}
+
+/// An early stop stays over a restart. An archived thread takes no press.
+#[cfg(feature = "thread-go-on")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_stop_stays_over_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = open_tools();
+    config.max_steps = Some(2);
+    let daemon = open_main(dir.path(), &config, &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let id = new_thread(&handle, "k-1").await;
+        ask(&handle, beside(id, request("c-1", "dig"))).await;
+        at_rest(&handle, id, true).await;
+    })
+    .await;
+    let daemon = open_main(dir.path(), &config, &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let id = listed(&handle).await[0].id;
+        at_rest(&handle, id, true).await;
+        let press = Request::SubthreadGoOn { thread: Some(id) };
+        ask(&handle, Request::SubthreadArchive { thread: id }).await;
+        let refused = ask(&handle, press.clone()).await;
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("is archived")),
+            "{refused:?}"
+        );
+        ask(&handle, Request::SubthreadRestore { thread: id }).await;
+        let on = ask(&handle, press).await;
+        assert!(
+            matches!(&on, Response::SubthreadsGoOn { threads } if threads.len() == 1),
+            "{on:?}"
+        );
+        at_rest(&handle, id, false).await;
     })
     .await;
 }

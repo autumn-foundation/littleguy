@@ -4928,6 +4928,19 @@ mod tests {
             Request::SubthreadArchive { thread: third }
         );
         assert!(Cli::try_parse_from(["lg", "threads", "archive", "0"]).is_err());
+        #[cfg(feature = "thread-go-on")]
+        for (words, thread) in [
+            (vec!["lg", "threads", "go-on"], None),
+            (vec!["lg", "threads", "go-on", "3"], Some(third)),
+        ] {
+            let Command::Threads { command } = Cli::try_parse_from(words).unwrap().command else {
+                panic!("not threads");
+            };
+            assert_eq!(
+                threads_command::ThreadsCommand::request(command),
+                Request::SubthreadGoOn { thread }
+            );
+        }
         #[cfg(feature = "thread-resend")]
         for (words, thread) in [
             (vec!["lg", "threads", "resend"], None),

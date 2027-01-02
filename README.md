@@ -2318,6 +2318,17 @@ lg threads resend     # or only one thread: lg threads resend 1
 
 ([ADR](docs/adr/a-side-thread-keeps-an-unanswered-message.md)).
 
+A turn can also stop before its work is done, such as when it used up its tool
+rounds. The thread then says "stopped early" and why, and **Go on** lets the
+same work go on. One command does it for every such thread:
+
+```sh
+lg threads            # "idle (stopped early)", and why
+lg threads go-on      # or only one thread: lg threads go-on 1
+```
+
+([ADR](docs/adr/a-side-thread-goes-on-after-an-early-stop.md)).
+
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
 the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).

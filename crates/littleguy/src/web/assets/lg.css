@@ -389,6 +389,7 @@ main.alone {
 }
 
 #thread,
+#early-stop,
 #unanswered,
 #pending,
 #thinking,
@@ -403,7 +404,8 @@ main.alone {
   gap: 0.9rem;
 }
 
-/* The messages with no answer and the calls that wait, under the thread. */
+/* The early stop, the messages with no answer and the calls that wait, under the thread. */
+#early-stop,
 #unanswered,
 #pending {
   display: flex;
@@ -411,6 +413,7 @@ main.alone {
   gap: 0.9rem;
 }
 
+#early-stop:not(:empty),
 #unanswered:not(:empty),
 #pending:not(:empty) {
   margin-top: 0.9rem;

@@ -9,7 +9,9 @@
 use anyhow::Result;
 use autumn_harvest_agent::{AgentState, AgentStop};
 use littleguy_core::SubthreadId;
+use littleguy_core::early_stop::{EarlyStop, Next, ended, next};
 use littleguy_stores::SqliteStores;
+use littleguy_stores::subthreads::TurnEnd;
 
 use super::super::Daemon;
 use super::{Threads, entry_of};
@@ -34,6 +36,28 @@ fn listed(paths: &[String]) -> String {
 pub(super) fn failure_at(state: &AgentState, before: Option<u64>) -> Option<&str> {
     let before = before?;
     (state.failures > before).then(|| state.last_error.as_deref().unwrap_or("the op failed"))
+}
+
+/// How the last op at `state` ended, when it did not fail.
+pub(super) fn end_at(state: &AgentState) -> TurnEnd<'static> {
+    let answer = state.last_answer.as_deref().unwrap_or_default();
+    let next = next(ended(state.last_stop, answer));
+    if next == Next::Nothing {
+        return TurnEnd::Answered;
+    }
+    let reason = state
+        .last_stop
+        .filter(|stop| !matches!(stop, AgentStop::Completed))
+        .map_or_else(
+            || String::from(super::super::NO_TEXT),
+            super::super::stopped_early,
+        );
+    // The page has a button, and not every thread can go on.
+    let reason = reason.strip_suffix(super::super::GO_ON).unwrap_or(&reason);
+    TurnEnd::Early(EarlyStop {
+        reason: reason.to_owned(),
+        goes_on: next == Next::GoOn,
+    })
 }
 
 /// The answer of the last op at `state`, or why there is none.
@@ -208,6 +232,29 @@ mod tests {
         let marked = note(id, "Docs", &done, None, &paths, true);
         assert!(marked.contains("read_thread"), "{marked}");
         assert!(!marked.contains('é') && !marked.contains("f01"), "{marked}");
+    }
+
+    #[test]
+    fn a_turn_with_no_whole_answer_says_why_and_whether_it_goes_on() {
+        let end = |answer, stop| end_at(&state(answer, stop));
+        assert_eq!(end("done", AgentStop::Completed), TurnEnd::Answered);
+        assert_eq!(end("", AgentStop::Interrupted), TurnEnd::Answered);
+        for (answer, stop, words, on) in [
+            (
+                "half",
+                AgentStop::StepsExhausted,
+                "that one message gets",
+                true,
+            ),
+            ("", AgentStop::Completed, "without an answer", true),
+            ("", AgentStop::LoopDetected, "the same tool calls", false),
+        ] {
+            let TurnEnd::Early(early) = end(answer, stop) else {
+                panic!("{stop:?} is an early stop");
+            };
+            assert!(early.reason.ends_with(words), "{early:?}");
+            assert_eq!(early.goes_on, on, "{early:?}");
+        }
     }
 
     #[test]

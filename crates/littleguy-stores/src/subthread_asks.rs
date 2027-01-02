@@ -11,13 +11,14 @@
 //! whether it owes the main chat a report, and whether it stops.
 
 use autumn_harvest_agent::AgentError;
+use littleguy_core::early_stop::may_go_on;
 use littleguy_core::subthread::{Marks, Phase, joined, may_write};
 use littleguy_core::thread_message::{Happens, Stand, repeats, step};
 use littleguy_core::{SubthreadId, ThreadMessageId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::SqliteStores;
-use super::subthreads::{COLUMNS, Opener, Subthread, find, phase_text, subthread};
+use super::subthreads::{COLUMNS, Moved, Opener, Subthread, find, phase_text, subthread};
 
 /// How long the same message to one thread counts as a loop.
 pub const REPEAT_MS: i64 = 60 * 60 * 1_000;
@@ -506,6 +507,39 @@ impl SqliteStores {
         })
     }
 
+    /// Lets the thread `id` go on with the work that stopped early: `text`
+    /// waits for a turn as a new message. It keeps whether a person watched
+    /// the turn that stopped, so the work gets no more rights. The kernel
+    /// [`may_go_on`] refuses a second one until that turn ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn go_on(&self, id: SubthreadId, text: &str, now_ms: i64) -> Result<Moved, AgentError> {
+        self.write(|tx| {
+            let Some(thread) = find(tx, id)? else {
+                return Ok(Moved::Unknown);
+            };
+            let stop = thread.early_stop.as_ref();
+            if !may_go_on(
+                stop.is_some(),
+                stop.is_some_and(|stop| stop.goes_on),
+                thread.phase == Phase::Idle,
+                thread.queued,
+            ) {
+                return Ok(Moved::Refused(thread));
+            }
+            // The engine runs a key once, so each press has its own.
+            tx.execute(
+                "INSERT INTO subthread_asks (key, thread, text, attended, at_ms) \
+                 SELECT 'go-on:' || lower(hex(randomblob(16))), id, ?2, attended, ?3 \
+                 FROM subthreads WHERE id = ?1",
+                params![id.get(), text, now_ms],
+            )?;
+            Ok(Moved::Done(counted(tx, thread)?))
+        })
+    }
+
     /// Lets each message of the thread `id` go that got no answer, or only
     /// the message `only`. Returns how many went.
     ///
@@ -708,9 +742,11 @@ impl SqliteStores {
 
 #[cfg(test)]
 mod tests {
+    use littleguy_core::early_stop::EarlyStop;
     use littleguy_core::subthread::Event;
 
     use super::*;
+    use crate::subthreads::TurnEnd;
 
     const CLEAN: Marks = Marks {
         outside: false,
@@ -947,7 +983,8 @@ mod tests {
             .unwrap();
         stores.move_subthread(id, Event::Start, 5).unwrap();
         stores.end_ask(ask.id).unwrap();
-        stores.end_subthread(id, 6, why).unwrap();
+        let end = why.map_or(TurnEnd::Answered, TurnEnd::Failed);
+        stores.end_subthread(id, 6, &end).unwrap();
         ask
     }
 
@@ -1045,8 +1082,74 @@ mod tests {
         turn(&stores, id, None);
         stores.begin_turn(id, "web-1", (true, false), 0, 1).unwrap();
         stores.move_subthread(id, Event::Start, 7).unwrap();
-        stores.end_subthread(id, 8, Some("x")).unwrap();
+        stores.end_subthread(id, 8, &TurnEnd::Failed("x")).unwrap();
         assert_eq!(stores.unanswered(id).unwrap(), Vec::new());
+    }
+
+    /// Ends a turn `key` of `id`, which a person watches when `attended`.
+    fn ends(stores: &SqliteStores, id: SubthreadId, (key, attended): (&str, bool), end: &TurnEnd) {
+        stores.begin_turn(id, key, (attended, false), 0, 0).unwrap();
+        stores.move_subthread(id, Event::Start, 5).unwrap();
+        stores.end_subthread(id, 6, end).unwrap();
+    }
+
+    fn early(goes_on: bool) -> EarlyStop {
+        EarlyStop {
+            reason: String::from("no round left"),
+            goes_on,
+        }
+    }
+
+    #[test]
+    fn a_thread_that_stopped_early_goes_on_once() {
+        let stores = stores();
+        let id = stores
+            .open_subthread("k", None, Opener::Owner, (None, None), 1)
+            .unwrap()
+            .id;
+        let press = || stores.go_on(id, "go on", 7).unwrap();
+        assert!(matches!(press(), Moved::Refused(_)), "nothing stopped");
+        for attended in [true, false] {
+            ends(
+                &stores,
+                id,
+                ("web-1", attended),
+                &TurnEnd::Early(early(true)),
+            );
+            let thread = stores.subthread(id).unwrap().unwrap();
+            assert_eq!(thread.early_stop, Some(early(true)));
+            assert!(!thread.last_turn_failed);
+            assert!(matches!(press(), Moved::Done(t) if t.queued == 1));
+            assert!(matches!(press(), Moved::Refused(_)), "a second press");
+            let ask = stores.next_ask(id).unwrap().unwrap();
+            assert_eq!((ask.text.as_str(), ask.attended), ("go on", attended));
+            stores.end_ask(ask.id).unwrap();
+        }
+        assert!(matches!(press(), Moved::Done(_)), "its turn did not end");
+        let second = stores.next_ask(id).unwrap().unwrap();
+        stores.move_subthread(id, Event::Start, 8).unwrap();
+        stores.end_ask(second.id).unwrap();
+        assert!(matches!(press(), Moved::Refused(_)), "its turn runs");
+        stores.end_subthread(id, 9, &TurnEnd::Answered).unwrap();
+        assert_eq!(stores.subthread(id).unwrap().unwrap().early_stop, None);
+        assert!(matches!(press(), Moved::Refused(_)));
+    }
+
+    #[test]
+    fn a_stop_that_comes_again_and_an_archived_thread_take_no_press() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        turn(&stores, id, None);
+        ends(&stores, id, ("web-1", true), &TurnEnd::Early(early(false)));
+        let press = || stores.go_on(id, "go on", 7).unwrap();
+        assert!(matches!(press(), Moved::Refused(_)), "a loop");
+        ends(&stores, id, ("web-2", true), &TurnEnd::Early(early(true)));
+        stores.move_subthread(id, Event::Archive, 8).unwrap();
+        assert!(matches!(press(), Moved::Refused(_)), "archived");
+        stores.move_subthread(id, Event::Restore, 9).unwrap();
+        assert!(matches!(press(), Moved::Done(_)), "the mark stays");
+        let gone = SubthreadId::new(99).unwrap();
+        assert_eq!(stores.go_on(gone, "go on", 7).unwrap(), Moved::Unknown);
     }
 
     #[test]

@@ -312,6 +312,7 @@ mod tests {
             last_turn_failed: false,
             queued: 0,
             unanswered: 0,
+            early_stop: None,
             project: None,
             model: None,
             created_ms: 0,

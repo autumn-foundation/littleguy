@@ -30,6 +30,7 @@ pub mod config;
 pub mod conflict;
 pub mod diary;
 pub mod discard_undo;
+pub mod early_stop;
 pub mod edit_attempt;
 pub mod embed;
 pub mod entity;

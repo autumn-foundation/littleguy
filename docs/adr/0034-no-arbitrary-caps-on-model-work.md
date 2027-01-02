@@ -122,6 +122,11 @@ So:
   all of it. Only a Discord or Slack notice cuts the code, because those
   services split a long message and a split breaks the code frame. The
   notice then names the places that show all of it.
+  Each argument that the first lines and the code leave out follows them,
+  such as the stdin and the files of a code call. The name of the tool
+  picks the layout, and never the arguments: a tool can ignore an argument
+  that it does not know. A character that does not show has a mark, as in
+  a script (ADR 0046).
 
 The bounds against a runaway loop stay: open ideas, proposed and active
 goals, skill drafts, pending wakes, the chain of wakes and how far ahead

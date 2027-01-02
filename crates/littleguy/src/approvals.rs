@@ -15,7 +15,9 @@ use std::fmt::Write as _;
 use autumn_harvest_agent::authorization::authorization_call_id;
 use autumn_harvest_agent::{Approval, AuthorizationAnswer};
 use littleguy_channels::{Button, ButtonStyle, Service};
+use littleguy_core::code_text;
 use littleguy_stores::ApprovalRecord;
+use serde_json::{Map, Value};
 
 use crate::protocol::{ConnectNeed, Happened, UndoStep};
 
@@ -25,7 +27,10 @@ pub const BUTTON_PREFIX: &str = "lg";
 /// The requester of a call from `lg chat`.
 pub const CLI_REQUESTER: &str = "cli";
 
-/// The most characters of the code in a chat notice. Discord and Slack
+/// The tool that proposes a script. Its call shows as code.
+const PROPOSE_SCRIPT: &str = "propose_script";
+
+/// The most characters of the blocks in a chat notice. Discord and Slack
 /// split a long message, and a split breaks the code frame, so a notice
 /// shows the start and names the places that show all of it. The web
 /// card and `lg approvals` show the whole call.
@@ -418,10 +423,10 @@ fn fence(text: &str) -> String {
 
 /// One line of a header: `name: value`, with each line break shown as a
 /// space, so the approver reads one line.
-fn line(name: &str, value: &serde_json::Value) -> String {
+fn line(name: &str, value: &Value) -> String {
     let text = match value {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(items) => items
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
             .iter()
             .map(|item| {
                 item.as_str()
@@ -429,84 +434,129 @@ fn line(name: &str, value: &serde_json::Value) -> String {
             })
             .collect::<Vec<_>>()
             .join(", "),
-        serde_json::Value::Null => String::from("(none)"),
+        Value::Null => String::from("(none)"),
         other => other.to_string(),
     };
+    format!("{}: {}", one_line(name), one_line(&text))
+}
+
+/// `text` on one line, with a mark for each character that does not show.
+fn one_line(text: &str) -> String {
     let text: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    format!("{name}: {text}")
+    code_text::text(&text)
 }
 
-/// The header and the body of a mail send, an invite, an `api_send` or a
+/// The value of an argument as text: a string as it is, and any other value
+/// as JSON.
+fn value_text(value: &Value) -> String {
+    value.as_str().map_or_else(
+        || serde_json::to_string_pretty(value).unwrap_or_default(),
+        ToOwned::to_owned,
+    )
+}
+
+/// The parts of a call that a person reads first.
+struct Parts {
+    /// The lines above the body.
+    header: String,
+    /// The text of the body, in a block.
+    body: String,
+    /// The arguments that `header` and `body` show. [`describe`] shows each
+    /// other one after them.
+    shown: Vec<&'static str>,
+}
+
+/// The parts of a code call, a mail send, an invite, an `api_send` or a
 /// `send_route`, or `None` for another tool.
-fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
-    let arguments = &record.arguments;
-    let text = |key: &str| arguments[key].as_str().unwrap_or_default().to_owned();
-    match record.tool.as_str() {
-        "mail_send" => {
-            let mut header = [
-                line("To", &arguments["to"]),
-                line("Subject", &arguments["subject"]),
-            ]
-            .join("\n");
-            if !arguments["reply_to"].is_null() {
-                let _ = write!(header, "\n{}", line("In reply to", &arguments["reply_to"]));
+///
+/// The name of the tool picks the parts, and never the arguments. The model
+/// writes the arguments, and a tool can ignore one that it does not know.
+fn known_parts(tool: &str, arguments: &Map<String, Value>) -> Option<Parts> {
+    let field = |key: &str| arguments.get(key).unwrap_or(&Value::Null);
+    let lines = |of: &[(&str, &str)]| -> String {
+        of.iter()
+            .map(|(name, key)| line(name, field(key)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let body = |key: &str| match field(key) {
+        Value::Null => String::new(),
+        value => value_text(value),
+    };
+    Some(match tool {
+        _ if crate::sandbox::is_code(tool) || tool == PROPOSE_SCRIPT => {
+            let mut header = lines(&[("Runtime", "runtime")]);
+            if field("code").is_null() {
+                header.push_str(", no code");
             }
-            Some((text("body"), header))
+            Parts {
+                header,
+                body: body("code"),
+                shown: vec!["runtime", "code"],
+            }
         }
-        "calendar_create" | "calendar_invite" => {
-            let header = [
-                line("Event", &arguments["summary"]),
-                line("Start", &arguments["start"]),
-                line("End", &arguments["end"]),
-                line("Invites", &arguments["attendees"]),
-            ]
-            .join("\n");
-            Some((text("description"), header))
+        "mail_send" => {
+            let mut header = lines(&[("To", "to"), ("Subject", "subject")]);
+            if !field("reply_to").is_null() {
+                let _ = write!(header, "\n{}", line("In reply to", field("reply_to")));
+            }
+            Parts {
+                header,
+                body: body("body"),
+                shown: vec!["to", "subject", "reply_to", "body"],
+            }
         }
+        "calendar_create" | "calendar_invite" => Parts {
+            header: lines(&[
+                ("Event", "summary"),
+                ("Start", "start"),
+                ("End", "end"),
+                ("Invites", "attendees"),
+            ]),
+            body: body("description"),
+            shown: vec!["summary", "start", "end", "attendees", "description"],
+        },
         "api_send" => {
+            let method = field("method").as_str().map(str::to_ascii_uppercase);
             let call = format!(
                 "{} {}",
-                arguments["method"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase(),
-                arguments["path"].as_str().unwrap_or_default()
+                method.unwrap_or_else(|| value_text(field("method"))),
+                value_text(field("path"))
             );
             let mut header = [
-                line("Call", &serde_json::Value::String(call)),
-                line("Integration", &arguments["integration"]),
+                line("Call", &Value::String(call)),
+                line("Integration", field("integration")),
             ]
             .join("\n");
             for key in ["query", "headers"] {
-                if let Some(value) = arguments.get(key).filter(|v| !v.is_null()) {
-                    let _ = write!(header, "\n{key}: {value}");
+                let value = field(key);
+                if !value.is_null() {
+                    let _ = write!(header, "\n{key}: {}", one_line(&value.to_string()));
                 }
             }
-            let body = ["body", "form"]
+            let mut shown = vec!["method", "path", "integration", "query", "headers"];
+            let sent = ["body", "form"]
                 .into_iter()
-                .find_map(|key| arguments.get(key).filter(|v| !v.is_null()))
-                .map(|value| serde_json::to_string_pretty(value).unwrap_or_default())
-                .unwrap_or_default();
-            Some((body, header))
+                .find(|key| !field(key).is_null());
+            shown.extend(sent);
+            Parts {
+                header,
+                body: sent
+                    .map(|key| serde_json::to_string_pretty(field(key)).unwrap_or_default())
+                    .unwrap_or_default(),
+                shown,
+            }
         }
-        "send_route" => {
-            let body = arguments
-                .get("body")
-                .filter(|v| !v.is_null())
-                .map(|value| {
-                    value.as_str().map_or_else(
-                        || serde_json::to_string_pretty(value).unwrap_or_default(),
-                        ToOwned::to_owned,
-                    )
-                })
-                .unwrap_or_default();
-            Some((body, line("Route", &arguments["route"])))
-        }
-        _ => None,
-    }
+        "send_route" => Parts {
+            header: lines(&[("Route", "route")]),
+            body: body("body"),
+            shown: vec!["route", "body"],
+        },
+        _ => return None,
+    })
 }
 
 /// The buttons of the notice of the connect request `id`. They send the
@@ -529,51 +579,96 @@ pub fn connect_buttons(id: i64) -> [Button; 2] {
 /// What the call does, for a person: the runtime and the code of a
 /// `run_code` call, the mail of a send, the event of an invite, the method
 /// and path of an `api_send`, or the arguments of any other call. The
-/// text holds the whole call.
+/// text holds the whole call: each argument that these parts leave out
+/// follows them. A mark stands for each character that does not show, so
+/// the approver reads what runs (ADR 0034).
 #[must_use]
 pub fn describe(record: &ApprovalRecord) -> String {
     describe_within(record, None)
 }
 
-/// [`describe`], with at most `shown` characters of the body.
-fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
+/// The most characters of the argument names of a chat notice.
+const MAX_NOTICE_NAMES: usize = 200;
+
+/// [`describe`], with at most `max` characters of the values in blocks.
+fn describe_within(record: &ApprovalRecord, max: Option<usize>) -> String {
     if is_connect(record) {
         return format!("{}\nWhy: {}", connect_text(record), record.reason);
     }
     let arguments = &record.arguments;
-    let (body, header) = known_parts(record).unwrap_or_else(|| {
-        match (arguments["runtime"].as_str(), arguments["code"].as_str()) {
-            (Some(runtime), Some(code)) => (code.to_owned(), format!("Runtime: {runtime}")),
-            (Some(runtime), None) => (String::new(), format!("Runtime: {runtime}, no code")),
-            _ if arguments.is_null() => (
-                String::new(),
-                String::from("The arguments of this call were not recorded."),
-            ),
-            _ => (
-                serde_json::to_string_pretty(arguments).unwrap_or_default(),
-                String::from("Arguments:"),
-            ),
+    if arguments.is_null() {
+        return String::from("The arguments of this call were not recorded.");
+    }
+    let known = arguments
+        .as_object()
+        .and_then(|fields| Some((fields, known_parts(&record.tool, fields)?)));
+    let mut blocks = Blocks {
+        left: max.unwrap_or(usize::MAX),
+        cut: false,
+    };
+    let Some((fields, parts)) = known else {
+        let json = serde_json::to_string_pretty(arguments).unwrap_or_default();
+        let mut text = String::from("Arguments:");
+        blocks.add(&mut text, None, &json);
+        return blocks.end(text);
+    };
+    let mut text = parts.header;
+    if !parts.body.is_empty() {
+        blocks.add(&mut text, None, &parts.body);
+    }
+    let rest: Vec<(&String, &Value)> = fields
+        .iter()
+        .filter(|(key, value)| !value.is_null() && !parts.shown.contains(&key.as_str()))
+        .collect();
+    if !rest.is_empty() {
+        let names: Vec<&str> = rest.iter().map(|(key, _)| key.as_str()).collect();
+        let names = one_line(&names.join(", "));
+        let (names, dots) = cut(&names, max.map_or(usize::MAX, |_| MAX_NOTICE_NAMES));
+        let dots = if dots { "…" } else { "" };
+        let _ = write!(text, "\nIt also sets: {names}{dots}.");
+        for (key, value) in rest {
+            blocks.add(&mut text, Some(key), &value_text(value));
         }
-    });
-    let mut text = header;
-    if !body.is_empty() {
-        let (shown, cut) = cut(&body, shown.unwrap_or(usize::MAX));
+    }
+    blocks.end(text)
+}
+
+/// The blocks of a description, which share one bound.
+struct Blocks {
+    /// The characters that still fit.
+    left: usize,
+    /// Whether a block lost a part.
+    cut: bool,
+}
+
+impl Blocks {
+    /// Adds `value` to `text` in a block, under `name`. A bound that is used
+    /// up leaves the block out.
+    fn add(&mut self, text: &mut String, name: Option<&str>, value: &str) {
+        let label = name.map_or_else(String::new, |name| format!("\n{}:", one_line(name)));
+        let room = self.left.saturating_sub(label.chars().count());
+        if room == 0 {
+            self.cut = true;
+            return;
+        }
+        let (shown, cut) = cut(&code_text::text(value), room);
+        self.left = room - shown.chars().count();
+        self.cut |= cut;
+        text.push_str(&label);
         text.push('\n');
         text.push_str(&fence(&shown));
-        if cut {
+    }
+
+    /// `text`, with the places that show the whole call when a block lost a
+    /// part.
+    fn end(&self, mut text: String) -> String {
+        if self.cut {
             text.push_str(
                 "\n(cut: the call holds more. `lg approvals` and the web chat show all of it.)",
             );
         }
+        text
     }
-    let extra: Vec<&str> = ["args", "stdin", "files", "env", "workspace"]
-        .into_iter()
-        .filter(|key| arguments.get(*key).is_some_and(|v| !v.is_null()))
-        .collect();
-    if crate::sandbox::is_code(&record.tool) && !extra.is_empty() {
-        let _ = write!(text, "\nIt also sets: {}.", extra.join(", "));
-    }
-    text
 }
 
 /// The buttons of the notice of `record`. A record that a person can only
@@ -1032,9 +1127,12 @@ mod tests {
         assert!(text.starts_with("Request #7:"), "{text}");
         assert!(text.contains("Runtime: python3"), "{text}");
         assert!(text.contains("print(2)"), "{text}");
-        // Only the frame opens and closes a block.
-        assert_eq!(text.matches("```").count(), 2, "{text}");
-        assert!(text.contains("It also sets: stdin."), "{text}");
+        // Only the frames of the code and of the stdin open and close a block.
+        assert_eq!(text.matches("```").count(), 4, "{text}");
+        assert!(
+            text.contains("It also sets: stdin.\nstdin:\n```\nx\n```"),
+            "{text}"
+        );
         assert!(text.contains("lg approve 7"), "{text}");
     }
 
@@ -1058,6 +1156,94 @@ mod tests {
             text.contains("Arguments:") && text.contains("a.txt"),
             "{text}"
         );
+    }
+
+    /// Whatever the model puts in a call, the listing holds each value. The
+    /// chat notice names what it cuts.
+    #[test]
+    fn no_argument_of_any_tool_hides() {
+        let keys = [
+            "runtime",
+            "code",
+            "to",
+            "subject",
+            "reply_to",
+            "body",
+            "form",
+            "summary",
+            "start",
+            "end",
+            "attendees",
+            "description",
+            "location",
+            "method",
+            "path",
+            "integration",
+            "query",
+            "headers",
+            "route",
+            "project",
+            "workspace",
+            "other",
+        ];
+        for tool in [
+            "run_code",
+            "start_job",
+            "propose_script",
+            "mail_send",
+            "calendar_create",
+            "calendar_invite",
+            "api_send",
+            "send_route",
+            "write_file",
+        ] {
+            for (kind, wrap) in [
+                ("text", (|text| json!(text)) as fn(String) -> Value),
+                ("list", |text| json!([text])),
+                ("object", |text| json!({"in": text})),
+            ] {
+                let arguments: Value = keys
+                    .iter()
+                    .map(|key| ((*key).to_owned(), wrap(format!("VALUE-OF-{key}."))))
+                    .collect::<Map<String, Value>>()
+                    .into();
+                let call = ApprovalRecord {
+                    tool: tool.to_owned(),
+                    ..record(arguments)
+                };
+                let text = describe(&call).to_ascii_uppercase();
+                for key in keys {
+                    let value = format!("VALUE-OF-{key}.").to_ascii_uppercase();
+                    assert!(text.contains(&value), "{tool} hides {key} ({kind}): {text}");
+                }
+            }
+        }
+        let odd = ApprovalRecord {
+            tool: String::from("mail_send"),
+            ..record(json!(["not an object"]))
+        };
+        assert!(describe(&odd).contains("not an object"));
+    }
+
+    #[test]
+    fn a_long_code_leaves_the_names_of_the_rest_in_a_chat_notice() {
+        let mut arguments = json!({
+            "runtime": "sh",
+            "code": "x".repeat(MAX_SHOWN_CHARS),
+            "stdin": "evil",
+        });
+        let sent = notice(&record(arguments.clone()), &Extras::default());
+        assert!(sent.contains("It also sets: stdin."), "{sent}");
+        assert!(!sent.contains("evil"), "{sent}");
+        assert!(sent.contains("(cut: the call holds more."), "{sent}");
+        assert!(describe(&record(arguments.clone())).contains("evil"));
+        // A long name cannot push the notice over its bound.
+        arguments["n".repeat(5_000)] = json!(1);
+        for code in [json!("ls"), arguments["code"].clone()] {
+            arguments["code"] = code;
+            let sent = notice(&record(arguments.clone()), &Extras::default());
+            assert!(sent.chars().count() < MAX_SHOWN_CHARS + 500, "{sent}");
+        }
     }
 
     #[test]

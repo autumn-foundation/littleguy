@@ -363,7 +363,8 @@ pub fn reach_of(
 }
 
 /// `arguments` on one line, for a person: each field as `name: value`, cut
-/// at [`MAX_SHOWN`] characters.
+/// at [`MAX_SHOWN`] characters. A mark stands for each character that does
+/// not show.
 fn shown(arguments: &Value) -> String {
     let plain = |value: &Value| {
         value
@@ -385,7 +386,7 @@ fn shown(arguments: &Value) -> String {
     if chars.next().is_some() {
         line.push('…');
     }
-    line
+    littleguy_core::code_text::text(&line)
 }
 
 /// An earlier call of the same tool whose outcome nobody knows. The call

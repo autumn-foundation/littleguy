@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::command_text;
 use crate::rpc::{Peer, RpcError};
 use crate::schema::{
     CreateTerminalRequest, CreateTerminalResponse, PermissionOption, PermissionOptionKind,
@@ -43,9 +44,6 @@ pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_mins(8);
 
 /// The most bytes of output that the editor keeps for the assistant.
 pub const OUTPUT_LIMIT: u64 = 256 * 1024;
-
-/// The longest command line in the title of a permission, in characters.
-const MAX_TITLE_CHARS: usize = 200;
 
 /// The modes of a session, as `session/set_mode` names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,21 +204,6 @@ pub struct Command<'a> {
     pub cwd: &'a Path,
 }
 
-/// The command line as the permission shows it, cut to a short title.
-#[must_use]
-pub fn title(command: &str, args: &[String]) -> String {
-    let line = std::iter::once(command)
-        .chain(args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let short: String = line.chars().take(MAX_TITLE_CHARS).collect();
-    if short.len() < line.len() {
-        format!("Run `{short}…`")
-    } else {
-        format!("Run `{short}`")
-    }
-}
-
 /// Runs `line` in a terminal of the editor once the owner allows it, and
 /// kills it `limit` after the call.
 pub async fn execute(
@@ -232,8 +215,14 @@ pub async fn execute(
 ) -> EditorAnswer {
     let deadline = tokio::time::Instant::now() + limit;
     let mut call = ToolCallUpdate::new(tool_call);
-    call.title = Some(title(&line.command, &line.args));
+    call.title = Some(command_text::title(&line.command, &line.args));
     call.kind = Some(ToolKind::Execute);
+    // The title is short, so the content shows the whole call. The terminal
+    // takes its place once the owner allows the call.
+    call.content = Some(vec![ToolCallContent::text(command_text::whole(
+        &line.command,
+        &line.args,
+    ))]);
     // The tool of the assistant waits for permission and the run together.
     // A late answer must not start a command that no one waits for.
     match tokio::time::timeout(PERMISSION_LIMIT, permitted(peer, session, call)).await {

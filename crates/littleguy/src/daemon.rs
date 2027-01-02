@@ -965,6 +965,9 @@ fn shown_text(data: &[u8]) -> Option<String> {
 /// `lg run` has no chat, so it puts its own words there (issue #578).
 pub const GO_ON: &str = ". Ask me to go on";
 
+/// Why there is no answer after an op that ended by itself with no text.
+const NO_TEXT: &str = "the op ended without an answer";
+
 /// Why an op stopped before its answer, in words for the owner.
 fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
     use autumn_harvest_agent::AgentStop;
@@ -1028,7 +1031,7 @@ fn answer_of(stop: Option<autumn_harvest_agent::AgentStop>, text: &str) -> Respo
             usage: None,
         },
         None | Some(AgentStop::Completed) => Response::NoAnswer {
-            reason: String::from("the op ended without an answer"),
+            reason: String::from(NO_TEXT),
         },
         Some(stop) if text.is_empty() => Response::NoAnswer {
             reason: stopped_early(stop),
@@ -1149,7 +1152,7 @@ fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> R
         });
     answer.map_or_else(
         || Response::NoAnswer {
-            reason: String::from("the op ended without an answer"),
+            reason: String::from(NO_TEXT),
         },
         |text| Response::Reply { text, usage: None },
     )
@@ -2833,6 +2836,7 @@ impl Daemon {
             | Request::SubthreadUnanswered { .. }
             | Request::SubthreadResend { .. }
             | Request::SubthreadDismiss { .. }
+            | Request::SubthreadGoOn { .. }
             | Request::InSubthread { .. }) => Ok(no_threads(&request)),
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,

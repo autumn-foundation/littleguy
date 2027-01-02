@@ -65,6 +65,14 @@ pub enum ThreadsCommand {
         /// The number of the thread.
         thread: SubthreadId,
     },
+    /// Let a side thread go on with the work of a turn that stopped early,
+    /// such as one that used up its tool rounds. Without a number, each
+    /// thread that can.
+    #[cfg(feature = "thread-go-on")]
+    GoOn {
+        /// The number of the thread.
+        thread: Option<SubthreadId>,
+    },
 }
 
 impl ThreadsCommand {
@@ -107,6 +115,8 @@ impl ThreadsCommand {
                 thread,
                 message: None,
             },
+            #[cfg(feature = "thread-go-on")]
+            Some(Self::GoOn { thread }) => Request::SubthreadGoOn { thread },
         }
     }
 }

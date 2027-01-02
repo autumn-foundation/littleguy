@@ -344,6 +344,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Subthreads { entries } => (render_subthreads(entries), true),
         Response::Subthread { entry } => (subthread_line(entry), true),
         Response::SubthreadUnanswered { entries } => (render_unanswered(entries), true),
+        Response::SubthreadsGoOn { threads } => (render_going_on(threads), true),
         Response::SubthreadsResent { messages, threads } => {
             (render_resent(*messages, threads), true)
         }
@@ -2269,15 +2270,28 @@ fn render_unanswered(entries: &[UnansweredMessage]) -> String {
 /// The threads that got their `messages` messages again.
 fn render_resent(messages: u64, threads: &[SubthreadEntry]) -> String {
     if messages == 0 {
-        return String::from("each message got its answer, so nothing went out again");
+        // A turn can end early, and an archived thread can keep a message.
+        return String::from("no open thread has a message to send again");
     }
     let noun = if messages == 1 { "message" } else { "messages" };
-    let names = threads
+    format!("sent {messages} {noun} again:\n{}", names(threads))
+}
+
+/// The number and the name of each of `threads`, one a line.
+fn names(threads: &[SubthreadEntry]) -> String {
+    threads
         .iter()
         .map(|entry| format!("{} {}", entry.id, plain(&entry.name())))
         .collect::<Vec<_>>()
-        .join("\n");
-    format!("sent {messages} {noun} again:\n{names}")
+        .join("\n")
+}
+
+/// The threads that go on with the work that stopped early.
+fn render_going_on(threads: &[SubthreadEntry]) -> String {
+    if threads.is_empty() {
+        return String::from("no thread stopped early with work that can go on");
+    }
+    format!("goes on:\n{}", names(threads))
 }
 
 /// `lg threads show` adds live status to history. Only refresh an empty history.
@@ -2347,6 +2361,8 @@ fn plain(text: &str) -> String {
 
 /// One side thread as a line: its number, where it stands, and its name.
 fn subthread_line(entry: &SubthreadEntry) -> String {
+    use crate::protocol::SubthreadPhase;
+
     let opener = match entry.opener {
         SubthreadOpener::Owner => "",
         SubthreadOpener::Assistant => " (opened by the assistant)",
@@ -2361,16 +2377,26 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
         .model
         .as_ref()
         .map_or_else(String::new, |model| format!(" [{}]", plain(&model.line())));
+    let early = entry.early_stop.as_ref().map_or_else(String::new, |stop| {
+        let on = if stop.goes_on && entry.phase == SubthreadPhase::Idle {
+            format!(". `lg threads go-on {}` goes on", entry.id.get())
+        } else {
+            String::new()
+        };
+        format!("\n   {}{on}", plain(&stop.reason))
+    });
     let lost = match entry.unanswered {
         0 => String::new(),
         1 => String::from("\n   1 message got no answer"),
         more => format!("\n   {more} messages got no answer"),
     };
     format!(
-        "{} {}: {}{opener}{model}{doing}{lost}",
+        "{} {}: {}{opener}{model}{doing}{early}{lost}",
         entry.id,
-        if entry.last_turn_failed && entry.phase == crate::protocol::SubthreadPhase::Idle {
+        if entry.last_turn_failed && entry.phase == SubthreadPhase::Idle {
             "idle (last turn failed)"
+        } else if entry.early_stop.is_some() && entry.phase == SubthreadPhase::Idle {
+            "idle (stopped early)"
         } else {
             entry.phase.label()
         },
@@ -2488,6 +2514,7 @@ mod tests {
             last_turn_failed: false,
             queued: 0,
             unanswered: 0,
+            early_stop: None,
             id: littleguy_core::SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: crate::protocol::SubthreadPhase::Working,
@@ -2664,8 +2691,30 @@ mod tests {
         );
         let sent = super::render_resent(1, std::slice::from_ref(&entry));
         assert_eq!(sent, "sent 1 message again:\n#3 Docs");
-        assert!(super::render_resent(0, &[]).contains("nothing went out"));
+        assert!(super::render_resent(0, &[]).contains("no open thread"));
         entry.unanswered = 0;
+        entry.last_turn_failed = false;
+        let stop = |goes_on| {
+            Some(littleguy_core::early_stop::EarlyStop {
+                reason: String::from("No round left"),
+                goes_on,
+            })
+        };
+        entry.early_stop = stop(true);
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 idle (stopped early): Docs\n   No round left. `lg threads go-on 3` goes on"
+        );
+        let on = super::render_going_on(std::slice::from_ref(&entry));
+        assert_eq!(on, "goes on:\n#3 Docs");
+        assert!(super::render_going_on(&[]).contains("no thread stopped early"));
+        entry.early_stop = stop(false);
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 idle (stopped early): Docs\n   No round left"
+        );
+        entry.early_stop = None;
+        entry.last_turn_failed = true;
         entry.phase = crate::protocol::SubthreadPhase::Working;
         entry.model = Some(littleguy_core::thread_model::ThreadModel {
             provider: Some(littleguy_core::ModelProvider::Claude),

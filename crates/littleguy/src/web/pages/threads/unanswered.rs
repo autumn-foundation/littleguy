@@ -101,13 +101,18 @@ pub async fn dismiss(
 
 /// Sends `request`, and opens the page of the thread `id` again. A refusal
 /// shows under the messages.
-async fn press(state: &AppState, session: &Session, id: SubthreadId, request: Request) -> Response {
+pub(super) async fn press(
+    state: &AppState,
+    session: &Session,
+    id: SubthreadId,
+    request: Request,
+) -> Response {
     let web = match signed(state, session, true).await {
         Ok(web) => web,
         Err(refused) => return *refused,
     };
     match ask(&web, request).await {
-        Answer::SubthreadsResent { .. } => {
+        Answer::SubthreadsResent { .. } | Answer::SubthreadsGoOn { .. } => {
             started(&web, id).await;
             ([("HX-Redirect", path(id))], "").into_response()
         }

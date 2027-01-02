@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use littleguy_core::early_stop::EarlyStop;
 use littleguy_core::thread_model::ThreadModel;
 use littleguy_core::{MessageId, OpRunId, SubthreadId, ThreadMessageId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
@@ -318,6 +319,14 @@ pub enum Request {
         /// Only this message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<ThreadMessageId>,
+    },
+    /// Let a side thread go on with the work that stopped early (ADR
+    /// `a-side-thread-goes-on-after-an-early-stop`). A second request does
+    /// nothing until that turn ends. Only the owner may.
+    SubthreadGoOn {
+        /// The thread. Without it, each thread that can go on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<SubthreadId>,
     },
     /// Send `request` to a side thread. A thread takes a chat, a decision
     /// of its own call, and a read of its conversation and its files. Only
@@ -2667,6 +2676,11 @@ pub struct SubthreadEntry {
     /// `a-side-thread-keeps-an-unanswered-message`).
     #[serde(default, skip_serializing_if = "none_of")]
     pub unanswered: u32,
+    /// Why the last turn gave no whole answer, when it did not fail (ADR
+    /// `a-side-thread-goes-on-after-an-early-stop`). `None` while another
+    /// message runs or waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_stop: Option<EarlyStop>,
     /// Who opened it.
     pub opener: SubthreadOpener,
     /// The project where it has a project Sprite of its own.
@@ -3245,6 +3259,11 @@ pub enum Response {
         /// How many messages went out.
         messages: u64,
         /// Each thread that got one.
+        threads: Vec<SubthreadEntry>,
+    },
+    /// The threads that go on with the work that stopped early.
+    SubthreadsGoOn {
+        /// Each thread that goes on.
         threads: Vec<SubthreadEntry>,
     },
     /// The allowed senders.
@@ -5157,6 +5176,10 @@ mod tests {
                 thread: SubthreadId::new(3).unwrap(),
                 message: Some(ThreadMessageId::new(7)),
             },
+            Request::SubthreadGoOn { thread: None },
+            Request::SubthreadGoOn {
+                thread: Some(SubthreadId::new(3).unwrap()),
+            },
             Request::InSubthread {
                 thread: SubthreadId::new(3).unwrap(),
                 request: Box::new(Request::ChatStream {
@@ -5178,6 +5201,7 @@ mod tests {
             last_turn_failed: false,
             queued: 0,
             unanswered: 0,
+            early_stop: None,
             id: SubthreadId::new(3).unwrap(),
             title: None,
             phase: SubthreadPhase::Waiting,
@@ -5193,9 +5217,17 @@ mod tests {
             phase: SubthreadPhase::Idle,
             last_turn_failed: true,
             unanswered: 2,
+            early_stop: Some(EarlyStop {
+                reason: String::from("no round left"),
+                goes_on: true,
+            }),
             ..entry.clone()
         };
         let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(
+            value["early_stop"],
+            serde_json::json!({"reason": "no round left", "goes_on": true})
+        );
         assert_eq!(value["last_turn_failed"], true);
         assert_eq!(value["unanswered"], 2);
         assert_eq!(
@@ -5232,9 +5264,15 @@ mod tests {
             (
                 Response::SubthreadsResent {
                     messages: 2,
-                    threads: vec![entry],
+                    threads: vec![entry.clone()],
                 },
                 format!(r#"{{"kind":"subthreads_resent","messages":2,"threads":[{shape}]}}"#),
+            ),
+            (
+                Response::SubthreadsGoOn {
+                    threads: vec![entry],
+                },
+                format!(r#"{{"kind":"subthreads_go_on","threads":[{shape}]}}"#),
             ),
         ] {
             assert_eq!(serde_json::to_string(&answer).unwrap(), wire);

@@ -48,6 +48,18 @@ mod picker {
 }
 use picker::Pick;
 
+#[cfg(feature = "thread-go-on")]
+pub(super) mod early;
+/// A build without `thread-go-on` says only that a thread is idle.
+#[cfg(not(feature = "thread-go-on"))]
+mod early {
+    use super::{Markup, SubthreadEntry, html};
+
+    pub fn block(_: &SubthreadEntry, _: bool) -> Markup {
+        html! {}
+    }
+}
+
 #[cfg(feature = "thread-resend")]
 pub(super) mod unanswered;
 /// A build without `thread-resend` keeps no message for the owner.
@@ -149,7 +161,7 @@ fn now_ms() -> i64 {
 }
 
 /// One thread of the list. An idle thread says nothing after its name, unless
-/// a message got no answer there. A thread that runs a tool call says what the call does (ADR
+/// a message got no answer there or its last turn stopped early. A thread that runs a tool call says what the call does (ADR
 /// `a-side-thread-says-what-it-does-now`).
 fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
     let state = match entry.phase {
@@ -165,6 +177,8 @@ fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
                 " " span.state.(state) { (entry.phase.label()) }
             } @else if entry.unanswered > 0 {
                 " " span.state { "no answer" }
+            } @else if entry.early_stop.is_some() && entry.phase == SubthreadPhase::Idle {
+                " " span.state { "stopped early" }
             }
             @if let Some(step) = &entry.step {
                 @let now = now_ms();
@@ -257,6 +271,7 @@ pub(super) async fn list(
         @if let Some(entry) = shown {
             (heading(entry, true))
             (cost(cost_of(&web, entry).await.as_deref(), true))
+            (early::block(entry, true))
             (unanswered::block(&web, entry, true).await)
         }
     }
@@ -414,7 +429,7 @@ pub(super) async fn show(
                         other => (note(other)),
                     }
                 },
-                pending: &html! { (lost) (cards) },
+                pending: &html! { (early::block(&entry, false)) (lost) (cards) },
                 polls: &html! {
                     @if entry.phase == SubthreadPhase::Working { (joined(&entry, turns)) }
                 },
@@ -547,7 +562,10 @@ pub(super) async fn ended(
                 other => (note(other)),
             }
         }
-        @if let Some(entry) = &now { (unanswered::block(&web, entry, true).await) }
+        @if let Some(entry) = &now {
+            (early::block(entry, true))
+            (unanswered::block(&web, entry, true).await)
+        }
     }
     .into_response()
 }
@@ -631,6 +649,7 @@ mod tests {
             last_turn_failed: false,
             queued: 0,
             unanswered: 0,
+            early_stop: None,
             id: SubthreadId::new(3).unwrap(),
             title: Some(String::from("Docs")),
             phase: SubthreadPhase::Working,

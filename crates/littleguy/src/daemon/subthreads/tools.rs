@@ -105,6 +105,10 @@ fn row(thread: &Subthread) -> Value {
     if entry.unanswered > 0 {
         row["messages_with_no_answer"] = json!(entry.unanswered);
     }
+    // The words are of `lg`, so they bring no text from outside.
+    if let Some(stop) = entry.early_stop {
+        row["stopped_early"] = json!(stop.reason);
+    }
     row
 }
 
@@ -357,7 +361,7 @@ const THREADS: &str = "Give a job to a side thread of yours. It is you, in a con
     per call:\n\
     - list: each open thread with its number, name, state, project and who opened it. Use it to \
     find the threads that a message is for, and to see whether one has messages that got no \
-    answer, such as after an error of the model provider.\n\
+    answer, such as after an error of the model provider, or stopped_early.\n\
     - open (message, name): open a thread for a job. The message is all that it knows, so say the \
     goal, what you know already, and what to give back.\n\
     - message (thread, message): send a message to a thread, for more work or a correction. It \

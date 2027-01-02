@@ -180,12 +180,17 @@ fn thread_routes() -> Vec<autumn_web::Route> {
         threads::restore,
     ];
     #[cfg(feature = "thread-resend")]
-    let pages = pages
+    let pages: Vec<autumn_web::Route> = pages
         .into_iter()
         .chain(routes![
             threads::unanswered::resend,
             threads::unanswered::dismiss,
         ])
+        .collect();
+    #[cfg(feature = "thread-go-on")]
+    let pages = pages
+        .into_iter()
+        .chain(routes![threads::early::go_on])
         .collect();
     pages
 }

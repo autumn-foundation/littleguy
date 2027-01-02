@@ -29,7 +29,7 @@ use littleguy_core::{ASSISTANT_KIND, Config, SubthreadId};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::runtime_reads::RuntimeReads;
 use littleguy_stores::runtime_state::StateReader;
-use littleguy_stores::subthreads::{Moved, Opener, Subthread};
+use littleguy_stores::subthreads::{Moved, Opener, Subthread, TurnEnd};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::conversation::{Conversation, spine_of};
@@ -44,6 +44,8 @@ use crate::subthreads::{Files, Models, Seat, name_from, system_tail};
 
 #[cfg(feature = "thread-connects")]
 mod connects;
+#[cfg(feature = "thread-go-on")]
+mod early;
 mod files;
 pub(super) mod handoff;
 #[cfg(feature = "thread-notices")]
@@ -561,6 +563,11 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+/// Whether no turn of `thread` runs or waits.
+const fn rests(thread: &Subthread) -> bool {
+    matches!(thread.phase, Phase::Idle | Phase::Archived) && thread.queued == 0
+}
+
 /// `thread` as the protocol shows it.
 fn entry_of(thread: &Subthread) -> SubthreadEntry {
     SubthreadEntry {
@@ -574,6 +581,11 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
         } else {
             0
         },
+        // A message that runs or waits goes on already.
+        early_stop: thread
+            .early_stop
+            .clone()
+            .filter(|_| cfg!(feature = "thread-go-on") && rests(thread)),
         phase: match thread.phase {
             Phase::Idle => SubthreadPhase::Idle,
             Phase::Working => SubthreadPhase::Working,
@@ -690,6 +702,7 @@ const fn needs_threads(request: &Request) -> bool {
             | Request::SubthreadUnanswered { .. }
             | Request::SubthreadResend { .. }
             | Request::SubthreadDismiss { .. }
+            | Request::SubthreadGoOn { .. }
             | Request::InSubthread { .. }
     )
 }
@@ -1509,7 +1522,8 @@ impl Threads {
                         .segments_before
                         .is_none_or(|before| state.segments > before)
                 {
-                    return stores.end_subthread(id, now_ms(), failed);
+                    let end = failed.map_or_else(|| report::end_at(&state), TurnEnd::Failed);
+                    return stores.end_subthread(id, now_ms(), &end);
                 }
             }
             stores.move_subthread(id, event, now_ms())
@@ -1564,6 +1578,19 @@ impl Threads {
                     "a message with no answer",
                     "thread-resend",
                 )));
+                answer
+            }
+            Request::SubthreadGoOn { thread } => {
+                #[cfg(feature = "thread-go-on")]
+                let answer = self.carry_on(*thread);
+                #[cfg(not(feature = "thread-go-on"))]
+                let answer = {
+                    let _ = thread;
+                    Ok(refused(crate::features::missing(
+                        "a thread that goes on",
+                        "thread-go-on",
+                    )))
+                };
                 answer
             }
             Request::Approvals => return self.approvals(main).await,

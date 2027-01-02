@@ -50,6 +50,7 @@ cargo xtask profile daemon --answer 1000           # and answers that stream
 cargo xtask profile daemon --messages 300 --restart # only the next start
 cargo xtask profile daemon --messages 45 --idle 95 --durable # and the ships to a replica
 cargo xtask profile daemon --pushes 3              # an agent that edits and pushes a project
+cargo xtask profile daemon --rounds 40             # one message with 40 tool rounds
 cargo xtask profile daemon --messages 45 --recalls 10 # only the searches of the memory
 cargo xtask profile daemon --idle 30 --skills 30   # the idle tick of an agent with skills
 ```
@@ -106,6 +107,11 @@ project is the source of `littleguy-core` behind a git proxy on a loopback
 port, and a model server calls the tools. The build adds the `projects`
 feature. The summary prints the cost of one push and of its scan for the
 house keys. git runs outside valgrind.
+
+With `--rounds N` the agent reads N files of that project in one message, one
+in each tool round. The summary prints the cost of the model stack, of the mask
+and of the model adapter for one round. The cost of an op grows faster than its
+rounds, so compare two runs with the same N.
 
 With `--recalls N` the owner searches the memory N times after the messages,
 as the `recall` tool of the assistant does. The agent has 30 skills, and the

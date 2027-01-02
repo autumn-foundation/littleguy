@@ -21,6 +21,7 @@ mod pages;
 pub mod pushes;
 mod recalls;
 mod replica;
+mod rounds;
 mod threads;
 
 /// A valgrind tool that the harness can run.
@@ -140,6 +141,13 @@ pub struct DaemonArgs {
     /// the house keys.
     #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "restart", "thread"])]
     pub pushes: u32,
+    /// How many files of the project of `--pushes` the agent reads in one
+    /// message, one in each tool round, instead of the messages of
+    /// `--messages`. An agent that codes runs hundreds of rounds in one
+    /// message, and each round asks the model with all of them. The summary
+    /// prints the cost of one round.
+    #[arg(long, default_value_t = 0, conflicts_with_all = ["answer", "pushes", "recalls", "restart", "thread"])]
+    pub rounds: u32,
     /// How many seconds the daemon may take to open its socket. Valgrind
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
@@ -410,7 +418,7 @@ fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<String> {
 fn extra_features(args: &DaemonArgs) -> Vec<&'static str> {
     [
         (args.durable, replica::FEATURE),
-        (args.pushes > 0, pushes::FEATURE),
+        (args.pushes + args.rounds > 0, pushes::FEATURE),
     ]
     .into_iter()
     .filter_map(|(on, feature)| on.then_some(feature))
@@ -437,7 +445,7 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     if args.durable {
         text.push_str(&replica::section(&home.join("replica")));
     }
-    let rig = (args.pushes > 0)
+    let rig = (args.pushes + args.rounds > 0)
         .then(|| pushes::Rig::start(root, &home))
         .transpose()?;
     if let Some(rig) = rig {
@@ -479,8 +487,17 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     println!("socket open after {:.1}s", start.elapsed().as_secs_f64());
     if rig.is_some() {
         ask(&lg, &home, &socket, &["chat", pushes::SYNC])?;
-        send(&lg, &home, &socket, args.pushes, pushes::message)?;
-        pushes::check(&home, args.pushes)?;
+        if args.rounds > 0 {
+            ask(
+                &lg,
+                &home,
+                &socket,
+                &["chat", &rounds::message(args.rounds)],
+            )?;
+        } else {
+            send(&lg, &home, &socket, args.pushes, pushes::message)?;
+            pushes::check(&home, args.pushes)?;
+        }
     } else if !args.restart {
         let text = if args.recalls > 0 {
             topic_message
@@ -492,7 +509,7 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     println!(
         "{} messages after {:.1}s",
         if rig.is_some() {
-            args.pushes
+            args.pushes.max(1)
         } else {
             args.messages
         },
@@ -911,6 +928,7 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
                 .chain(threads::lines(&tree, args.thread))
                 .chain(replica::lines(&tree))
                 .chain(pushes::lines(&tree, args.pushes))
+                .chain(rounds::lines(&tree, args.rounds))
                 .chain(recalls::line(&tree, args.recalls))
             {
                 let _ = writeln!(head, "{line}");

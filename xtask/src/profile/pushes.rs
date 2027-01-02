@@ -136,11 +136,14 @@ impl Rig {
             })
             .collect::<Result<_>>()?;
         let remote = home.join("remote");
+        let read = super::rounds::Reads::of(&source)?;
         Ok(Self {
             git: serve(move |request, stream| proxy(&remote, request, stream))?,
             model: serve(move |request, stream| {
-                let calls = next_call(&request.body, &edited);
-                stream.write_all(&reply(calls, 0)).map_err(Into::into)
+                let calls = next_call(&request.body, &edited, &read);
+                stream
+                    .write_all(&reply(calls, read.given()))
+                    .map_err(Into::into)
             })?,
         })
     }
@@ -193,34 +196,49 @@ fn lone_line(text: &str) -> Option<&str> {
         .find(|line| line.starts_with("///") && line.len() > 20 && text.matches(line).count() == 1)
 }
 
+/// What the last message of the owner asks for.
+enum Work {
+    /// The sync of the project.
+    Sync,
+    /// The change of this number, and its push.
+    Change(u32),
+    /// This many reads (`--rounds`).
+    Read(usize),
+}
+
 /// The tool that the model calls next, with its arguments, or `None` when
 /// its work is done. `body` is a Chat Completions request.
 fn next_call(
     body: &[u8],
     edited: &[(&'static str, String)],
+    read: &super::rounds::Reads,
 ) -> Option<(&'static str, serde_json::Value)> {
     let request: serde_json::Value = serde_json::from_slice(body).ok()?;
     let messages = request["messages"].as_array()?;
     // The daemon adds messages of its own after the one of the owner.
-    let (at, change) = messages.iter().enumerate().rev().find_map(|(at, one)| {
+    let (at, work) = messages.iter().enumerate().rev().find_map(|(at, one)| {
         let text = one["content"].to_string();
         if one["role"] != "user" {
             return None;
         }
         if text.contains(SYNC) {
-            return Some((at, None));
+            return Some((at, Work::Sync));
+        }
+        if let Some(rounds) = super::rounds::asked(&text) {
+            return Some((at, Work::Read(rounds)));
         }
         let (_, rest) = text.split_once("Make change ")?;
         let n: u32 = rest.split(' ').next()?.parse().ok()?;
-        Some((at, Some(n)))
+        Some((at, Work::Change(n)))
     })?;
     let done = messages[at..]
         .iter()
         .filter(|one| one["role"] == "tool")
         .count();
-    match (change, done) {
-        (None, 0) => Some(("project_sync", serde_json::json!({"project": "app"}))),
-        (Some(n), 0) => {
+    match (work, done) {
+        (Work::Read(rounds), _) => read.next(rounds),
+        (Work::Sync, 0) => Some(("project_sync", serde_json::json!({"project": "app"}))),
+        (Work::Change(n), 0) => {
             let edits: Vec<serde_json::Value> = edited
                 .iter()
                 .map(|(path, line)| {
@@ -233,7 +251,7 @@ fn next_call(
                 serde_json::json!({"project": "app", "edits": edits}),
             ))
         }
-        (Some(n), 1) => Some((
+        (Work::Change(n), 1) => Some((
             "propose_branch",
             serde_json::json!({"project": "app", "topic": "profile",
                 "message": format!("Change {n}")}),
@@ -396,7 +414,11 @@ mod tests {
     /// A request of the model with `messages`.
     fn asked(messages: &serde_json::Value) -> Option<(&'static str, serde_json::Value)> {
         let body = serde_json::json!({ "messages": messages }).to_string();
-        next_call(body.as_bytes(), &[("a.rs", String::from("/// One line."))])
+        next_call(
+            body.as_bytes(),
+            &[("a.rs", String::from("/// One line."))],
+            &super::super::rounds::Reads::default(),
+        )
     }
 
     #[test]

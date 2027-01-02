@@ -1,5 +1,7 @@
 //! The subscription-backed Responses model.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
     StopReason, TokenUsage,
@@ -77,7 +79,15 @@ impl PlanModel {
         if let Some(key) = key {
             call = call.header(SESSION_HEADER, key);
         }
-        stream(call, on_delta).await
+        let answer = stream(call, on_delta).await;
+        if let Err(error) = &answer
+            && error.kind() == ErrorKind::Decode
+        {
+            // A `Decode` error of a stream is fixed text of this module, so
+            // it holds nothing of the answer.
+            tracing::warn!(%error, "an answer of the ChatGPT plan did not read");
+        }
+        answer
     }
 }
 
@@ -103,6 +113,18 @@ async fn stream(
     }
     let mut frames = SseFrames::default();
     let mut total = 0_usize;
+    let spoke = AtomicBool::new(false);
+    let on_delta = |text: &str| {
+        spoke.fetch_or(!text.is_empty(), Ordering::Relaxed);
+        on_delta(text);
+    };
+    // The person saw the text, so an end without it is not an empty answer.
+    let whole = |answer: ChatResponse| {
+        if answer.content.is_empty() && spoke.load(Ordering::Relaxed) {
+            return Err(decode("completed response lost its streamed text"));
+        }
+        Ok(answer)
+    };
     while let Some(chunk) = response
         .chunk()
         .await
@@ -115,14 +137,14 @@ async fn stream(
             ));
         }
         for data in frames.push(&chunk) {
-            if let Some(answer) = event(&data, on_delta)? {
-                return Ok(answer);
+            if let Some(answer) = event(&data, &on_delta)? {
+                return whole(answer);
             }
         }
     }
     for data in frames.end() {
-        if let Some(answer) = event(&data, on_delta)? {
-            return Ok(answer);
+        if let Some(answer) = event(&data, &on_delta)? {
+            return whole(answer);
         }
     }
     Err(decode(
@@ -263,12 +285,18 @@ fn event(data: &str, on_delta: &dyn Fn(&str)) -> Result<Option<ChatResponse>, Ag
     }
 }
 
+/// The answer of a completed response.
+///
+/// A turn with nothing to say is an empty answer, as in the other adapters:
+/// a heartbeat may end that way. Output of a type that lg does not read is
+/// a `Decode` error when nothing else came, so it never looks like silence.
 fn completed(response: &Value) -> Result<ChatResponse, AgentError> {
     let items = response["output"]
         .as_array()
         .ok_or_else(|| decode("completed response has no output list"))?;
     let mut content = Vec::new();
     let mut has_calls = false;
+    let mut unread = false;
     for item in items {
         match item["type"].as_str() {
             Some("function_call") => {
@@ -299,7 +327,9 @@ fn completed(response: &Value) -> Result<ChatResponse, AgentError> {
                 has_calls = true;
             }
             Some("message") => {
-                for part in item["content"].as_array().into_iter().flatten() {
+                let parts = item["content"].as_array();
+                unread |= parts.is_none();
+                for part in parts.into_iter().flatten() {
                     match part["type"].as_str() {
                         Some("output_text") => {
                             let text = part["text"]
@@ -315,14 +345,15 @@ fn completed(response: &Value) -> Result<ChatResponse, AgentError> {
                                 "ChatGPT plan model declined the request",
                             ));
                         }
-                        _ => {}
+                        _ => unread = true,
                     }
                 }
             }
-            _ => {}
+            Some("reasoning") => {}
+            _ => unread = true,
         }
     }
-    if content.is_empty() {
+    if content.is_empty() && unread {
         return Err(decode("ChatGPT plan returned no usable output"));
     }
     let usage = &response["usage"];
@@ -578,6 +609,74 @@ mod tests {
         assert_eq!(wire["input"][2]["call_id"], wire["input"][3]["call_id"]);
         assert_eq!(wire["tools"][0]["name"], wire["input"][2]["namespace"]);
         assert_eq!(wire["input"][3]["output"], "found");
+    }
+
+    // Regression: an agent ended its heartbeats with nothing to say, and each
+    // one failed as a `Decode` error.
+    #[test]
+    fn a_turn_with_nothing_to_say_is_an_empty_answer() {
+        for output in [
+            json!([]),
+            json!([{"type": "reasoning", "summary": []}]),
+            json!([{"type": "message", "content": []}]),
+            json!([{"type": "message", "content": [{"type": "output_text", "text": ""}]}]),
+        ] {
+            let end = json!({
+                "type": "response.completed",
+                "response": {"output": output, "usage": {"input_tokens": 9, "output_tokens": 2}}
+            });
+            let answer = event(&end.to_string(), &|_| {}).unwrap().unwrap();
+            assert_eq!(answer.content, [], "{output}");
+            assert_eq!(answer.stop_reason, StopReason::EndTurn);
+            assert_eq!(answer.usage.input_tokens, 9);
+        }
+    }
+
+    #[test]
+    fn output_that_lg_cannot_read_is_no_empty_answer() {
+        for output in [
+            json!([{"type": "custom_tool_call", "name": "x"}]),
+            json!([{"type": "message", "content": [{"type": "output_audio"}]}]),
+            json!([{"type": "message"}]),
+            json!(null),
+        ] {
+            let end = json!({"type": "response.completed", "response": {"output": output}});
+            let error = event(&end.to_string(), &|_| {}).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Decode, "{output}");
+        }
+    }
+
+    /// The answer to a stream of `events`.
+    async fn streamed(events: String) -> Result<ChatResponse, AgentError> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let _ = io.read(&mut [0_u8; 4096]).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}",
+                events.len()
+            );
+            io.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let call = credential_client()
+            .unwrap()
+            .post(format!("http://{addr}/responses"));
+        let answer = stream(call, &|_| {}).await;
+        server.await.unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn streamed_text_that_the_end_leaves_out_is_an_error() {
+        let end = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
+        let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        let lost = streamed(format!("{text}{end}")).await.unwrap_err();
+        assert_eq!(lost.kind(), ErrorKind::Decode);
+        let quiet = streamed(end.to_owned()).await.unwrap();
+        assert_eq!(quiet.content, []);
     }
 
     #[test]
